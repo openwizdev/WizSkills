@@ -1406,6 +1406,125 @@ class Session(unittest.TestCase):
         ])
 
 
+    def use_boat_host(self):
+        writer = self.home / 'writer'
+        (writer / 'docs/agents/host.md').write_text('# Host\n\nHost: boat\n')
+        git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                       GIT_AUTHOR_NAME='synthetic', GIT_AUTHOR_EMAIL='synthetic@example.invalid',
+                       GIT_COMMITTER_NAME='synthetic', GIT_COMMITTER_EMAIL='synthetic@example.invalid')
+        for args in (['-C', str(writer), 'add', '-A'],
+                     ['-C', str(writer), 'commit', '-q', '-m', 'boat host'],
+                     ['-C', str(writer), 'push', '-q', str(self.home / 'origin.git'), 'trunk']):
+            subprocess.run(['git', *args], check=True, capture_output=True, env=git_env)
+        boat = self.home / 'adapters/boat/driver'
+        boat.parent.mkdir(parents=True, exist_ok=True)
+        boat.write_text(
+            '#!/bin/sh\n'
+            'if [ "${1:-}" = version ]; then\n'
+            '  printf \'{"driver":"boat","records":["openwiz:records v1"],"can":["start","wake","stop","many-at-once","own-sandbox","effort"]}\\n\'\n'
+            '  exit 0\n'
+            'fi\n'
+            'FAKE_DRIVER_HOST=boat exec "%s" -I "%s" "$@"\n'
+            % (sys.executable, HERE / 'fixtures/driver.py')
+        )
+        boat.chmod(0o755)
+
+    def test_remote_own_sandbox_driver_starts_other_family_review_without_local_harnesses(self):
+        self.use_boat_host()
+        (self.home / 'bin/claude').unlink()
+        (self.home / 'bin/codex').unlink()
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        self.green(12, 5)
+        process = self.session()
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the remote boat reviewer', process)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                          'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
+        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+
+    def test_remote_own_sandbox_driver_does_not_downgrade_to_same_family_with_one_local_harness(self):
+        self.use_boat_host()
+        (self.home / 'bin/codex').unlink()
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        self.green(12, 5)
+        process = self.session()
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the remote other-family reviewer', process)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                          'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
+        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+
+    def test_gemini_builder_gets_configured_other_family_review_and_approval_merges(self):
+        self.use_boat_host()
+        (self.home / 'bin/claude').unlink()
+        (self.home / 'bin/codex').unlink()
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Google Antigravity', model='Gemini 4 Neon')
+        self.green(12, 5)
+        process = self.session(**self.guard())
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the reviewer for gemini builder', process)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                          'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
+        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='Codex')
+        self.ended(process, 0)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+
+
+    def test_roster_remote_own_sandbox_driver_starts_other_family_review_without_local_harnesses(self):
+        self.use_boat_host()
+        (self.home / 'bin/claude').unlink()
+        (self.home / 'bin/codex').unlink()
+        roster = ROSTER.replace('| local |', '| boat |')
+        self.change(lambda w: w.update(fleet_md=w['fleet_md'] + roster))
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        self.green(12, 5)
+        process = self.session()
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the rostered boat reviewer', process)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                          'harness': 'codex', 'model': 'synthetic-table-reviewer',
+                                          'effort': 'high'}])
+        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+
+    def test_gemini_builder_waits_when_models_rule_has_no_other_family_reviewer(self):
+        self.use_boat_host()
+        (self.home / 'bin/claude').unlink()
+        (self.home / 'bin/codex').unlink()
+        gemini_only = (
+            '## Models\n\n'
+            '| Role | Harness | Model | Effort | `room-cli thread spawn` flags |\n'
+            '| --- | --- | --- | --- | --- |\n'
+            '| Orchestrator | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon --reasoning-level high` |\n'
+            '| Builder | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon --reasoning-level high` |\n'
+            '| Reviewer | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon --reasoning-level high` |\n'
+            '| Small builder | Antigravity | Neon | Medium | `--provider antigravity --model gemini-4-neon --reasoning-level medium` |\n\n'
+        )
+        self.change(lambda w: w.update(fleet_md=w['fleet_md'].replace(MODELS % ('Codex', 'codex'), gemini_only)))
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Google Antigravity', model='Gemini 4 Neon')
+        self.green(12, 5)
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn('needs you: the review of #12 waits: ops-starts: review_of_gemini_built waits', out)
+        self.assertEqual(self.starts(), [])
+
+
 class OverloadAlarm(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='overload alarm ')

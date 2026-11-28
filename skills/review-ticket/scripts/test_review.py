@@ -187,7 +187,16 @@ if parts[3] == "contents":
         done(None, 1)
     done({"encoding": "base64", "content": base64.b64encode(text.encode()).decode()})
 if parts[3] == "commits":
-    done({"check_runs": w["checks"].get(parts[4], [])})
+    if parts[5:6] == ["statuses"]:
+        rows = w.get("statuses", {}).get(parts[4], [])
+        done([rows] if "--slurp" in args else rows)
+    if w.get("bad_check_pages"):
+        done([None] if "--slurp" in args else None)
+    check_pages = w.get("check_pages", {}).get(parts[4])
+    if check_pages is not None:
+        done([{"check_runs": p} for p in check_pages] if "--slurp" in args else {"check_runs": check_pages[0]})
+    one = {"check_runs": w["checks"].get(parts[4], [])}
+    done([one] if "--slurp" in args else one)
 if parts[3] == "compare":
     found = w["compare"].get(parts[4])
     done({"files": [{"filename": f} for f in found]}) if found is not None else done(None, 1)
@@ -280,6 +289,42 @@ class Review(unittest.TestCase):
                 out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
                 self.assertEqual(out.returncode, 1)
                 self.assertTrue(out.stdout.startswith("stop: check is not green at " + HEAD), out.stdout)
+
+    def test_required_check_paginates_check_runs_and_reads_commit_statuses(self):
+        self.world({"check_pages": {HEAD: [
+            [{"name": "check", "status": "completed", "conclusion": "failure", "started_at": "2026-11-28T01:00:00Z", "id": 10}],
+            [{"name": "check", "status": "completed", "conclusion": "success", "started_at": "2026-11-28T02:00:00Z", "id": 20}],
+        ]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (0, f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check"), out.stdout + out.stderr)
+
+        self.world({"check_pages": {HEAD: [
+            [{"name": "check", "status": "completed", "conclusion": "success", "started_at": "2026-11-28T01:00:00Z", "id": 10}],
+            [{"name": "check", "status": "completed", "conclusion": "failure", "started_at": "2026-11-28T02:00:00Z", "id": 20}],
+        ]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertTrue(out.stdout.startswith("stop: check is not green at " + HEAD), out.stdout)
+
+        self.world({"checks": {HEAD: []}, "statuses": {HEAD: [
+            {"context": "check", "state": "failure", "updated_at": "2026-11-28T01:00:00Z", "id": 1},
+            {"context": "check", "state": "success", "updated_at": "2026-11-28T02:00:00Z", "id": 2},
+        ]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (0, f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check"), out.stdout + out.stderr)
+
+        self.world({"checks": {HEAD: [{"name": "check", "status": "completed", "conclusion": "failure", "id": 5}]},
+                    "statuses": {HEAD: [{"context": "check", "state": "success", "updated_at": "2026-11-28T03:00:00Z", "id": 9}]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertTrue(out.stdout.startswith("stop: check is not green at " + HEAD), out.stdout)
+
+        self.world({"bad_check_pages": True})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("cannot read", out.stderr)
 
     def test_settings_come_from_the_base_branch(self):
         relaxed = FLEET.replace("| `check` | Every suite | Pull requests to `main` |\n", "")
@@ -376,6 +421,15 @@ class Review(unittest.TestCase):
 
     def test_recheck_names_last_read_open_ids_and_next_id(self):
         self.world({}, comments=[report(FULL)])
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(),
+                         f"review re-check #7 at {HEAD}; ticket {PRODUCT}#41; checks check; "
+                         f"last read {OLD}; open R1 and R3; next id R4")
+
+    def test_recheck_keeps_punctuated_earlier_blocking_finding_open(self):
+        punctuated = FULL.replace("(Spec) An existing zip", "(Spec). An existing zip")
+        self.world({}, comments=[report(punctuated)])
         out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(),

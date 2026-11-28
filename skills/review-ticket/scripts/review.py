@@ -167,7 +167,7 @@ def parse(text):
 
 def open_blockers(report):
     return [f["id"] for f in report["findings"] if f["grade"] == "blocking" and not f["logged"]
-            and (f["new"] or (f["status"] or "").startswith(OPEN))]
+            and (f["new"] or f["status"] is None or (f["status"] or "").startswith(OPEN))]
 
 
 def rulings_lines(text):
@@ -343,13 +343,33 @@ def pull_snapshot(repo, number, assigned, ticket):
     return pr, ticket
 
 
+def check_runs(repo, head):
+    url = f"repos/{repo}/commits/{head}/check-runs?per_page=100"
+    code, value = gh("--paginate", "--slurp", url)
+    if code or not isinstance(value, list) or not value or not all(
+        isinstance(page, dict) and isinstance(page.get("check_runs"), list) for page in value
+    ):
+        raise Refusal(f"cannot read {url.split('?')[0]}")
+    return [run for page in value for run in page["check_runs"]]
+
+
 def require_green(repo, head, names):
-    runs = get(f"repos/{repo}/commits/{head}/check-runs?per_page=100").get("check_runs", [])
+    runs = check_runs(repo, head)
+    statuses = None
     bad = []
     for name in names:
         mine = [x for x in runs if x.get("name") == name]
         latest = max(mine, key=lambda x: (x.get("started_at") or "", x.get("id") or 0), default=None)
-        if not latest or (latest.get("status"), latest.get("conclusion")) != ("completed", "success"):
+        if latest:
+            if (latest.get("status"), latest.get("conclusion")) != ("completed", "success"):
+                bad.append(name)
+            continue
+        if statuses is None:
+            statuses = pages(f"repos/{repo}/commits/{head}/statuses?per_page=100")
+        mine_s = [x for x in statuses if x.get("context") == name]
+        latest_s = max(mine_s, key=lambda x: (x.get("updated_at") or x.get("created_at") or "", x.get("id") or 0),
+                       default=None)
+        if not latest_s or latest_s.get("state") != "success":
             bad.append(name)
     if bad:
         raise Stop(f"stop: {', '.join(bad)} is not green at {head}")

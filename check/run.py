@@ -75,6 +75,7 @@ SUITES = {
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-effects.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-grants.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-inbox.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-ping.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-records.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-status.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-context.py'],

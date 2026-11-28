@@ -96,16 +96,58 @@ def ticket(repo, n):
     return data
 
 
-def links(data, key):
+LINK_ENDPOINTS = {'blockedBy': 'blocked_by', 'blocking': 'blocking'}
+
+
+def rest_links(repo, n, key):
+    endpoint = LINK_ENDPOINTS.get(key)
+    if not endpoint:
+        return None
+    pages = gh_json(['api', '--paginate', '--slurp',
+                     f'repos/{repo}/issues/{n}/dependencies/{endpoint}?per_page=100'],
+                    f'ticket links ({key}) on #{n}')
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        raise Unreadable(f'cannot read ticket links: unexpected shape in {key}')
+    out = []
+    for page in pages:
+        for item in page:
+            if (not isinstance(item, dict)
+                    or type(item.get('number')) is not int
+                    or not isinstance(item.get('state'), str)):
+                raise Unreadable(f'cannot read ticket links: unexpected shape in {key}')
+            node = {'number': item['number'], 'state': item['state'].upper()}
+            if key == 'blockedBy':
+                if not isinstance(item.get('html_url'), str):
+                    raise Unreadable(f'cannot read ticket links: unexpected shape in {key}')
+                node['url'] = item['html_url']
+                reason = item.get('state_reason')
+                node['stateReason'] = reason.upper() if isinstance(reason, str) and reason else None
+            out.append(node)
+    return out
+
+
+def links(data, key, repo=None, n=None):
     value = data.get(key)
     nodes = value.get('nodes') if isinstance(value, dict) else None
+    total = value.get('totalCount') if isinstance(value, dict) else None
     if (not isinstance(nodes, list) or not all(isinstance(x, dict) for x in nodes)
-            or value.get('totalCount') != len(nodes)):
+            or type(total) is not int or total < 0):
         raise Unreadable(f'cannot read ticket links: incomplete blocker data in {key}')
-    return nodes
+    if total == len(nodes):
+        return nodes
+    if total > len(nodes) and repo is not None and n is not None:
+        try:
+            fetched = rest_links(repo, n, key)
+        except Unreadable:
+            fetched = None
+        if fetched is not None and len(fetched) >= total:
+            return fetched
+    raise Unreadable(f'cannot read ticket links: incomplete blocker data in {key}')
 
 
 def blocker_reason(node):
+    if 'stateReason' in node:
+        return node.get('state'), node.get('stateReason')
     m = re.match(r'https://github\.com/([^/]+/[^/]+)/issues/\d+$', str(node.get('url', '')))
     if not m:
         raise Unreadable(f'cannot read blocker #{node.get("number")}: no repository')
@@ -147,7 +189,7 @@ def first_line(comment):
 
 def cmd_read(repo, n, ref):
     t = ticket(repo, n)
-    blockers, blocking = links(t, 'blockedBy'), links(t, 'blocking')
+    blockers, blocking = links(t, 'blockedBy', repo, n), links(t, 'blocking', repo, n)
     labels = sorted(l.get('name', '') for l in t.get('labels', []))
     print(f'ticket #{t["number"]}: {t["title"]}')
     print(f'state: {t["state"]}; labels: {", ".join(labels) or "none"}')

@@ -13,7 +13,7 @@ BODY = "openwiz:ping v1\nSender: fleet-9001\nTarget: builder-9101\nMessage: Can 
 HEAD = "a" * 40
 STAMP = "2030-01-02T12:00:00Z"
 FAKE = '''
-import json, os, re, sys
+import json, os, sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,7 +22,6 @@ data = json.loads(path.read_text())
 args = sys.argv[1:]
 method = args[args.index("--method") + 1]
 endpoint = next(arg for arg in args if arg == "graphql" or arg.startswith("repos/"))
-repo = data["repo"]
 def answer(value, code=200):
     if "--include" in args:
         print(f"HTTP/2 {code} synthetic\\nContent-Type: application/json\\n")
@@ -38,8 +37,12 @@ if endpoint == "graphql":
     if "PingPulls" in query:
         nodes = [{"nameWithOwner": place, "item": pulls.get(str(args["number"]))}
                  for place, pulls in data["repos"].items()]
+        errors = [{"type": "NOT_FOUND", "path": ["repositoryOwner", "repositories", "nodes", index, "item"]}
+                  for index, node in enumerate(nodes) if node["item"] is None]
+        if data.get("partial"):
+            errors = []
         answer({"data": {"repositoryOwner": {"repositories": {
-            "nodes": nodes, "totalCount": len(nodes), "pageInfo": {"hasNextPage": False}}}}})
+            "nodes": nodes, "totalCount": len(nodes), "pageInfo": {"hasNextPage": False}}}}, "errors": errors})
     issue = data["issues"].get(str(args["number"]))
     answer({"data": {"repository": {"isPrivate": False, "issue": issue}}})
 if endpoint.endswith("/contents/docs/agents/fleet.md"):
@@ -135,6 +138,22 @@ class PingTests(unittest.TestCase):
         self.assertNotEqual(self.send("reviewer-9201-1", sender="wiz").returncode, 0)
         self.assertEqual(len(self.data["writes"]), 1)
 
+    def test_orphaned_reviewer_start_does_not_renumber_replacement(self):
+        self.data["records"][self.pr] = [comment(3, f"launch-fleet: review given up {HEAD}: timed out"),
+                                         comment(4, f"launch-fleet: review started {'b' * 40}")]
+        run = self.send("reviewer-9201-1", sender="wiz")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(self.data["writes"], [])
+
+    def test_builder_archive_retires_only_the_referenced_start(self):
+        self.data["records"][self.ticket].append(comment(4, "launch-fleet: old builder archived, start 2"))
+        self.assertNotEqual(self.send().returncode, 0)
+        self.assertEqual(self.data["writes"], [])
+        self.data["records"][self.ticket].append(comment(5, "launch-fleet: start checked, branch work"))
+        run = self.send(msg="Any ETA for the merge?")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(len(self.data["writes"]), 1)
+
     def test_due_has_only_trusted_undelivered_pings_on_their_target_record(self):
         self.data["records"][self.ticket] += [comment(10, BODY), comment(11, BODY, "stranger")]
         self.data["records"][self.fleet].append(comment(12, BODY))
@@ -147,12 +166,27 @@ class PingTests(unittest.TestCase):
         self.assertEqual(json.loads(run.stdout), [])
         self.assertEqual(self.data["writes"], [])
 
+    def test_due_refuses_a_partial_repository_lookup_and_reads_the_same_ping_on_retry(self):
+        body = "openwiz:ping v1\nSender: wiz\nTarget: reviewer-9201-1\nMessage: Can you share an ETA?"
+        self.data["records"][self.pr].append(comment(10, body))
+        self.data["partial"] = True
+        run = self.run_ping("due", "9001")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(run.stdout, "")
+        self.assertEqual(self.data["records"][self.pr][-1], comment(10, body))
+        del self.data["partial"]
+        run = self.run_ping("due", "9001")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual([item["id"] for item in json.loads(run.stdout)], [10])
+        self.assertEqual(self.data["writes"], [])
+
     def test_unknown_untrusted_and_control_pings_make_no_write(self):
         for target, message, sender in [
             ("builder-9999", "Can you share an ETA?", "wiz"),
             ("wiz", "Can you share an ETA?", "fleet-9001"),
             ("builder-9101", "Please claim this ticket.", "wiz"),
             ("builder-9101", "Stop the builder.", "wiz"),
+            ("builder-9101", "Could you stop after this review?", "wiz"),
             ("builder-9101", "api_key=synthetic-value", "wiz"),
             ("builder-9101", "Can you share an ETA?", "fleet-9999"),
         ]:

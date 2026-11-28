@@ -113,6 +113,7 @@ SUITES = {
               ['python3', '-I', 'check/test_packaged_scripts.py'],
               ['python3', '-I', 'check/test_checkpoints_authority.py']],
     'tools': [['python3', '-I', 'tools/review-rounds/test_bench.py'],
+              ['python3', '-I', 'tools/egress-audit/test_audit.py'],
               ['python3', '-I', 'tools/comment-check/test_ci.py'],
               ['python3', '-I', 'tools/comment-check/test_commands.py']],
 }

@@ -657,23 +657,64 @@ def follow_up(a):
     if PRIVATE.search(title + body):
         raise Refusal("private material: a token or thread id")
     url = f"repos/{repo}/issues?state=all&per_page=100&labels={quote(found[0], safe='')}"
+    recent_url = (f"repos/{repo}/issues?state=open&sort=created&direction=desc&per_page=100"
+                  f"&labels={quote(found[0], safe='')}")
+    needles = ([title, f"(follow-up for #{a.ticket}, {a.id})"]
+               if a.logged else [f"(polish for #{a.ticket}, {a.id})"])
+
+    def matches(issue):
+        if not isinstance(issue, dict) or not isinstance(issue.get("number"), int):
+            return False
+        issue_title = issue.get("title")
+        if issue_title == title and (not a.logged or same(issue, body)):
+            return True
+        return bool(legacy_title and issue_title == legacy_title)
+
+    def search_existing():
+        for needle in needles:
+            q = f'repo:{repo} is:issue "{needle}" in:title'
+            code, res = gh(f"search/issues?q={quote(q, safe='')}&per_page=100")
+            if (code != 0 or not isinstance(res, dict) or res.get("incomplete_results") is not False
+                    or not isinstance(res.get("items"), list)
+                    or not isinstance(res.get("total_count"), int)
+                    or res["total_count"] > len(res["items"])):
+                return None, False
+            for issue in res["items"]:
+                if matches(issue):
+                    return issue, True
+        return None, True
 
     def existing():
+        code, recent = gh(recent_url)
+        if code == 0 and isinstance(recent, list):
+            for issue in recent:
+                if matches(issue):
+                    return issue
+        found_issue, complete = search_existing()
+        if found_issue is not None or complete:
+            return found_issue
         for issue in pages(url):
-            issue_title = issue.get("title")
-            if issue_title == title and (not a.logged or same(issue, body)):
-                return issue
-            if legacy_title and issue_title == legacy_title:
+            if matches(issue):
                 return issue
         return None
+
     if issue := existing():
         return f"already filed #{issue['number']}"
-    paced(f"{repo}'s issues", "--method", "POST", f"repos/{repo}/issues", "-f", f"title={title}", "-f", f"body={body}",
-          "-f", f"labels[]={found[0]}")
+    raw = paced(f"{repo}'s issues", "--method", "POST", f"repos/{repo}/issues", "-f", f"title={title}",
+                "-f", f"body={body}", "-f", f"labels[]={found[0]}")
+    try:
+        made = json.loads(raw) if isinstance(raw, str) and raw.strip() else None
+    except ValueError:
+        made = None
+    created = made["number"] if isinstance(made, dict) and isinstance(made.get("number"), int) else None
     for delay in (0, 1, 2):
         if delay:
             time.sleep(delay)
-        if issue := existing():
+        if created is not None:
+            code, back = gh(f"repos/{repo}/issues/{created}")
+            if code == 0 and matches(back):
+                return f"filed #{back['number']}"
+        elif issue := existing():
             return f"filed #{issue['number']}"
     raise Stop("unknown: not found on read-back; list the issues before filing again")
 

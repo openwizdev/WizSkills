@@ -991,5 +991,82 @@ class SkillText(unittest.TestCase):
         self.assertLess(step[0].index(repair), step[0].index(finish))
 
 
+
+
+class PaginatedLinks(Case):
+    def test_read_paginates_truncated_blocking_links(self):
+        value = issue()
+        value['blocking'] = {'nodes': [{'number': 44, 'state': 'OPEN'},
+                                       {'number': 45, 'state': 'OPEN'}],
+                             'totalCount': 4}
+        self.set_issue(41, value)
+        self.update(dependencies={'41': {'blocking': [
+            {'number': 44, 'state': 'open'},
+            {'number': 45, 'state': 'open'},
+            {'number': 46, 'state': 'open'},
+            {'number': 47, 'state': 'closed'},
+        ]}})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        for expected in ('blocks: #44 OPEN', 'blocks: #45 OPEN', 'blocks: #46 OPEN', 'blocks: #47 CLOSED'):
+            self.assertIn(expected, lines)
+        self.assertEqual(last(out), 'ready: yes')
+
+    def test_read_paginates_truncated_blocked_by_and_enforces_gates(self):
+        value = issue(blockers=((36, 'CLOSED', 'COMPLETED'),))
+        value['blockedBy']['totalCount'] = 3
+        self.set_issue(41, value)
+        self.set_issue(36, {'state': 'CLOSED', 'stateReason': 'COMPLETED'})
+        base_deps = [
+            {'number': 36, 'state': 'closed', 'state_reason': 'completed',
+             'html_url': f'https://github.com/{REPO}/issues/36'},
+            {'number': 37, 'state': 'closed', 'state_reason': 'completed',
+             'html_url': f'https://github.com/{REPO}/issues/37'},
+        ]
+        self.update(dependencies={'41': {'blocked_by': base_deps + [
+            {'number': 38, 'state': 'open', 'state_reason': None,
+             'html_url': f'https://github.com/{REPO}/issues/38'},
+        ]}})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (1, 'ready: no: #38 is open'), err)
+
+        self.update(dependencies={'41': {'blocked_by': base_deps + [
+            {'number': 38, 'state': 'closed', 'state_reason': 'not_planned',
+             'html_url': f'https://github.com/{REPO}/issues/38'},
+        ]}})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (1, 'ready: no: #38 was closed as NOT_PLANNED'), err)
+
+        self.update(dependencies={'41': {'blocked_by': base_deps + [
+            {'number': 38, 'state': 'closed', 'state_reason': 'completed',
+             'html_url': f'https://github.com/{REPO}/issues/38'},
+        ]}})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (0, 'ready: yes'), err)
+
+    def test_read_fails_closed_when_paginated_links_stay_short_or_malformed(self):
+        value = issue()
+        value['blocking'] = {'nodes': [{'number': 44, 'state': 'OPEN'}], 'totalCount': 4}
+        self.set_issue(41, value)
+        self.update(dependencies={'41': {'blocking': [
+            {'number': 44, 'state': 'open'},
+            {'number': 45, 'state': 'open'},
+        ]}})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('incomplete blocker data in blocking', err)
+
+        self.update(dependencies={'41': {'blocking': [
+            {'number': True, 'state': 'open'},
+            {'number': 45, 'state': 'open'},
+            {'number': 46, 'state': 'open'},
+            {'number': 47, 'state': 'open'},
+        ]}})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('incomplete blocker data in blocking', err)
+
+
 if __name__ == '__main__':
     unittest.main()

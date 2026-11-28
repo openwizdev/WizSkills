@@ -43,6 +43,16 @@ if args[:1] == ['api'] and args[-1].endswith('/comments') and '--paginate' in ar
         sys.exit(1)
     comments = world.get('comments', {}).get(number(args[-1]), [])
     answer([comments[:2], comments[2:]] if '--slurp' in args else comments)
+if args[:1] == ['api'] and '/dependencies/' in args[-1] and '--paginate' in args:
+    if world.get('fail_reads'):
+        save()
+        sys.exit(1)
+    kind = args[-1].split('/dependencies/', 1)[1].split('?', 1)[0]
+    deps = world.get('dependencies', {}).get(number(args[-1]), {}).get(kind)
+    if deps is None:
+        save()
+        sys.exit(9)
+    answer([deps[:2], deps[2:]] if '--slurp' in args else deps)
 if args[:1] == ['api'] and '/pulls/' in args[-1]:
     answer({'head': {'sha': world['pr_head']}})
 if args[:3] == ['api', '--method', 'POST']:

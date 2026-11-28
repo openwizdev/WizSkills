@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1095
+CASES=1098
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -822,6 +822,18 @@ withdraw #31: the head is now $S99
 EOF
 expect 'review subject: older open claim still withdraws' 0 check.json "$LONG31 | pr_say(31; 3104; \"11:58\"; \"launch-fleet: review starting \(sha(31))\") | $LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: an older review claim: "review starting $S31"
+EOF
+GIVEN_UP_CLAIM="$LONG31
+  | pr_say(31; 3101; \"10:30\"; \"launch-fleet: review started \(sha(31))\nDriver review: other-family\")
+  | pr_say(31; 3102; \"11:35\"; \"launch-fleet: review given up \(sha(31)): quiet for an hour\")"
+expect 'review retry: fresh claim after separate review given up wins go' 0 check.json "$GIVEN_UP_CLAIM | $LONG_CLAIM" -- claim 31 3105 <<EOF
+go #31
+EOF
+expect 'review retry: racing second claim after review given up still withdraws' 0 check.json "$GIVEN_UP_CLAIM | pr_say(31; 3104; \"11:58\"; \"launch-fleet: review starting \(sha(31))\") | $LONG_CLAIM" -- claim 31 3105 <<EOF
+withdraw #31: an older review claim: "review starting $S31"
+EOF
+expect 'review retry: unclosed review started still withdraws concurrent claim' 0 check.json "$LONG31 | pr_say(31; 3101; \"10:30\"; \"launch-fleet: review started \(sha(31))\nDriver review: other-family\") | $LONG_CLAIM" -- claim 31 3105 <<EOF
+withdraw #31: an older review claim: "review started $S31"
 EOF
 expect 'review subject: missing ci still withdraws' 0 check.json "$LONG31 | pull(31; .checks = [{name: \"optional\", status: \"COMPLETED\", conclusion: \"SUCCESS\"}]) | $LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: it is not due a review at $S31

@@ -32,14 +32,19 @@ LEFT = re.compile(r'archive #[1-9][0-9]*: ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
 ASSIGNED = ('launch-fleet: review started ', 'launch-fleet: re-check sent ')
 BUILT = ('launch-fleet: starting', 'launch-fleet: started', 'launch-fleet: start checked, branch ')
-DRIVERS = {'claude code': 'claude', 'claude-code': 'claude', 'claude': 'claude', 'codex': 'codex'}
+DRIVERS = {
+    'claude code': 'claude', 'claude-code': 'claude', 'claude': 'claude',
+    'codex': 'codex', 'openai codex': 'codex',
+    'google antigravity': 'gemini', 'antigravity': 'gemini', 'gemini': 'gemini',
+}
 OTHER = {'claude': 'codex', 'codex': 'claude'}
-PROVIDERS = {'claude-code': 'claude', 'codex': 'codex'}
+PROVIDERS = {'claude-code': 'claude', 'codex': 'codex', 'antigravity': 'gemini'}
+REVIEW_HARNESSES = ('claude', 'codex')
 
 
 def driver(harness):
     return DRIVERS.get(harness.strip().lower()) if isinstance(harness, str) else None
-REVIEWS = {'claude': 'review_of_claude_built', 'codex': 'review_of_gpt_built'}
+REVIEWS = {'claude': 'review_of_claude_built', 'codex': 'review_of_gpt_built', 'gemini': 'review_of_gemini_built'}
 WORKERS = ('Builder', 'Small builder', 'Fixer', 'Reviewer')
 FLAGS = re.compile(r'--provider (\S+) --model (\S+) --reasoning-level \S+')
 PR = re.compile(r'https://github\.com/[^/]+/[^/]+/pull/([1-9][0-9]*)')
@@ -376,23 +381,96 @@ class Session:
             rows[start] = (PROVIDERS.get(found[1]), found[2]) if found else None
         return rows
 
+    def review_choice(self, built):
+        if built in OTHER:
+            return self.rule().get(REVIEWS[built])
+        r = script('ops-starts.py', 'flags', '--repo', self.repo, REVIEWS[built])
+        if r.returncode == 1:
+            return None
+        if r.returncode != 0:
+            raise NeedsYou('the models rule could not be read: %s'
+                           % ((r.stderr.strip().split('\n') or [''])[-1] or 'ops-starts.py exit %d' % r.returncode))
+        found = FLAGS.fullmatch(r.stdout.strip())
+        return (PROVIDERS.get(found[1]), found[2]) if found else None
+
+    def other_family_ok(self, built, harness):
+        return harness == OTHER[built] if built in OTHER else harness in REVIEW_HARNESSES
+
+    def driver_has_own_sandbox(self, host_name):
+        adapters = os.environ.get('OPENWIZ_ADAPTERS', '')
+        if not (host_name and adapters and os.path.isabs(adapters) and re.fullmatch(r'[a-z0-9]+(-[a-z0-9]+)*', host_name)):
+            return False
+        path = Path(adapters, host_name, 'driver')
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            return False
+        try:
+            r = run([str(path), 'version'])
+            answer = json.loads(r.stdout) if r.returncode == 0 else None
+        except (Unreadable, ValueError):
+            return False
+        return isinstance(answer, dict) and isinstance(answer.get('can'), list) and 'own-sandbox' in answer['can']
+
+    def roster_review_drivers(self, harness):
+        want = {'claude': 'Claude Code', 'codex': 'Codex'}.get(harness)
+        drivers, on = [], False
+        for line in self.fleet().splitlines():
+            if line.startswith('# ') or line.startswith('## '):
+                on = line == '## Roster'
+                continue
+            if not on or not line.lstrip().startswith('|'):
+                continue
+            cells = [c.strip() for c in line.strip().strip('|').split('|')]
+            if len(cells) != 5 or cells[0] == 'Name' or all(c and set(c) == {'-'} for c in cells):
+                continue
+            name, kind, drv, roles, _ = cells
+            role_set = {r.strip() for r in roles.split(',')}
+            if 'reviewer' not in role_set:
+                continue
+            if want is None or kind != 'harness' or name == want:
+                drivers.append(drv)
+        return drivers
+
+    def remote_review_host(self, row, rostered):
+        if rostered:
+            drivers = self.roster_review_drivers(row[0] if row else None)
+            return any(self.driver_has_own_sandbox(drv) for drv in drivers)
+        r = script('host.py', 'which')
+        out = r.stdout.strip() if r.returncode == 0 else ''
+        host_name = out[len('host: '):] if out.startswith('host: ') and out != 'host: none' else ''
+        return self.driver_has_own_sandbox(host_name)
+
     def reviewer(self, p, n):
-        built, rows = self.built(n), self.rule()
-        if shutil.which('claude') and shutil.which('codex'):
-            row = rows.get(REVIEWS[built])
+        built = self.built(n)
+        row = self.review_choice(built)
+        rostered = self.rostered()
+        picked = None
+        if rostered and row is not None and self.other_family_ok(built, row[0]):
+            r = script('ops-starts.py', 'host', '--repo', self.repo, REVIEWS[built])
+            parts = r.stdout.strip().split(' ', 2)
+            if r.returncode == 0 and len(parts) == 3 and tuple(parts[:2]) == row:
+                picked = parts[2]
+        remote = self.remote_review_host(row, rostered)
+        local_other = (bool(shutil.which('claude') and shutil.which('codex')) if built in OTHER
+                       else bool(row is not None and row[0] in REVIEW_HARNESSES and shutil.which(row[0])))
+        if remote or local_other:
             if row is None:
                 raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
                                % (p, REVIEWS[built]))
-            if row[0] != OTHER[built]:
-                raise NeedsYou('the review of #%s waits: the models rule names no %s reviewer' % (p, OTHER[built]))
-            if not self.rostered():
+            if not self.other_family_ok(built, row[0]):
+                want = OTHER[built] if built in OTHER else 'other-family'
+                raise NeedsYou('the review of #%s waits: the models rule names no %s reviewer' % (p, want))
+            if not rostered:
                 return row[0], row[1], 'other-family', []
-            r = script('ops-starts.py', 'host', '--repo', self.repo, REVIEWS[built])
-            picked = r.stdout.strip().split(' ', 2)
-            if r.returncode or len(picked) != 3 or tuple(picked[:2]) != row:
+            if picked is None:
                 raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
                                % (p, row[0]))
-            return row[0], row[1], 'other-family', ['--row', picked[2]]
+            return row[0], row[1], 'other-family', ['--row', picked]
+        if built not in OTHER:
+            if row is None:
+                raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
+                               % (p, REVIEWS[built]))
+            raise NeedsYou("#%s's reviewer harness %s is not installed, so its review waits"
+                           % (n, row[0] or 'other-family'))
         if not shutil.which(built):
             raise NeedsYou("#%s's builder harness %s is not installed, so its review waits" % (n, built))
         recorded = [f['model'] for f in (status.parse(c['body']) for c in self.thread(n))
@@ -404,7 +482,7 @@ class Session:
             raise NeedsYou("the review of #%s waits: the builder's recorded model %s is %s a %s model in the "
                            "models rule" % (p, (recorded or ['(none)'])[-1], 'not' if not models else 'more than',
                                             built))
-        if not self.rostered():
+        if not rostered:
             return built, models.pop(), 'same-family', []
         rows = [row for _, row in matched if row in WORKERS]
         if not rows:
@@ -581,7 +659,17 @@ class Session:
         else:
             same = False
         built = self.built(n)
-        selected = built if same else OTHER[built]
+        if same:
+            if built not in OTHER:
+                return 'block', 'same-family review is not supported for %s-built pull requests' % built
+            selected = built
+        elif built in OTHER:
+            selected = OTHER[built]
+        else:
+            row = self.review_choice(built)
+            if not (row and row[0] in REVIEW_HARNESSES):
+                return 'block', 'the models rule names no other-family reviewer for %s-built pull requests' % built
+            selected = row[0]
         url = 'https://github.com/%s/pull/%s' % (self.repo, p)
         reviewers = [(c, f) for c in self.thread(n) for f in [status.parse(c['body'])]
                      if f and f['agent'] == 'reviewer']

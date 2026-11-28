@@ -1406,16 +1406,7 @@ class Session(unittest.TestCase):
         ])
 
 
-    def use_boat_host(self):
-        writer = self.home / 'writer'
-        (writer / 'docs/agents/host.md').write_text('# Host\n\nHost: boat\n')
-        git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
-                       GIT_AUTHOR_NAME='synthetic', GIT_AUTHOR_EMAIL='synthetic@example.invalid',
-                       GIT_COMMITTER_NAME='synthetic', GIT_COMMITTER_EMAIL='synthetic@example.invalid')
-        for args in (['-C', str(writer), 'add', '-A'],
-                     ['-C', str(writer), 'commit', '-q', '-m', 'boat host'],
-                     ['-C', str(writer), 'push', '-q', str(self.home / 'origin.git'), 'trunk']):
-            subprocess.run(['git', *args], check=True, capture_output=True, env=git_env)
+    def install_boat_driver(self):
         boat = self.home / 'adapters/boat/driver'
         boat.parent.mkdir(parents=True, exist_ok=True)
         boat.write_text(
@@ -1428,6 +1419,15 @@ class Session(unittest.TestCase):
             % (sys.executable, HERE / 'fixtures/driver.py')
         )
         boat.chmod(0o755)
+
+    def use_boat_host(self):
+        writer = self.home / 'writer'
+        (writer / 'docs/agents/host.md').write_text('# Host\n\nHost: boat\n')
+        for args in (['-C', str(writer), 'add', '-A'],
+                     ['-C', str(writer), 'commit', '-q', '-m', 'boat host'],
+                     ['-C', str(writer), 'push', '-q', str(self.home / 'origin.git'), 'trunk']):
+            subprocess.run(['git', *args], check=True, capture_output=True, env=self.env)
+        self.install_boat_driver()
 
     def test_remote_own_sandbox_driver_starts_other_family_review_without_local_harnesses(self):
         self.use_boat_host()
@@ -1483,11 +1483,16 @@ class Session(unittest.TestCase):
 
 
     def test_roster_remote_own_sandbox_driver_starts_other_family_review_without_local_harnesses(self):
-        self.use_boat_host()
+        self.install_boat_driver()
         (self.home / 'bin/claude').unlink()
         (self.home / 'bin/codex').unlink()
-        roster = ROSTER.replace('| local |', '| boat |')
-        self.change(lambda w: w.update(fleet_md=w['fleet_md'] + roster))
+        text = FLEET_MD + ROSTER.replace('| Codex | harness | local |', '| Codex | harness | boat |')
+        self.change(lambda w: w.update(fleet_md=text))
+        writer = self.home / 'writer'
+        (writer / 'docs/agents/fleet.md').write_text(text)
+        for args in (['add', '-A'], ['commit', '-q', '-m', 'roster boat reviewer'],
+                     ['push', '-q', str(self.home / 'origin.git'), 'trunk']):
+            subprocess.run(['git', '-C', str(writer), *args], check=True, capture_output=True, env=self.env)
         self.tickets(5)
         self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
         self.note(5, 'builder', pr=12, harness='Claude Code')

@@ -2342,7 +2342,7 @@ def claim: $W.claim.n as $n | $W.claim.id as $id | $W.claim.repo as $crepo
                   ($cm.body | review_retry_claim) as $decision
                   | if any($x.t | ticket_lines($x.s); . == review_retry_line("\($due_ref) for #\($x.t.number) at \($sha)"; $decision))
                     then "go \($ref)" else "withdraw \($ref): that decision retry is no longer due" end
-                else ([$x.p | records[] | select((.r | test("^(review starting|review started|re-check sent)\\b")) and (.r | names($sha)))]
+                else ([$x.p | records[] | select((.r | test("^(review starting|review started|re-check sent)\\b")) and (.closed | not) and (.r | names($sha)))]
                       | min_by(.id)) as $older
                   | if $older != null then "withdraw \($ref): an older review claim: \"\($older.r)\""
                     else ($x.t | open_prs | map(select(.isDraft | not)) | first) as $first

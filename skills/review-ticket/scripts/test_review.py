@@ -187,7 +187,16 @@ if parts[3] == "contents":
         done(None, 1)
     done({"encoding": "base64", "content": base64.b64encode(text.encode()).decode()})
 if parts[3] == "commits":
-    done({"check_runs": w["checks"].get(parts[4], [])})
+    if parts[5:6] == ["statuses"]:
+        rows = w.get("statuses", {}).get(parts[4], [])
+        done([rows] if "--slurp" in args else rows)
+    if w.get("bad_check_pages"):
+        done([None] if "--slurp" in args else None)
+    check_pages = w.get("check_pages", {}).get(parts[4])
+    if check_pages is not None:
+        done([{"check_runs": p} for p in check_pages] if "--slurp" in args else {"check_runs": check_pages[0]})
+    one = {"check_runs": w["checks"].get(parts[4], [])}
+    done([one] if "--slurp" in args else one)
 if parts[3] == "compare":
     found = w["compare"].get(parts[4])
     done({"files": [{"filename": f} for f in found]}) if found is not None else done(None, 1)
@@ -280,6 +289,42 @@ class Review(unittest.TestCase):
                 out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
                 self.assertEqual(out.returncode, 1)
                 self.assertTrue(out.stdout.startswith("stop: check is not green at " + HEAD), out.stdout)
+
+    def test_required_check_paginates_check_runs_and_reads_commit_statuses(self):
+        self.world({"check_pages": {HEAD: [
+            [{"name": "check", "status": "completed", "conclusion": "failure", "started_at": "2026-11-28T01:00:00Z", "id": 10}],
+            [{"name": "check", "status": "completed", "conclusion": "success", "started_at": "2026-11-28T02:00:00Z", "id": 20}],
+        ]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (0, f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check"), out.stdout + out.stderr)
+
+        self.world({"check_pages": {HEAD: [
+            [{"name": "check", "status": "completed", "conclusion": "success", "started_at": "2026-11-28T01:00:00Z", "id": 10}],
+            [{"name": "check", "status": "completed", "conclusion": "failure", "started_at": "2026-11-28T02:00:00Z", "id": 20}],
+        ]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertTrue(out.stdout.startswith("stop: check is not green at " + HEAD), out.stdout)
+
+        self.world({"checks": {HEAD: []}, "statuses": {HEAD: [
+            {"context": "check", "state": "failure", "updated_at": "2026-11-28T01:00:00Z", "id": 1},
+            {"context": "check", "state": "success", "updated_at": "2026-11-28T02:00:00Z", "id": 2},
+        ]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (0, f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check"), out.stdout + out.stderr)
+
+        self.world({"checks": {HEAD: [{"name": "check", "status": "completed", "conclusion": "failure", "id": 5}]},
+                    "statuses": {HEAD: [{"context": "check", "state": "success", "updated_at": "2026-11-28T03:00:00Z", "id": 9}]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertTrue(out.stdout.startswith("stop: check is not green at " + HEAD), out.stdout)
+
+        self.world({"bad_check_pages": True})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("cannot read", out.stderr)
 
     def test_settings_come_from_the_base_branch(self):
         relaxed = FLEET.replace("| `check` | Every suite | Pull requests to `main` |\n", "")
@@ -376,6 +421,15 @@ class Review(unittest.TestCase):
 
     def test_recheck_names_last_read_open_ids_and_next_id(self):
         self.world({}, comments=[report(FULL)])
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(),
+                         f"review re-check #7 at {HEAD}; ticket {PRODUCT}#41; checks check; "
+                         f"last read {OLD}; open R1 and R3; next id R4")
+
+    def test_recheck_keeps_punctuated_earlier_blocking_finding_open(self):
+        punctuated = FULL.replace("(Spec) An existing zip", "(Spec). An existing zip")
+        self.world({}, comments=[report(punctuated)])
         out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(),
@@ -1665,6 +1719,80 @@ class ReviewRules(unittest.TestCase):
                                       "style-only renames in tests")
         self.assertEqual(code, 0, out)
         self.assertEqual(lines, ["report: style-only renames in tests"])
+
+
+class ReadOnlyCheckout(unittest.TestCase):
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        self.run_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.repo), str(self.run_dir)])
+        self.git("init", "-q")
+        (self.repo / "a.txt").write_text("a\n", encoding="utf-8")
+        (self.repo / "dirty.txt").write_text("base\n", encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        (self.repo / "dirty.txt").write_text("already dirty\n", encoding="utf-8")
+        self.snap = self.run_dir / "checkout.json"
+        self.snapshot = self.helper("snapshot", str(self.snap))
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Reviewer", "-c",
+                               "user.email=r@example.com", *args], check=True, capture_output=True, text=True)
+
+    def helper(self, *args):
+        return subprocess.run([sys.executable, "-I", str(HELPER), *args], cwd=self.repo, text=True,
+                              capture_output=True, timeout=60)
+
+    def verify(self):
+        out = self.helper("verify", str(self.snap))
+        return out.returncode, out.stdout.strip(), out.stderr
+
+    def test_an_untouched_checkout_passes(self):
+        self.assertEqual((self.snapshot.returncode, self.snapshot.stdout.strip()), (0, "snapshot: ok"))
+        self.assertEqual(self.verify()[:2], (0, "verify: ok"))
+
+    def test_scratch_worktree_under_the_temp_folder_is_ignored(self):
+        scratch = self.run_dir / "undo"
+        self.git("worktree", "add", "-q", "--detach", str(scratch))
+        (scratch / "a.txt").write_text("undone\n", encoding="utf-8")
+        (scratch / "new.txt").write_text("scratch\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(scratch), "-c", "user.name=Reviewer", "-c", "user.email=r@example.com",
+                        "commit", "-qam", "undo"], check=True, capture_output=True)
+        self.assertEqual(self.verify()[:2], (0, "verify: ok"))
+
+    def test_an_edited_file_fails_and_is_named(self):
+        (self.repo / "a.txt").write_text("edited\n", encoding="utf-8")
+        (self.repo / "dirty.txt").write_text("edited again\n", encoding="utf-8")
+        self.assertEqual(self.verify()[:2], (1, "reviewer changed the checkout: a.txt, dirty.txt"))
+
+    def test_a_new_untracked_file_fails_and_is_named(self):
+        (self.repo / "notes").mkdir()
+        (self.repo / "notes" / "fix.py").write_text("x = 1\n", encoding="utf-8")
+        self.assertEqual(self.verify()[:2], (1, "reviewer changed the checkout: notes/fix.py"))
+
+    def test_a_new_commit_fails_and_names_its_files(self):
+        (self.repo / "a.txt").write_text("committed\n", encoding="utf-8")
+        self.git("commit", "-qm", "reviewer fix", "a.txt")
+        self.assertEqual(self.verify()[:2], (1, "reviewer changed the checkout: HEAD, a.txt"))
+
+    def test_an_empty_commit_still_fails(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "empty")
+        self.assertEqual(self.verify()[:2], (1, "reviewer changed the checkout: HEAD"))
+
+    def test_a_missing_or_broken_snapshot_refuses(self):
+        for bad in ("{", '{"top": "/tmp/x", "head": "--evil", "status": {}}',
+                    '{"top": "/tmp/x", "head": "' + "a" * 40 + '", "status": [], "extra": 1}'):
+            self.snap.write_text(bad, encoding="utf-8")
+            code, out, err = self.verify()
+            self.assertEqual((code, out), (2, ""))
+            self.assertTrue(err.startswith("refused: "), err)
+        self.snap.unlink()
+        self.assertEqual(self.verify()[0], 2)
+
+    def test_a_snapshot_inside_the_checkout_refuses(self):
+        out = self.helper("snapshot", str(self.repo / "snap.json"))
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertFalse((self.repo / "snap.json").exists())
 
 
 def extract_backticks(text, pattern):

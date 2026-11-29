@@ -1055,9 +1055,16 @@ class Session(unittest.TestCase):
         self.until(lambda: json.loads(self.world.read_text())['prs']['12'].get('queued'), 'the queue', process)
         time.sleep(0.5)
         self.change(lambda w: w['prs']['12'].update(queued=False))
-        self.until(lambda: [m[0] for m in self.merges()].count('merge') == 2, 'the merge sent again', process)
-        process.send_signal(signal.SIGINT)
-        self.ended(process, 130)
+        self.until(lambda: json.loads(self.world.read_text())['prs']['12'].get('queued'), 'the re-queue', process)
+
+        def land(w):
+            w['prs']['12']['state'] = 'MERGED'
+            for number in ('5', '6'):
+                w['tickets'][number]['state'] = 'CLOSED'
+
+        self.change(land)
+        self.ended(process, 0)
+        self.assertEqual([m[0] for m in self.merges() if m[0] != 'read'], ['admit', 'merge'] * 2)
 
     def supplier(self, fails=False, waiting=0, log=None):
         path = self.home / 'supply.py'
@@ -1090,6 +1097,8 @@ class Session(unittest.TestCase):
         self.assertIn('did not admit a merge batch: paused: unknown (observation_unknown)', out)
         self.assertEqual(self.merges(), [])
         self.assertEqual(self.probes(), 0)
+        self.assertFalse((self.home / 'shared-pause.json').exists(),
+                         'a supplier that leaves no observation must not latch a pause')
         out = self.ended(self.session(LAUNCH_FLEET_OVERLOAD_SUPPLY=self.supplier()), 0)
         self.assertIn('#12 merged', out)
         self.assertEqual(self.probes(), 0)
@@ -1336,6 +1345,121 @@ class Session(unittest.TestCase):
             {'repository': REPO, 'ticket': 5, 'skill': 'build-ticket', 'harness': 'claude', 'model': 'synthetic-builder'},
             {'repository': REPO, 'ticket': 12, 'skill': 'review-ticket', 'harness': 'codex',
              'model': 'synthetic-table-reviewer'}])
+
+    def test_lowercase_provider_harnesses_start_other_family_review_and_merge(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='claude-code')
+        self.green(12, 5)
+        process = self.session(**self.guard())
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the reviewer', process)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                          'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='codex')
+        self.ended(process, 0)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+
+    def test_one_blocked_review_does_not_abort_remaining_waiting_reviews_in_the_pass(self):
+        self.tickets(5, 6)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        self.note(5, 'builder', pr=12, harness='Codex')
+        self.note(6, 'builder', pr=13, harness='Claude Code')
+        self.green(12, 5)
+        self.green(13, 6)
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn("needs you: #5's builder family is unknown or conflicting", out)
+        self.assertIn('review of #13 started', out)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 13, 'skill': 'review-ticket',
+                                          'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
+
+    def test_refusal_records_definite_non_starts_and_leaves_unknown_for_reconciliation(self):
+        spec = importlib.util.spec_from_file_location('session_unit', HERE / 'session.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        edits = []
+
+        class Stub(mod.Session):
+            def __init__(self):
+                pass
+
+            def edit(self, claim, body):
+                edits.append((claim, body))
+
+        stub = Stub()
+        kind = 'launch-fleet: review refused %s: %%s' % HEAD
+        msg1 = stub.refusal('101', kind, '12', SimpleNamespace(
+            returncode=1, stdout="stopped (driver can't run): local driver can't run codex at high effort\n", stderr=''))
+        msg2 = stub.refusal('102', kind, '12', SimpleNamespace(
+            returncode=1, stdout='Roster refused: row 1 has 4 cells, not 5\n', stderr=''))
+        msg3 = stub.refusal('103', kind, '12', SimpleNamespace(
+            returncode=1, stdout='unknown: the local driver answered no run; reconcile before any retry\n', stderr=''))
+        self.assertTrue(msg1.startswith("stopped (driver can't run)"))
+        self.assertIn('Roster refused:', msg2)
+        self.assertIn('unknown:', msg3)
+        self.assertEqual(edits, [
+            ('101', "launch-fleet: review refused %s: driver can't run" % HEAD),
+            ('102', 'launch-fleet: review refused %s: the host refused it' % HEAD),
+        ])
+
+
+class OverloadAlarm(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='overload alarm ')
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.state = self.home / 'pause.json'
+        self.now = 1_700_000_000
+
+    def observation(self, remaining=1000, jobs=None):
+        pool = {'remaining': remaining, 'limit': 1000, 'reset_at': self.now + 3600, 'retry_after': 0}
+        return {'repository': 'example/repo', 'observed_at': self.now, 'complete': True,
+                'queue': {'complete': True, 'jobs': jobs or []},
+                'budgets': {'rest': pool, 'graphql': pool}}
+
+    def guard(self, action, observation=None):
+        env = dict(os.environ, GH_REPO='example/repo', LAUNCH_FLEET_OVERLOAD_STATE=str(self.state),
+                   LAUNCH_FLEET_NOW=str(self.now))
+        env.pop('LAUNCH_FLEET_OVERLOAD_SUPPLY', None)
+        env.pop('LAUNCH_FLEET_OVERLOAD_INPUT', None)
+        if observation is None:
+            path = '/nonexistent-overload-observation'
+        else:
+            path = self.home / 'observation.json'
+            path.write_text(json.dumps(observation))
+            path = str(path)
+        env['LAUNCH_FLEET_OVERLOAD_INPUT'] = path
+        result = subprocess.run(['sh', str(HERE / 'fleet.sh'), 'overload', action], env=env,
+                                capture_output=True, text=True)
+        try:
+            body = json.loads(result.stdout)
+        except ValueError:
+            body = None
+        return result, body
+
+    def test_a_missing_observation_refuses_without_latching_and_resume_clears_a_real_pause(self):
+        missing, body = self.guard('merge-batch')
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertEqual(body['causes'], ['observation_unknown'])
+        self.assertFalse(body['allowed'])
+        self.assertFalse(self.state.exists(), 'a missing observation must not write a durable pause')
+
+        alarm, paused = self.guard('merge-batch', self.observation(remaining=50))
+        self.assertEqual(alarm.returncode, 1, alarm.stdout)
+        self.assertEqual(paused['level'], 'alarm')
+        self.assertTrue(self.state.is_file())
+
+        cleared, resumed = self.guard('resume')
+        self.assertEqual(cleared.returncode, 0, cleared.stderr + cleared.stdout)
+        self.assertTrue(resumed['allowed'])
+        self.assertFalse(resumed['paused'])
+        self.assertFalse(self.state.exists())
+
+        healthy, admitted = self.guard('merge-batch', self.observation())
+        self.assertEqual((healthy.returncode, admitted['allowed'], admitted['level']), (0, True, 'healthy'))
 
 
 if __name__ == '__main__':

@@ -1194,6 +1194,19 @@ class Review(unittest.TestCase):
         out = self.follow_up()
         self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
         self.assertEqual(self.state()["writes"], 1)
+        calls = self.state()["calls"]
+        paginated = [" ".join(c) for c in calls if "--paginate" in c and f"repos/{PRODUCT}/issues?" in " ".join(c)]
+        self.assertTrue(paginated, calls)
+        self.assertTrue(all("labels=triage%3A%20new" in c for c in paginated), paginated)
+
+    def test_follow_up_recovery_reads_labeled_recent_page_without_full_repo_pagination(self):
+        self.world({"lose": True, "search_stale": True})
+        out = self.follow_up()
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+        self.assertEqual(self.state()["writes"], 1)
+        calls = [" ".join(c) for c in self.state()["calls"]]
+        self.assertTrue(any("labels=triage%3A%20new&sort=created&direction=desc" in c for c in calls), calls)
+        self.assertFalse(any("--paginate" in c and f"repos/{PRODUCT}/issues?" in c for c in calls), calls)
 
     def test_follow_up_does_not_confirm_a_mismatched_direct_read_back(self):
         for fields in ({"number": 71}, {"body": "Different finding."}, {"body": []}):

@@ -97,9 +97,13 @@ def owned_bullets(body, ticket_repo):
         if not line.startswith('- '):
             continue
         text = line[2:].strip()
-        tokens = list(re.finditer(r'`([^`]*)`', text))
-        repos = {m.group(1).lower() for m in tokens
+        all_tokens = list(re.finditer(r'`([^`]*)`', text))
+        repos = {m.group(1).lower() for m in all_tokens
                  if REPO_NAME.fullmatch(m.group(1)) and text[:m.start()].endswith('in ')}
+        outside = text
+        while re.search(r'\([^()]*\)', outside):
+            outside = re.sub(r'\([^()]*\)', '', outside)
+        tokens = list(re.finditer(r'`([^`]*)`', outside))
         paths = [m.group(1) for m in tokens
                  if m.group(1).lower() not in repos and m.group(1).strip() == m.group(1)
                  and m.group(1) and ' ' not in m.group(1) and not m.group(1).startswith('/')
@@ -107,9 +111,8 @@ def owned_bullets(body, ticket_repo):
         if len(repos) > 1:
             paths = []
         repo = next(iter(repos)) if repos else ticket_repo.lower()
-        rest = re.sub(r'`[^`]*`', '', text)
-        notes = re.findall(r'\([^()]*\)', rest)
-        rest = re.sub(r'\([^()]*\)', '', rest)
+        notes = re.findall(r'\([^()]*\)', text)
+        rest = re.sub(r'`[^`]*`', '', outside)
         plain = not re.sub(r'\b(in|and)\b|[,\s]', '', rest)
         out.append({'text': text, 'paths': [(p, repo) for p in paths],
                     'annotated': bool(paths) and not plain,

@@ -105,7 +105,10 @@ def owned(ticket, default_repo):
             if len(repos) != 1 or not REPO.fullmatch(repos[0]):
                 raise ValueError(f'unclear repository in "{bullet}"')
             repo = repos[0]
-        paths = [p for p in re.findall(r'`([^`]+)`', bullet) if p not in repos]
+        outside = bullet
+        while re.search(r'\([^()]*\)', outside):
+            outside = re.sub(r'\([^()]*\)', '', outside)
+        paths = [p for p in re.findall(r'`([^`]+)`', outside) if p not in repos]
         if not paths:
             raise ValueError(f'a bullet names no exact path: "{bullet}"')
         for path in paths:

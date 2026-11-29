@@ -1663,11 +1663,12 @@ def owned_read: ((.body // "") | split("\n")) as $l
        | map(select(startswith("- ")) | .[2:])) as $bullets
       | if ($bullets | length) == 0 then [{bad: true}] else
           [$bullets[] | . as $b | [scan("\\bin `([^`]+)`") | .[0]] as $ins
-           | ([$ins[] | select(test("^[A-Za-z0-9-]+/[A-Za-z0-9_-]+$"))] | unique_by(ascii_downcase)) as $named
-           | (if ($ins | length) > 0 and ($ins | last | test("^[A-Za-z0-9-]+/[A-Za-z0-9_-]+$")) then $ins | last
+           | ([$ins[] | select(test("^[A-Za-z0-9-]+/(?:\\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)$"))] | unique_by(ascii_downcase)) as $named
+           | (if ($ins | length) > 0 and ($ins | last | test("^[A-Za-z0-9-]+/(?:\\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)$")) then $ins | last
               elif ($named | length) == 1 then $named[0] else null end) as $repo
            | if $repo == null and ($named | length) > 1 then {bad: $b}
-             else ([scan("`([^`]+)`") | .[0] | select(. != $repo)]) as $ps
+             else ($b | until(test("\\([^()]*\\)") | not; gsub("\\([^()]*\\)"; ""))) as $outside
+               | ([$outside | scan("`([^`]+)`") | .[0] | select(. != $repo)]) as $ps
                | if ($ps | length) == 0 then {bad: $b}
                  else $ps[] | (rtrimstr("/") | split("/")) as $parts
                    | if startswith("/") or any($parts[]; . == "" or . == "." or . == "..") or contains(" ") then {bad: $b}

@@ -28,25 +28,53 @@ PUSH_OPTIONS = {'-q', '--quiet', '-v', '--verbose', '-u', '--set-upstream', '--p
                 '--force-if-includes'}
 PUSH_REFUSED = 'push refused: the command must push HEAD to origin (git push [options] origin HEAD); nothing pushed'
 POST_TIMEOUT = 30
+RATE_LIMIT = re.compile(r'api rate limit|secondary rate limit|rate limit (?:already )?exceeded|http 429', re.I)
+NOT_FOUND = re.compile(r'\bhttp 404\b|\bnot found\b|\bno parent issue found\b', re.I)
 
 
 class Unreadable(Exception):
-    pass
+    def __init__(self, message, *, not_found=False):
+        super().__init__(message)
+        self.not_found = not_found
 
 
-def run(argv, what, timeout=120, *, env=None):
+class RateLimited(Exception):
+    def __init__(self, pool, reset):
+        super().__init__(f'rate limited: GitHub {pool} pool resets at {reset}')
+        self.pool = pool
+        self.reset = reset
+
+
+def rate_limit_reset(pool):
+    try:
+        r = subprocess.run(['gh', 'api', 'rate_limit'], capture_output=True, text=True, timeout=POST_TIMEOUT)
+        if r.returncode:
+            return 'unknown'
+        reset = json.loads(r.stdout)['resources'][pool]['reset']
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
+        return 'unknown'
+    if type(reset) is not int or reset <= 0:
+        return 'unknown'
+    return datetime.fromtimestamp(reset, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def run(argv, what, timeout=120, *, env=None, pool=None):
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
     except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
         raise Unreadable(f'cannot read {what}')
     if r.returncode:
-        raise Unreadable(f'cannot read {what}')
+        detail = f'{r.stderr}\n{r.stdout}'
+        if pool and RATE_LIMIT.search(detail):
+            raise RateLimited(pool, rate_limit_reset(pool))
+        raise Unreadable(f'cannot read {what}', not_found=bool(NOT_FOUND.search(detail)))
     return r.stdout
 
 
-def gh_json(argv, what):
+def gh_json(argv, what, *, pool=None):
+    inferred = pool or ('core' if argv[:1] == ['api'] and argv[1:2] != ['graphql'] else 'graphql')
     try:
-        return json.loads(run(['gh', *argv], what))
+        return json.loads(run(['gh', *argv], what, pool=inferred))
     except ValueError:
         raise Unreadable(f'cannot read {what}: not JSON')
 
@@ -88,9 +116,72 @@ def owned_bullets(body, ticket_repo):
     return out
 
 
+def rest_state_reason(value):
+    return value.upper() if isinstance(value, str) and value else None
+
+
+def rest_pages(path, what):
+    pages = gh_json(['api', '--paginate', '--slurp', path], what, pool='core')
+    if not isinstance(pages, list) or not all(isinstance(p, list) for p in pages):
+        raise Unreadable(f'cannot read {what}: unexpected shape')
+    items = [item for page in pages for item in page]
+    if not all(isinstance(item, dict) for item in items):
+        raise Unreadable(f'cannot read {what}: unexpected shape')
+    return items
+
+
+def ticket_rest(repo, n):
+    data = gh_json(['api', f'repos/{repo}/issues/{n}'], f'ticket #{n}', pool='core')
+    if (not isinstance(data, dict) or 'pull_request' in data
+            or not isinstance(data.get('number'), int)
+            or not isinstance(data.get('title'), str)
+            or not isinstance(data.get('state'), str)
+            or not isinstance(data.get('body'), str)
+            or not isinstance(data.get('labels'), list)):
+        raise Unreadable(f'cannot read ticket #{n}: unexpected shape')
+    labels = [{'name': l['name']} for l in data['labels']
+              if isinstance(l, dict) and isinstance(l.get('name'), str)]
+    blocked_nodes = []
+    for item in rest_pages(f'repos/{repo}/issues/{n}/dependencies/blocked_by', f'blockers on #{n}'):
+        if (not isinstance(item.get('number'), int)
+                or not isinstance(item.get('state'), str)
+                or not isinstance(item.get('html_url'), str)):
+            raise Unreadable(f'cannot read blockers on #{n}: unexpected shape')
+        blocked_nodes.append({'number': item['number'], 'state': item['state'].upper(),
+                              'stateReason': rest_state_reason(item.get('state_reason')),
+                              'url': item['html_url']})
+    blocking_nodes = []
+    for item in rest_pages(f'repos/{repo}/issues/{n}/dependencies/blocking', f'blocking links on #{n}'):
+        if not isinstance(item.get('number'), int) or not isinstance(item.get('state'), str):
+            raise Unreadable(f'cannot read blocking links on #{n}: unexpected shape')
+        blocking_nodes.append({'number': item['number'], 'state': item['state'].upper()})
+    try:
+        parent_data = gh_json(['api', f'repos/{repo}/issues/{n}/parent'], f'parent of #{n}', pool='core')
+    except Unreadable as e:
+        if not e.not_found:
+            raise
+        parent = None
+    else:
+        if not isinstance(parent_data, dict) or not isinstance(parent_data.get('number'), int):
+            raise Unreadable(f'cannot read parent of #{n}: unexpected shape')
+        parent = {'number': parent_data['number']}
+    return {'number': data['number'], 'title': data['title'], 'state': data['state'].upper(),
+            'labels': labels, 'body': data['body'], 'parent': parent,
+            'blockedBy': {'nodes': blocked_nodes, 'totalCount': len(blocked_nodes)},
+            'blocking': {'nodes': blocking_nodes, 'totalCount': len(blocking_nodes)}}
+
+
 def ticket(repo, n):
-    data = gh_json(['issue', 'view', str(n), '--repo', repo, '--json',
-                    'number,title,state,labels,body,blockedBy,blocking,parent'], f'ticket #{n}')
+    try:
+        data = gh_json(['issue', 'view', str(n), '--repo', repo, '--json',
+                        'number,title,state,labels,body,blockedBy,blocking,parent'], f'ticket #{n}', pool='graphql')
+    except RateLimited as limited:
+        try:
+            return ticket_rest(repo, n)
+        except Unreadable as e:
+            if e.not_found:
+                raise
+            raise limited
     if not isinstance(data, dict) or not isinstance(data.get('body'), str):
         raise Unreadable(f'cannot read ticket #{n}: unexpected shape')
     return data
@@ -103,26 +194,19 @@ def rest_links(repo, n, key):
     endpoint = LINK_ENDPOINTS.get(key)
     if not endpoint:
         return None
-    pages = gh_json(['api', '--paginate', '--slurp',
-                     f'repos/{repo}/issues/{n}/dependencies/{endpoint}?per_page=100'],
-                    f'ticket links ({key}) on #{n}')
-    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
-        raise Unreadable(f'cannot read ticket links: unexpected shape in {key}')
+    items = rest_pages(f'repos/{repo}/issues/{n}/dependencies/{endpoint}',
+                       f'ticket links ({key}) on #{n}')
     out = []
-    for page in pages:
-        for item in page:
-            if (not isinstance(item, dict)
-                    or type(item.get('number')) is not int
-                    or not isinstance(item.get('state'), str)):
+    for item in items:
+        if type(item.get('number')) is not int or not isinstance(item.get('state'), str):
+            raise Unreadable(f'cannot read ticket links: unexpected shape in {key}')
+        node = {'number': item['number'], 'state': item['state'].upper()}
+        if key == 'blockedBy':
+            if not isinstance(item.get('html_url'), str):
                 raise Unreadable(f'cannot read ticket links: unexpected shape in {key}')
-            node = {'number': item['number'], 'state': item['state'].upper()}
-            if key == 'blockedBy':
-                if not isinstance(item.get('html_url'), str):
-                    raise Unreadable(f'cannot read ticket links: unexpected shape in {key}')
-                node['url'] = item['html_url']
-                reason = item.get('state_reason')
-                node['stateReason'] = reason.upper() if isinstance(reason, str) and reason else None
-            out.append(node)
+            node['url'] = item['html_url']
+            node['stateReason'] = rest_state_reason(item.get('state_reason'))
+        out.append(node)
     return out
 
 
@@ -151,8 +235,20 @@ def blocker_reason(node):
     m = re.match(r'https://github\.com/([^/]+/[^/]+)/issues/\d+$', str(node.get('url', '')))
     if not m:
         raise Unreadable(f'cannot read blocker #{node.get("number")}: no repository')
-    data = gh_json(['issue', 'view', str(node['number']), '--repo', m.group(1), '--json',
-                    'state,stateReason'], f'blocker #{node["number"]}')
+    try:
+        data = gh_json(['issue', 'view', str(node['number']), '--repo', m.group(1), '--json',
+                        'state,stateReason'], f'blocker #{node["number"]}', pool='graphql')
+    except RateLimited as limited:
+        try:
+            rest = gh_json(['api', f'repos/{m.group(1)}/issues/{node["number"]}'],
+                           f'blocker #{node["number"]}', pool='core')
+        except Unreadable as e:
+            if e.not_found:
+                raise
+            raise limited
+        if not isinstance(rest, dict) or not isinstance(rest.get('state'), str):
+            raise Unreadable(f'cannot read blocker #{node["number"]}: unexpected shape')
+        return rest['state'].upper(), rest_state_reason(rest.get('state_reason'))
     return data.get('state'), data.get('stateReason')
 
 
@@ -807,6 +903,9 @@ def main(argv):
     except ValueError:
         print(USAGE, file=sys.stderr)
         return 2
+    except RateLimited as e:
+        print(f'ticket.py: {e}', file=sys.stderr)
+        return 3
     except Unreadable as e:
         print(f'ticket.py: {e}', file=sys.stderr)
         return 2

@@ -314,6 +314,33 @@ os.execv(os.environ[f'REAL_{name.upper()}'], sys.argv)
         self.assertEqual(counts, {'ffmpeg': 9, 'ffprobe': 3})
 
     @unittest.skipUnless(can_render(), 'rendering needs ffmpeg, ffprobe, Chromium and playwright-core')
+    def test_frame_capture_omits_cdp_new_surface_flag_and_renders(self):
+        real_browser = os.environ.get('OPENWIZ_CHROMIUM') or shutil.which('chromium')
+        wrapper = self.tmp / 'chromium-wrapper'
+        wrapper.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, os, sys\n'
+            'with open(os.environ["BROWSER_CALLS"], "a") as log:\n'
+            '    print(json.dumps(sys.argv[1:]), file=log)\n'
+            'os.execv(os.environ["REAL_BROWSER"], [os.environ["REAL_BROWSER"], *sys.argv[1:]])\n'
+        )
+        wrapper.chmod(0o755)
+        calls = self.tmp / 'browser-calls.jsonl'
+        env = dict(os.environ, OPENWIZ_CHROMIUM=str(wrapper), REAL_BROWSER=real_browser, BROWSER_CALLS=str(calls))
+        result = run('build', self.write(self.moments[:3]), '-o', self.tmp / 'spec.mp4',
+                     '--tts-command', self.voice_command(), cwd=Path.cwd(), env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        launches = [json.loads(line) for line in calls.read_text().splitlines()]
+        self.assertTrue(launches, 'expected Chromium to be launched for frame capture')
+        for argv in launches:
+            enabled = [arg for arg in argv if arg.startswith('--enable-features=')]
+            self.assertFalse(
+                any('CDPScreenshotNewSurface' in arg.split('=', 1)[1].split(',') for arg in enabled),
+                f'Chromium received CDPScreenshotNewSurface: {enabled}',
+            )
+        self.assertEqual(len(list((self.tmp / 'build').glob('frame-*.png'))), 3)
+
+    @unittest.skipUnless(can_render(), 'rendering needs ffmpeg, ffprobe, Chromium and playwright-core')
     def test_a_failed_or_silent_voice_for_one_moment_fails_the_build_and_names_it(self):
         helper = self.tmp / 'voice.py'
         helper.write_text(VOICE)

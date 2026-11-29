@@ -965,6 +965,97 @@ class Seed(Case):
         self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
 
 
+class RateLimit(Case):
+    RESET = 1795903200
+    RESET_ISO = '2026-11-28T22:00:00Z'
+
+    def rest_world(self, state='open', labels=('ready-for-agent',), blockers=(), parent=40):
+        self.update(
+            graphql_rate_limit=True,
+            rate_limit={'graphql': {'limit': 5000, 'remaining': 0, 'reset': self.RESET},
+                        'core': {'limit': 5000, 'remaining': 4200, 'reset': self.RESET}},
+            rest_issues={'41': {'number': 41, 'title': 'Export refuses an existing destination',
+                                'state': state, 'labels': [{'name': n} for n in labels], 'body': BODY}},
+            rest_blocked_by={'41': [{'number': n, 'state': s.lower(),
+                                     'state_reason': (r.lower() if r else None),
+                                     'html_url': f'https://github.com/{REPO}/issues/{n}'}
+                                    for n, s, r in blockers]},
+            rest_blocking={'41': [{'number': 44, 'state': 'open'}]},
+            rest_parent={'41': ({'number': parent} if parent is not None else None)},
+        )
+
+    def test_read_reports_rate_limit_and_reset_time_without_saying_unreadable(self):
+        self.update(
+            graphql_rate_limit=True,
+            rest_rate_limit=True,
+            rate_limit={'graphql': {'limit': 5000, 'remaining': 0, 'reset': self.RESET},
+                        'core': {'limit': 5000, 'remaining': 0, 'reset': self.RESET}},
+        )
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, out), (3, ''), out + err)
+        self.assertIn('rate limit', last(err).lower())
+        self.assertIn(self.RESET_ISO, last(err))
+        self.assertNotIn('cannot read', (out + err).lower())
+        self.assertNotIn('unreadable', (out + err).lower())
+        self.assertFalse(any('POST' in c for c in self.load().get('calls', [])))
+
+    def test_read_reports_graphql_rate_limit_when_rest_has_no_answer(self):
+        self.update(
+            graphql_rate_limit=True,
+            rate_limit={'graphql': {'limit': 5000, 'remaining': 0, 'reset': self.RESET}},
+        )
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, out), (3, ''), out + err)
+        self.assertIn('graphql', last(err).lower())
+        self.assertIn(self.RESET_ISO, last(err))
+        self.assertNotIn('cannot read', (out + err).lower())
+
+    def test_read_falls_back_to_rest_when_graphql_is_rate_limited(self):
+        self.rest_world(blockers=((39, 'CLOSED', 'COMPLETED'),))
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, out + err)
+        lines = out.splitlines()
+        self.assertIn('ticket #41: Export refuses an existing destination', lines)
+        self.assertIn('spec: #40', lines)
+        self.assertIn('blocked by: #39 CLOSED COMPLETED', lines)
+        self.assertIn('blocks: #44 OPEN', lines)
+        self.assertEqual(last(out), 'ready: yes')
+
+    def test_read_rest_fallback_preserves_dependency_and_label_gates(self):
+        self.rest_world(blockers=((39, 'CLOSED', 'NOT_PLANNED'),))
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (1, 'ready: no: #39 was closed as NOT_PLANNED'), err)
+        self.rest_world(labels=('ready-for-agent', 'needs-info'))
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (1, 'ready: no: needs-info is open'), err)
+        self.rest_world(parent=None)
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('spec: none', out.splitlines())
+
+    def test_read_rest_fallback_keeps_missing_ticket_exit_2(self):
+        self.rest_world()
+        code, out, err = self.run_ticket('read', REPO, '99')
+        self.assertEqual((code, out), (2, ''), out + err)
+        self.assertIn('cannot read', err)
+
+    def test_blocker_reason_falls_back_to_rest_on_graphql_rate_limit(self):
+        self.set_issue(41, issue(blockers=((39, 'CLOSED', 'NOT_PLANNED'),)))
+        self.update(
+            graphql_rate_limit=['39'],
+            rate_limit={'graphql': {'limit': 5000, 'remaining': 0, 'reset': self.RESET}},
+            rest_issues={'39': {'number': 39, 'state': 'closed', 'state_reason': 'not_planned'}},
+        )
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (1, 'ready: no: #39 was closed as NOT_PLANNED'), err)
+
+    def test_skill_text_routes_rate_limit_without_asking_on_ticket(self):
+        text = (HERE.parent / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertIn('exit 3', text)
+        self.assertIn('rate limit', text.lower())
+        self.assertIn('never ask on the ticket', text.lower())
+
+
 class SkillText(unittest.TestCase):
     def test_the_one_allowed_wait_finishes_push_and_matches_the_remote_tip(self):
         lines = (HERE.parent / 'SKILL.md').read_text(encoding='utf-8').splitlines()
@@ -1000,12 +1091,12 @@ class PaginatedLinks(Case):
                                        {'number': 45, 'state': 'OPEN'}],
                              'totalCount': 4}
         self.set_issue(41, value)
-        self.update(dependencies={'41': {'blocking': [
+        self.update(rest_blocking={'41': [
             {'number': 44, 'state': 'open'},
             {'number': 45, 'state': 'open'},
             {'number': 46, 'state': 'open'},
             {'number': 47, 'state': 'closed'},
-        ]}})
+        ]})
         code, out, err = self.run_ticket('read', REPO, '41')
         self.assertEqual(code, 0, err)
         lines = out.splitlines()
@@ -1024,24 +1115,24 @@ class PaginatedLinks(Case):
             {'number': 37, 'state': 'closed', 'state_reason': 'completed',
              'html_url': f'https://github.com/{REPO}/issues/37'},
         ]
-        self.update(dependencies={'41': {'blocked_by': base_deps + [
+        self.update(rest_blocked_by={'41': base_deps + [
             {'number': 38, 'state': 'open', 'state_reason': None,
              'html_url': f'https://github.com/{REPO}/issues/38'},
-        ]}})
+        ]})
         code, out, err = self.run_ticket('read', REPO, '41')
         self.assertEqual((code, last(out)), (1, 'ready: no: #38 is open'), err)
 
-        self.update(dependencies={'41': {'blocked_by': base_deps + [
+        self.update(rest_blocked_by={'41': base_deps + [
             {'number': 38, 'state': 'closed', 'state_reason': 'not_planned',
              'html_url': f'https://github.com/{REPO}/issues/38'},
-        ]}})
+        ]})
         code, out, err = self.run_ticket('read', REPO, '41')
         self.assertEqual((code, last(out)), (1, 'ready: no: #38 was closed as NOT_PLANNED'), err)
 
-        self.update(dependencies={'41': {'blocked_by': base_deps + [
+        self.update(rest_blocked_by={'41': base_deps + [
             {'number': 38, 'state': 'closed', 'state_reason': 'completed',
              'html_url': f'https://github.com/{REPO}/issues/38'},
-        ]}})
+        ]})
         code, out, err = self.run_ticket('read', REPO, '41')
         self.assertEqual((code, last(out)), (0, 'ready: yes'), err)
 
@@ -1049,20 +1140,20 @@ class PaginatedLinks(Case):
         value = issue()
         value['blocking'] = {'nodes': [{'number': 44, 'state': 'OPEN'}], 'totalCount': 4}
         self.set_issue(41, value)
-        self.update(dependencies={'41': {'blocking': [
+        self.update(rest_blocking={'41': [
             {'number': 44, 'state': 'open'},
             {'number': 45, 'state': 'open'},
-        ]}})
+        ]})
         code, out, err = self.run_ticket('read', REPO, '41')
         self.assertEqual((code, out), (2, ''))
         self.assertIn('incomplete blocker data in blocking', err)
 
-        self.update(dependencies={'41': {'blocking': [
+        self.update(rest_blocking={'41': [
             {'number': True, 'state': 'open'},
             {'number': 45, 'state': 'open'},
             {'number': 46, 'state': 'open'},
             {'number': 47, 'state': 'open'},
-        ]}})
+        ]})
         code, out, err = self.run_ticket('read', REPO, '41')
         self.assertEqual((code, out), (2, ''))
         self.assertIn('incomplete blocker data in blocking', err)

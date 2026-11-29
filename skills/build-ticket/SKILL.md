@@ -8,7 +8,7 @@ version: 0.3.0
 
 You are the **builder** for one ticket: one merged pull request, one thread, your own branch. Never review, merge, delegate or start a helper. Work unattended: questions go on the ticket, never to the user. **Never wait awake:** no watcher, poll loop or `sleep` for CI, a review or another thread; end the turn, and the fleet's next message wakes you. The one wait this rule allows is finishing `git push` and its pre-push hook in the same turn, then confirming the remote tip equals its local head before the turn ends. **Never end your turn while a command you started is still running, or before your pull request exists,** unless you have posted a blocker or are waiting on an `Approach note`.
 
-`T="python3 -I <this skill's folder>/scripts/ticket.py"` and `C="python3 -I <this skill's folder>/../launch-fleet/scripts/context.py"`. Each `$T` command prints a short result; exit 1 is a refusal whose last line says why, exit 2 an unreadable input (stop and ask on the ticket).
+`T="python3 -I <this skill's folder>/scripts/ticket.py"`, `C="python3 -I <this skill's folder>/../launch-fleet/scripts/context.py"`. `$T` prints a short result: exit 1 refusal, exit 2 unreadable (ask on ticket), exit 3 rate limit (wait if reset is near, else end turn; never ask on the ticket).
 
 **Status note** ([agent status contract](../../contracts/agent-status.v1.md)): at each step run `python3 -I <this skill's folder>/../launch-fleet/scripts/status.py write --repo <repo> --ticket <N> --agent builder --harness <harness> --model <model> --skills <skills> --state <state> --step <step>` with each value quoted. `<skills>` lists each skill you ran as `<skill>@<version>`, at the `version:` of that skill's `SKILL.md` front matter; `<step>` is one public sentence. `<state>` is `working` at your claim (keep the note id it prints and add `--note <id>` to every later write), `asking` when you ask, `working` when you resume, `done --pr <url>` at each hand-back and at merge. `status.py` refuses a private or malformed value and sets and clears `needs-info` itself. Exit 3: another builder holds the ticket; stop.
 
@@ -22,7 +22,7 @@ You are the **builder** for one ticket: one merged pull request, one thread, you
 
 ## 1. Read
 
-1. `$T read <repo> <N>`: the title, owned paths with their repositories, relies-on, blockers and blocked tickets. It prints `ready: yes` only once every blocker is closed as completed and the fleet started the ticket; on `ready: no`, report that blocker on the ticket and claim nothing.
+1. `$T read <repo> <N>`: title, owned paths and repos, relies-on, blockers and blocked tickets. `ready: yes` requires every blocker closed completed and a fleet start; on `ready: no`, report the blocker on the ticket and claim nothing.
 2. Read the ticket, its comments, the parent spec and tickets it blocks, then the rest, for fit, never scope. Read the confirmed grill's glossary, decision tree and parked list; use its names, leave parked items unbuilt, and ask with a summary and pointer if it disagrees.
 3. Once per session, run `$C builder` from the project checkout and read the project's `AGENTS.md` or `CLAUDE.md` (unless the harness already loaded it); it replaces reading `fleet.md`, `triage-labels.md` and `domain.md` whole. On a later turn run it again only when a blob ID its header lists has changed.
 

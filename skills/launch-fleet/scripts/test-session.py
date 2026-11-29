@@ -1454,6 +1454,60 @@ class Session(unittest.TestCase):
         self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 13, 'skill': 'review-ticket',
                                           'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
 
+    def test_a_withdrawn_pre_pr_builder_note_does_not_block_review_admission(self):
+        self.tickets(5)
+        self.note(5, 'builder', harness='Google Antigravity', model='neon-medium', state='asking')
+        self.comment(5, 'launch-fleet: start withdrawn')
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='codex', model='gpt-6.2-sol', state='done')
+        self.green(12, 5)
+        process = self.session()
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the reviewer', process)
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                          'harness': 'claude', 'model': 'synthetic-table-builder'}])
+
+    def test_a_withdrawn_builder_with_pr_or_checked_branch_still_blocks_as_conflicting(self):
+        self.tickets(5, 6)
+        self.note(5, 'builder', pr=12, harness='Google Antigravity', model='neon-medium', state='asking')
+        self.comment(5, 'launch-fleet: start withdrawn')
+        self.note(5, 'builder', pr=12, harness='codex', model='gpt-6.2-sol', state='done')
+        self.green(12, 5)
+        self.comment(6, 'launch-fleet: start checked, branch room/6-old')
+        self.note(6, 'builder', harness='Google Antigravity', model='neon-medium', state='asking')
+        self.comment(6, 'launch-fleet: start withdrawn')
+        self.note(6, 'builder', pr=13, harness='codex', model='gpt-6.2-sol', state='done')
+        self.green(13, 6)
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn("needs you: #5's builder family is unknown or conflicting", out)
+        self.assertIn("#6's builder family is unknown or conflicting", out)
+        self.assertEqual(self.starts(), [])
+
+    def test_a_withdrawn_pre_pr_builder_without_replacement_fails_closed(self):
+        self.tickets(5)
+        self.note(5, 'builder', harness='Google Antigravity', model='neon-medium', state='asking')
+        self.comment(5, 'launch-fleet: start withdrawn')
+        self.green(12, 5)
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn("needs you: #5's builder family is unknown or conflicting (no builder status note)", out)
+        self.assertEqual(self.starts(), [])
+
+    def test_a_contender_start_withdrawn_after_done_builder_keeps_active_builder(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: started')
+        self.note(5, 'builder', pr=12, harness='Claude Code', model='Opus 5.5', state='done')
+        self.comment(5, 'launch-fleet: start withdrawn')
+        self.green(12, 5)
+        process = self.session()
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the reviewer', process)
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                          'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
+
     def test_refusal_records_definite_non_starts_and_leaves_unknown_for_reconciliation(self):
         spec = importlib.util.spec_from_file_location('session_unit', HERE / 'session.py')
         mod = importlib.util.module_from_spec(spec)

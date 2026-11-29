@@ -430,7 +430,20 @@ class Session:
             effort is not None and note['model'] == default[:-len('default effort')] + effort + ' effort')
 
     def builder_notes(self, n):
-        return [f for c in self.thread(n) for f in [status.parse(c['body'])] if f and f['agent'] == 'builder']
+        comments = sorted(self.thread(n), key=lambda c: c['id'])
+        resets = re.compile(r'launch-fleet: (?:start (?:withdrawn|failed|refused|not tried)|archived)(?:$|[ :,])')
+        checked = [c['id'] for c in comments if first(c).startswith('launch-fleet: start checked, branch ')]
+        reset_ids = [c['id'] for c in comments if resets.match(first(c))]
+        notes = []
+        for c in comments:
+            f = status.parse(c['body'])
+            if not (f and f['agent'] == 'builder'):
+                continue
+            if (f['state'] != 'done' and not f.get('pr')
+                    and any(r > c['id'] and not any(b < r for b in checked) for r in reset_ids)):
+                continue
+            notes.append(f)
+        return notes
 
     def roster_builder_models(self, n, note, roster):
         if roster is None:

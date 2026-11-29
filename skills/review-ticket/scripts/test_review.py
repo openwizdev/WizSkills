@@ -130,8 +130,9 @@ Next: none open. It merges by the project's merge rules.
 LATE_PRE = ("- **R5 [pre-existing]** `src/cli.rs:12` (Sweep) Help exits 0 on a bad flag. Fix: exit 2. "
             "Pre-existing issue: #62.\n  Late: the first review read the CLI only for the export flag.")
 FAKE_GH = r'''#!/usr/bin/env python3
-import base64, json, os, sys
+import base64, json, os, re, sys
 from pathlib import Path
+from urllib.parse import parse_qs, unquote
 path = Path(os.environ["FIXTURE"])
 w = json.loads(path.read_text())
 args = sys.argv[1:]
@@ -170,6 +171,23 @@ if post:
             "labels": [{"name": n} for n in payload.get("labels", [])]}
     issues.append(item)
     done(None if w.get("lose") else item, 1 if w.get("lose") else 0)
+if parts[0:2] == ["search", "issues"]:
+    if w.get("search_stale"):
+        done({"total_count": 0, "incomplete_results": False, "items": []})
+    if w.get("search_fail"):
+        done(None, 1)
+    if w.get("search_incomplete"):
+        done({"total_count": 1, "incomplete_results": True, "items": []})
+    q = unquote(parse_qs(url.split("?", 1)[1]).get("q", [""])[0])
+    m_repo = re.search(r"repo:(\S+)", q)
+    m_phrase = re.search(r'"([^"]+)"', q)
+    target = m_repo.group(1) if m_repo else ""
+    phrase = m_phrase.group(1) if m_phrase else ""
+    if w["writes"] and w.get("hidden_issue_reads", 0):
+        w["hidden_issue_reads"] -= 1
+        done({"total_count": 0, "incomplete_results": False, "items": []})
+    items = [i for i in w["issues"].get(target, []) if not phrase or phrase in (i.get("title") or "")]
+    done({"total_count": len(items), "incomplete_results": False, "items": items})
 if len(parts) == 3:
     done({"full_name": repo, "default_branch": "main"})
 if parts[3] == "pulls":
@@ -203,11 +221,27 @@ if parts[3] == "compare":
 if parts[3] == "issues" and len(parts) == 6:
     w.update(w.pop("after_comments", {}))
     done([w["comments"].get(repo + "#" + parts[4], [])])
-if parts[3] == "issues" and len(parts) == 4:
+if parts[3] == "issues" and len(parts) == 5:
     if w["writes"] and w.get("hidden_issue_reads", 0):
         w["hidden_issue_reads"] -= 1
-        done([[]])
-    done([w["issues"].get(repo, [])])
+        done(None, 1)
+    found = [i for i in w["issues"].get(repo, []) if str(i.get("number")) == parts[4]]
+    done({**found[0], **w.get("read_back_fields", {})}) if found else done(None, 1)
+if parts[3] == "issues" and len(parts) == 4:
+    if "--slurp" in args and w.get("history_fail"):
+        done(None, 1)
+    if "sort=created" in url and "recent_override" in w:
+        done(w["recent_override"], 1 if w["recent_override"] is None else 0)
+    if w["writes"] and w.get("hidden_issue_reads", 0):
+        w["hidden_issue_reads"] -= 1
+        done([[]] if "--slurp" in args else [])
+    items = w["issues"].get(repo, [])
+    if "state=open" in url:
+        items = [i for i in items if i.get("state", "open") == "open"]
+    labels = parse_qs(url.partition("?")[2]).get("labels", [])
+    if labels:
+        items = [i for i in items if any(label["name"] in labels for label in i.get("labels", []))]
+    done([items] if "--slurp" in args else items)
 done(None, 4)
 '''
 
@@ -1132,6 +1166,75 @@ class Review(unittest.TestCase):
         self.assertEqual((out.returncode, out.stdout.strip()),
                          (1, "unknown: not found on read-back; list the issues before filing again"))
         self.assertEqual(self.state()["writes"], 1)
+
+    def test_follow_up_finds_unindexed_duplicates_from_the_repository(self):
+        title = "Help says zip archive file (polish for #41, R2)"
+        for name, state, label, recent in (
+                ("recent closed", "closed", "triage: new", {}),
+                ("recent relabeled", "open", "triaged", {}),
+                ("failed recent read", "open", "triage: new", {"recent_override": None}),
+                ("malformed recent read", "open", "triage: new", {"recent_override": {}})):
+            with self.subTest(name):
+                issue = {"number": 68, "state": state, "title": title, "labels": [{"name": label}]}
+                self.world({"search_stale": True, "issues": {PRODUCT: [issue]}, **recent})
+                out = self.follow_up()
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "already filed #68"),
+                                 out.stdout + out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
+
+    def test_follow_up_stops_when_neither_repository_listing_is_available(self):
+        self.world({"recent_override": None, "history_fail": True, "search_stale": True})
+        out = self.follow_up()
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("cannot read", out.stderr)
+        self.assertEqual(self.state()["writes"], 0)
+
+    def test_follow_up_recovers_unindexed_create_outside_the_recent_page(self):
+        self.world({"lose": True, "recent_override": [], "search_stale": True})
+        out = self.follow_up()
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+        self.assertEqual(self.state()["writes"], 1)
+        calls = self.state()["calls"]
+        paginated = [" ".join(c) for c in calls if "--paginate" in c and f"repos/{PRODUCT}/issues?" in " ".join(c)]
+        self.assertTrue(paginated, calls)
+        self.assertTrue(all("labels=triage%3A%20new" in c for c in paginated), paginated)
+
+    def test_follow_up_recovery_reads_labeled_recent_page_without_full_repo_pagination(self):
+        self.world({"lose": True, "search_stale": True})
+        out = self.follow_up()
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+        self.assertEqual(self.state()["writes"], 1)
+        calls = [" ".join(c) for c in self.state()["calls"]]
+        self.assertTrue(any("labels=triage%3A%20new&sort=created&direction=desc" in c for c in calls), calls)
+        self.assertFalse(any("--paginate" in c and f"repos/{PRODUCT}/issues?" in c for c in calls), calls)
+
+    def test_follow_up_does_not_confirm_a_mismatched_direct_read_back(self):
+        for fields in ({"number": 71}, {"body": "Different finding."}, {"body": []}):
+            with self.subTest(fields=fields):
+                self.world({"read_back_fields": fields})
+                out = self.follow_up()
+                self.assertEqual((out.returncode, out.stdout.strip()),
+                                 (1, "unknown: not found on read-back; list the issues before filing again"))
+                self.assertEqual(self.state()["writes"], 1)
+
+    def test_follow_up_avoids_paginating_all_historical_issues_and_reads_back_by_number(self):
+        out = self.follow_up()
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+        calls = self.state()["calls"]
+        self.assertFalse(any("--paginate" in c and f"repos/{PRODUCT}/issues?" in " ".join(c) for c in calls), calls)
+        self.assertTrue(any(f"repos/{PRODUCT}/issues/70" in c for c in calls), calls)
+
+    def test_follow_up_falls_back_to_paginated_list_when_search_fails_or_is_incomplete(self):
+        closed_dup = {"number": 68, "state": "closed", "labels": [{"name": "triage: new"}],
+                      "title": "Help says zip archive file (polish for #41, R2)"}
+        for flag in ("search_fail", "search_incomplete"):
+            with self.subTest(flag):
+                self.world({flag: True, "recent_override": [], "issues": {PRODUCT: [closed_dup]}})
+                out = self.follow_up()
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "already filed #68"), out.stdout + out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
+                calls = self.state()["calls"]
+                self.assertTrue(any("--paginate" in c and f"repos/{PRODUCT}/issues?" in " ".join(c) for c in calls), calls)
 
     def test_follow_up_label_must_be_unique(self):
         for name, labels in {"none": LABELS.replace("| `needs-triage` | `triage: new` | Sort it |\n", ""),

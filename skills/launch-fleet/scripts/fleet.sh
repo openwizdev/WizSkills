@@ -1985,7 +1985,7 @@ def ticket_lines_now($s): . as $t
     elif (is_planned($s) | not) then empty
     elif (looks | length) > 0 then records as $rs | looks[] | look($t.number; $rs; .)
     elif is_person($s) then
-      (if release_due($s) then "release #\(.number): approved again since its hold; take the held label off" else empty end),
+      (if release_due($s) then "release #\(.number): approved again since its hold; restore \($W.labels["ready-for-human"]) and remove held" else empty end),
       (if has_role("ready-for-human") and (labelled_held | not) and (held($s) | not)
           and all(.blockedBy.nodes[]; blocker_done) and (.blockedBy.pageInfo.hasNextPage | not)
           and (any(records[]; .r | test("^told the user\\b")) | not)
@@ -1993,7 +1993,7 @@ def ticket_lines_now($s): . as $t
     else
       ref_looks,
       ordering_lines($s),
-      (if release_due($s) and (ordering_hold == null) then "release #\(.number): approved again since its hold; take the held label off" else empty end),
+      (if release_due($s) and (ordering_hold == null) then "release #\(.number): approved again since its hold; restore \($W.labels["ready-for-agent"]) and remove held" else empty end),
       (if building then due_notes($s)[]
         | "note #\($t.number): \(.files | join(", ")) changed in #\(.pr); tell its builder\($t | bthread)"
         else empty end),

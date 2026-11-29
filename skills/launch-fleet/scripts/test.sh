@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1111
+CASES=1115
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -1632,18 +1632,28 @@ expect 'a held ticket does not start, even with its label still on' 0 check.json
 expect 'a held label stops a start; with no hold of launch-fleet'"'"'s behind it, it is left on' 0 check.json 'merge12 | issue(13; .labels += ["held"])' -- check < /dev/null
 expect 'held, labelled, and no new approval yet: quiet' 0 check.json 'merge12 | contract23 | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held"])' -- check < /dev/null
 expect 'a new approval after the hold: the held label comes off first' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-agent"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'a held label put on after launch-fleet'"'"'s hold ended is not launch-fleet'"'"'s to release (Sol R4)' 0 check.json 'merge12 | contract23 | held_at(13; "10:59") | say(13; 1301; "11:00"; "launch-fleet: held for #23: contract changed, re-approve.") | approve(10; 1002; "11:30"; 2; [11, 12, 13, 14]) | issue(13; .labels = ["held"]) | held_at(13; "11:45")' -- check < /dev/null
 expect 'launch-fleet'"'"'s hold of a ticket already labelled held is launch-fleet'"'"'s to release' 0 check.json 'merge12 | contract23 | issue(13; .labels = ["held"]) | held_at(13; "10:00") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'launch-fleet holds again after a release: an older approval does not release it' 0 check.json 'merge12 | contract23 | held_at(13; "10:59") | say(13; 1301; "11:00"; "launch-fleet: held for #23: contract changed, re-approve.") | approve(10; 1002; "11:30"; 2; [11, 12, 13, 14]) | merged_pr(24; 98; "11:40"; [changed("contracts/widget.v1.md"; "modified")]) | issue(13; .labels = ["held"]) | held_at(13; "11:49") | say(13; 1302; "11:50"; "launch-fleet: held for #24: contract changed, re-approve.")' -- check < /dev/null
 expect 'launch-fleet holds again after a release: a newer approval releases it' 0 check.json 'merge12 | contract23 | held_at(13; "10:59") | say(13; 1301; "11:00"; "launch-fleet: held for #23: contract changed, re-approve.") | approve(10; 1002; "11:30"; 2; [11, 12, 13, 14]) | merged_pr(24; 98; "11:40"; [changed("contracts/widget.v1.md"; "modified")]) | issue(13; .labels = ["held"]) | held_at(13; "11:49") | say(13; 1302; "11:50"; "launch-fleet: held for #24: contract changed, re-approve.") | approve(10; 1003; "11:55"; 3; [11, 12, 13, 14])' -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'a held ticket starts once a new revision approves it' 0 check.json 'merge12 | contract23 | say(13; 1301; "11:10"; "launch-fleet: held for #23") | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check <<EOF
 start #13: W3: widget page (spec #10)
+EOF
+expect 'contract release: removing held without restoring ready-for-agent strands the ticket' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = []) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
+expect 'contract release: restoring ready-for-agent and removing held admits the ticket' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["ready-for-agent"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check <<EOF
+start #13: W3: widget page (spec #10)
+EOF
+expect 'contract release: names custom configured ready-for-agent label' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "agent-go"], 14]) @@then@@ .files["docs/agents/triage-labels.md"] |= sub("[|] `ready-for-agent` [|] `ready-for-agent`"; "| `ready-for-agent` | `agent-go`")' -- check <<EOF
+release #13: approved again since its hold; restore agent-go and remove held
+EOF
+expect 'contract release: names custom configured ready-for-human label' 0 check.json 'merge12 | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "human-step"], 14]) @@then@@ .files["docs/agents/triage-labels.md"] |= sub("[|] `ready-for-human` [|] `ready-for-human`"; "| `ready-for-human` | `human-step`")' -- check <<EOF
+release #13: approved again since its hold; restore human-step and remove held
 EOF
 expect 'merged pull requests read across pages, files cached' 0 check.json 'contract23 | merged_pr(24; 98; "10:30"; [changed("README.md"; "modified")]) | merged_pr(25; 97; "10:40"; [changed("docs/widgets/a.md"; "modified"), changed("docs/widgets/b.md"; "modified"), changed("docs/widgets/c.md"; "added")]) | say(13; 1301; "10:50"; "launch-fleet: start checked, thread thr_syn13, branch room/13-widget-cccc")' FAKE_GH_PAGE=1 -- holds <<EOF
 note #12: contracts/widget.v1.md changed in #23; tell its builder, thread thr_syn12
@@ -1948,7 +1958,7 @@ person #13: W3: widget page (spec #10) is ready, and only the user can do it
 EOF
 expect 'a held person'"'"'s ticket stays quiet until approved again' 0 check.json 'merge12 | issue(13; .labels = ["held"]) | approve(10; 1002; "09:50"; 2; [11, 12, [13, "ready-for-human"], 14]) | contract23 | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.")' -- check < /dev/null
 expect 'a person'"'"'s ticket approved again since its hold is released before it is announced' 0 check.json 'merge12 | issue(13; .labels = ["held", "ready-for-human"]) | approve(10; 1002; "09:50"; 2; [11, 12, [13, "ready-for-human"], 14]) | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | approve(10; 1003; "11:20"; 3; [11, 12, [13, "ready-for-human"], 14])' -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-human and remove held
 EOF
 
 ### The check: approvals and the spec
@@ -2135,7 +2145,7 @@ look #10: its latest machine plan approval's revision text is not the plan its f
 EOF
 expect 'machine: a revision after a contract hold leaves the hold to the owner (R1)' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-agent"]) | machine(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
 expect 'machine: the owner'"'"'s re-approval releases a contract hold under a machine-current plan (R1)' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-agent"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14]) | machine(10; 1003; "11:30"; 3; [11, 12, 13, 14])' -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 FP=$(fp12 check.json 'merge12 | machine_only @@then@@ issue(14; .blockedBy = [12])' 10)
 expect 'machine: a plan changed since its machine approval starts nothing' 0 check.json 'merge12 | machine_only @@then@@ issue(14; .blockedBy = [12])' -- check <<EOF
@@ -4344,7 +4354,7 @@ expect 'OB7a: a newer live hold keeps an approved contract hold held' 0 check.js
 expect 'OB7a: a newer plain hold instruction keeps an approved contract hold held' 0 check.json "$OB7A | edit(13; 1302; \"11:40\"; \"Orchestrator (ops): **held for production/live: wait for the live check too.**\")" -- check < /dev/null
 expect 'OB7a: a manual hold older than the approval stays unresolved' 0 check.json "$OB7A | issue(13; .comments |= map(if .id == 1302 then .at = at(\"11:10\") else . end))" -- check < /dev/null
 expect 'OB7a: a manual hold before the latest held label event does not block this contract release' 0 check.json "$OB7A | issue(13; .comments |= map(if .id == 1302 then .id = 1300 | .at = at(\"10:30\") else . end) | .comments |= sort_by(.id))" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 
 ### #2112 (OB7): a contract release passes only a complete, unchanged cutoff.
@@ -4352,22 +4362,22 @@ OB7=$(cat "$FIX/ops-on1/release-races/world.jq")
 OB7LATE='merged_pr(26; 99; "11:45"; [changed("contracts/widget.v1.md"; "modified")])'
 OB7CLAIM='say(13; 1303; "11:55"; "launch-fleet: release starting 1301")'
 expect 'OB7: an answered contract hold with nothing newer is released' 0 check.json "$OB7" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a later contract merge does not block release' 0 check.json "$OB7 | $OB7LATE" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a wake releases the existing hold after a later merge' 0 check.json "$OB7 | $OB7LATE" -- wake 13 <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a renamed contract does not block release' 0 check.json "$OB7 | merged_pr(26; 99; \"11:45\"; [{filename: \"contracts/widget.v2.md\", status: \"renamed\", previous_filename: \"contracts/widget.v1.md\"}])" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a deleted contract does not block release' 0 check.json "$OB7 | merged_pr(26; 99; \"11:45\"; [changed(\"contracts/widget.v1.md\"; \"removed\")])" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a person'"'"'s ticket releases after a later contract merge' 0 check.json "$OB7 | approve(10; 1003; \"11:35\"; 3; [11, 12, [13, \"ready-for-human\"], 14]) | $OB7LATE" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-human and remove held
 EOF
 expect 'OB7: a plan changed since its approval releases nothing' 0 check.json "$OB7 @@then@@ issue(14; .blockedBy = [12])" -- check <<EOF
 re-approve #10: changed since revision 2 (fingerprint now e9f6f2a713ac)
@@ -4379,10 +4389,10 @@ EOF
 expect 'OB7: a partial relabel under an unresolved claim starts nothing' 0 check.json "$OB7 | issue(13; .labels = [\"ready-for-agent\"]) | $OB7CLAIM" -- check < /dev/null
 expect 'OB7: a newer manual hold keeps the contract hold held' 0 check.json "$OB7 | say(13; 1302; \"11:40\"; \"launch-fleet: held manual: owner decision required\")" -- check < /dev/null
 expect 'OB7: a noted contract merge after approval does not block release' 0 check.json "$OB7 | $OB7LATE | say(13; 1304; \"11:46\"; \"launch-fleet: noted #26\")" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a contract merge at the approval time does not block release' 0 check.json "$OB7 | merged_pr(26; 99; \"11:30\"; [changed(\"contracts/widget.v1.md\"; \"modified\")])" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 
 # #2112 (OB7): ON1 evidence checks; the release effect stays disabled.

@@ -1898,5 +1898,238 @@ class OverloadAlarm(unittest.TestCase):
         self.assertEqual((healthy.returncode, admitted['allowed'], admitted['level']), (0, True, 'healthy'))
 
 
+CROSS_REPO = 'synthetic-owner/synthetic-sibling'
+
+CROSS_GH = WORLD + r'''
+import re
+
+args = sys.argv[1:]
+
+if args[:2] == ['api', '-i'] or any('/actions/runs' in arg for arg in args):
+    base_gh = os.path.join(os.environ['HOME'], 'bin/gh-home')
+    os.execv(base_gh, [base_gh, *args])
+
+
+def flag(name):
+    for i, a in enumerate(args):
+        if a in ('-f', '-F') and i + 1 < len(args) and args[i + 1].startswith(name + '='):
+            return args[i + 1].split('=', 1)[1]
+    raise AssertionError('missing ' + name)
+
+
+def out(value):
+    if '--include' in args:
+        sys.stdout.write('HTTP/2.0 200 OK\r\n\r\n')
+    sys.stdout.write(json.dumps(value))
+    sys.exit(0)
+
+
+def main(w):
+    if args[:2] == ['pr', 'view']:
+        repo = args[args.index('--repo') + 1]
+        key = args[2] if repo == w['repo'] else '%s#%s' % (repo, args[2])
+        pr = w['prs'][key]
+        out({'state': pr['state'], 'statusCheckRollup': pr['checks']})
+
+    api_path = next((a for a in args if a.startswith('repos/')), '')
+    m = re.match(r'^repos/([^/]+/[^/]+)/(.+)$', api_path)
+    if not m:
+        print('unexpected gh call: %s' % ' '.join(args), file=sys.stderr)
+        sys.exit(1)
+    repo, tail = m.group(1), m.group(2)
+    rest = tail.split('?')[0].split('/')
+    method = args[args.index('--method') + 1] if '--method' in args else 'GET'
+    comments_key = 'comments' if repo == w['repo'] else 'other_comments'
+    w.setdefault('other_comments', {})
+    if rest == ['contents', 'docs', 'agents', 'fleet.md']:
+        if repo != w['repo']:
+            sys.exit(1)
+        sys.stdout.write(w['fleet_md'])
+        sys.exit(0)
+    if rest[0] == 'issues' and rest[2:] == ['sub_issues']:
+        page = [{'number': int(n), 'state': t['state'].lower()} for n, t in sorted(w['tickets'].items())]
+        out([page] if '--slurp' in args else page)
+    if rest[0] == 'issues' and rest[2:] == ['comments'] and method == 'POST':
+        w['next_id'] += 1
+        c = {'id': w['next_id'], 'body': flag('body'), 'user': {'login': w['me']},
+             'created_at': now(), 'updated_at': now()}
+        w[comments_key].setdefault(rest[1], []).append(c)
+        out(c)
+    if rest[0] == 'issues' and rest[2:] == ['comments']:
+        if rest[1] == '12' and repo in w.get('unreadable_review_repos', []):
+            sys.exit(1)
+        page = w[comments_key].get(rest[1], []) if 'page=2' not in tail else []
+        out([page] if '--slurp' in args else page)
+    if rest[:2] == ['issues', 'comments']:
+        c = next(c for items in w[comments_key].values() for c in items if c['id'] == int(rest[2]))
+        if method == 'PATCH':
+            c.update(body=flag('body'), updated_at=now())
+        out(c)
+    print('unexpected gh call: %s' % ' '.join(args), file=sys.stderr)
+    sys.exit(1)
+
+
+with world() as w:
+    main(w)
+'''
+
+CROSS_FLEET = r'''
+import json, os, sys
+
+args = sys.argv[1:]
+with open(os.environ['FAKE_WORLD']) as f:
+    w = json.load(f)
+if args[0] == 'claim':
+    with open(os.path.join(os.environ['HOME'], 'claim.log'), 'a') as log:
+        log.write(json.dumps(args) + '\n')
+    print('go %s' % args[1])
+    sys.exit(0)
+if args[0] == 'overload':
+    os.execvp('sh', ['sh', os.environ['FAKE_REAL_FLEET'], *args])
+if args[0] in ('spec', 'every'):
+    for line in w.get('custom_due', []):
+        started = any(
+            c['body'].startswith('launch-fleet: review started ')
+            for p, items in w.get('other_comments', {}).items()
+            if ('#%s ' % p) in line
+            for c in items
+        )
+        if not started:
+            print(line)
+    sys.exit(0)
+print('unexpected fleet call: %s' % ' '.join(args), file=sys.stderr)
+sys.exit(1)
+'''
+
+
+class SessionRoutingAndIsolation(unittest.TestCase):
+    for _name, _fn in Session.__dict__.items():
+        if not _name.startswith('test_') and not _name.startswith('__'):
+            locals()[_name] = _fn
+    del _name, _fn
+
+    def test_blocked_review_still_merges_ready_pull_request_in_same_pass(self):
+        self.tickets(5, 6)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        self.note(5, 'builder', pr=12, harness='Codex')
+        self.note(6, 'builder', pr=13, harness='Claude Code')
+        self.green(12, 5)
+        self.green(13, 6)
+        self.comment(13, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(13, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(6, 'reviewer', pr=13, harness='Codex')
+        out = self.ended(self.session('--idle', '5', **self.guard()), 3)
+        self.assertIn("needs you: #5's builder family is unknown or conflicting", out)
+        self.assertIn('#13 merged', out)
+        self.assertIn('merged: #13 for #6 at ' + HEAD, out)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+        self.assertEqual(self.starts(), [])
+
+    def test_recheck_does_not_block_remaining_starts_reviews_or_merges_and_starts_no_duplicate_reviewer(self):
+        self.tickets(5, 6, 7, 8)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.comment(7, 'launch-fleet: start checked, branch room/7-synthetic')
+        self.comment(8, 'launch-fleet: start checked, branch room/8-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        self.note(7, 'builder', pr=13, harness='Claude Code')
+        self.note(8, 'builder', pr=14, harness='Claude Code')
+        self.green(13, 7)
+        self.green(14, 8)
+        self.comment(14, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(14, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(8, 'reviewer', pr=14, harness='Codex')
+        recheck_line = 're-check #12 for #5 at %s: tell its reviewer, thread run:synthetic-reviewer' % HEAD
+        original = (self.scripts / 'fleet.sh.src').read_text()
+        injected = original + (
+            "\nif args[0] == 'spec':\n"
+            "    print(%r)\n" % recheck_line
+        )
+        self.program(self.scripts / 'fleet.sh', injected)
+        out = self.ended(self.session('--idle', '5', **self.guard()), 3)
+        self.assertIn('needs you: ' + recheck_line, out)
+        self.assertIn('started #6', out)
+        self.assertIn('review of #13 started', out)
+        self.assertIn('#14 merged', out)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+        starts = self.starts()
+        self.assertEqual([(s['repository'], s['ticket'], s['skill']) for s in starts], [
+            (REPO, 6, 'build-ticket'),
+            (REPO, 13, 'review-ticket'),
+        ])
+
+    def test_cross_repo_review_does_not_start_a_run_outside_stop_all(self):
+        self.program(self.home / 'bin/gh-home', FAKE_GH)
+        self.program(self.home / 'bin/gh', CROSS_GH)
+        due = 'review %s#21 for #6 at %s: first review' % (CROSS_REPO, HEAD)
+        merge = 'merge #12 for #5 at %s: APPROVE and CI green' % HEAD
+        self.program(self.scripts / 'fleet.sh', CROSS_FLEET)
+        self.approved()
+        self.tickets(6)
+        self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
+        self.note(6, 'builder', harness='Claude Code')
+        self.change(lambda w: w.update(custom_due=[due, merge]))
+        self.change(lambda w: w['prs'].update({
+            '%s#21' % CROSS_REPO: {'ticket': 6, 'head': HEAD, 'state': 'OPEN', 'checks': []},
+        }))
+        runs = self.home / 'fleet-runs.json'
+        out = self.ended(self.session('--idle', '1', LAUNCH_FLEET_RUNS=str(runs), **self.guard()), 3)
+
+        env = dict(self.env, LAUNCH_FLEET_RUNS=str(runs))
+        checkout = self.home / 'checkout'
+        preview = subprocess.run([sys.executable, '-I', str(HERE / 'stop-all.py'), REPO, SPEC, '--dry-run'],
+                                 cwd=checkout, env=env, capture_output=True, text=True, timeout=30)
+        stop = subprocess.run([sys.executable, '-I', str(HERE / 'host.py'), 'stop', CROSS_REPO, '21'],
+                              cwd=checkout, env=env, capture_output=True, text=True, timeout=30)
+
+        self.assertEqual((preview.returncode, preview.stdout.splitlines()[-1]),
+                         (0, 'stop-all: no live runs'), preview.stderr)
+        self.assertEqual((stop.returncode, stop.stdout),
+                         (1, 'no run: #21 was not started through a driver\n'), stop.stderr)
+        self.assertEqual(self.starts(), [], 'a host run exists even though stop-all found no live runs')
+        self.assertIn('the review of %s#21 waits: the fleet run map only supports %s' % (CROSS_REPO, REPO), out)
+        self.assertIn('#12 merged', out)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+        self.assertFalse((self.home / 'claim.log').exists())
+        self.assertEqual(json.loads(self.world.read_text()).get('other_comments', {}), {})
+        self.assertFalse(runs.exists())
+        self.assertEqual(list(self.lock_dir.parent.glob('runs-*.json')), [])
+
+    def test_session_keeps_the_home_merge_bound_when_a_sibling_pr_has_the_same_number(self):
+        self.program(self.home / 'bin/gh-home', FAKE_GH)
+        self.program(self.home / 'bin/gh', CROSS_GH)
+        self.program(self.scripts / 'fleet.sh', CROSS_FLEET)
+        self.approved()
+        self.tickets(6)
+        self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
+        self.comment(6, status.body({
+            'agent': 'builder', 'state': 'done', 'harness': 'Claude Code', 'model': 'Opus 5.5',
+            'skills': 'build-ticket@0.2.1', 'step': 'handed back', 'time': stamp(),
+            'pr': 'https://github.com/%s/pull/12' % CROSS_REPO,
+        }))
+        self.change(lambda w: w.update(
+            custom_due=[
+                'review %s#12 for #6 at %s: first review' % (CROSS_REPO, HEAD),
+                'merge #12 for #5 at %s: APPROVE and CI green' % HEAD,
+            ],
+            unreadable_review_repos=[REPO, CROSS_REPO],
+        ))
+        guard = self.guard()
+        process = self.session(**guard)
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 2, out + err)
+        self.assertIn('#12 could not be read', err)
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(self.starts(), [])
+
+        self.change(lambda w: w.update(unreadable_review_repos=[CROSS_REPO]))
+        out = self.ended(self.session(**guard), 3)
+        self.assertIn('merged: #12 for #5 at ' + HEAD, out)
+        self.assertEqual([m[:3] for m in self.merges()], [['admit', REPO, '12'], ['merge', REPO, '12']])
+        self.assertEqual(self.starts(), [])
+        self.assertFalse((self.home / 'claim.log').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

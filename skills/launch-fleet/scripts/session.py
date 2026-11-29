@@ -25,8 +25,10 @@ NUMBER = re.compile(r'[1-9][0-9]{0,8}')
 WORD = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,119}')
 START = re.compile(r'start #([1-9][0-9]*): ')
 CHECKED = re.compile(r'check start #([1-9][0-9]*): thread run:\1, branch ([^ ,;]+)')
-REVIEW = re.compile(r'review #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): (?:first review|a fresh reviewer)'
-                    r'(?: \(retry after .*\))?')
+REVIEW = re.compile(r'review (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) for #([1-9][0-9]*) at '
+                    r'([0-9a-f]{40}): (?:first review|a fresh reviewer)(?: \(retry after .*\))?')
+RECHECK = re.compile(r're-check (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) for #([1-9][0-9]*) at '
+                     r'([0-9a-f]{40}): .+')
 MERGE = re.compile(r'merge #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): APPROVE and CI green')
 LEFT = re.compile(r'archive #[1-9][0-9]*: ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
@@ -47,7 +49,7 @@ def driver(harness):
 REVIEWS = {'claude': 'review_of_claude_built', 'codex': 'review_of_gpt_built', 'gemini': 'review_of_gemini_built'}
 WORKERS = ('Builder', 'Small builder', 'Fixer', 'Reviewer')
 FLAGS = re.compile(r'--provider (\S+) --model (\S+) --reasoning-level \S+')
-PR = re.compile(r'https://github\.com/[^/]+/[^/]+/pull/([1-9][0-9]*)')
+PR = re.compile(r'https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)')
 STATE = Path.home() / '.local/state/openwiz-heartbeat'
 TIMEOUT = 1000
 VERDICT = re.compile(r'VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})')
@@ -281,6 +283,13 @@ class Session:
         self.reconciled = []
         self.watch = {}
 
+    def valid_repo(self, repo):
+        return not repo or (bool(REPO.fullmatch(repo)) and repo.split('/')[1] not in ('.', '..'))
+
+    def pr_key(self, url):
+        found = PR.fullmatch(url or '')
+        return found[2] if found and found[1].lower() == self.repo.lower() else None
+
     def thread(self, number):
         if self.authors is None:
             try:
@@ -323,17 +332,17 @@ class Session:
             note = found[0] if found and found[0] and found[0]['agent'] == agent else None
             if not note or note['state'] == 'working':
                 return False
-            found_pr = PR.fullmatch(note.get('pr', ''))
-            if found_pr:
-                self.prs[found_pr[1]] = number
+            key = self.pr_key(note.get('pr', ''))
+            if key:
+                self.prs[key] = number
             self.watch.pop((agent, target), None)
             return True
         notes = self.notes(agent, number, since)
         if not notes or notes[-1]['state'] == 'working':
             return False
-        found = PR.fullmatch(notes[-1].get('pr', ''))
-        if found:
-            self.prs[found[1]] = number
+        key = self.pr_key(notes[-1].get('pr', ''))
+        if key:
+            self.prs[key] = number
         return True
 
     def restore(self):
@@ -344,9 +353,9 @@ class Session:
             comments = self.thread(n)
             starts = [c for c in comments if first(c).startswith(BUILT)]
             for f in (status.parse(c['body']) for c in comments):
-                found = f and f['agent'] == 'builder' and PR.fullmatch(f.get('pr', ''))
-                if found:
-                    self.prs[found[1]] = n
+                key = self.pr_key(f.get('pr', '')) if f and f['agent'] == 'builder' else None
+                if key:
+                    self.prs[key] = n
             if starts:
                 since = stamp(max(starts, key=lambda c: c['id']).get('created_at'))
                 notes = self.notes('builder', n, since)
@@ -740,7 +749,12 @@ class Session:
         if finished and not todo:
             raise Done(finished[0])
         for line in todo:
-            if not (START.match(line) or CHECKED.fullmatch(line) or REVIEW.fullmatch(line) or MERGE.fullmatch(line)):
+            review = REVIEW.fullmatch(line)
+            recheck = RECHECK.fullmatch(line)
+            if not (START.match(line) or CHECKED.fullmatch(line)
+                    or (review and self.valid_repo(review[1]))
+                    or (recheck and self.valid_repo(recheck[1]))
+                    or MERGE.fullmatch(line)):
                 raise NeedsYou(line)
             if line in self.acted:
                 raise NeedsYou('still due after this session did it: %s' % line)
@@ -765,21 +779,34 @@ class Session:
                                                        's' if len(ready) - room == 1 else '', self.a.max))
         stops = []
         for line in todo:
+            if RECHECK.fullmatch(line) and line not in stops:
+                stops.append(line)
+        for line in todo:
             review = REVIEW.fullmatch(line)
             if not review:
                 continue
+            pr_repo, p, n, head = review.groups()
+            cross = bool(pr_repo and pr_repo.lower() != self.repo.lower())
             try:
-                if self.review(*review.groups()):
+                if cross:
+                    raise NeedsYou('the review of %s#%s waits: the fleet run map only supports %s'
+                                   % (pr_repo, p, self.repo))
+                if self.review(p, n, head):
                     self.acted.add(line)
-                    did.append('review of #%s started' % review[1])
+                    did.append('review of #%s started' % p)
                     acted = True
             except NeedsYou as e:
                 if str(e) not in stops:
                     stops.append(str(e))
+        merges = [MERGE.fullmatch(line) for line in todo if MERGE.fullmatch(line)]
+        try:
+            acted = self.merge(merges, did) or acted
+        except NeedsYou as e:
+            if str(e) not in stops:
+                stops.append(str(e))
         if stops:
             raise NeedsYou('; '.join(stops))
-        merges = [MERGE.fullmatch(line) for line in todo if MERGE.fullmatch(line)]
-        return self.merge(merges, did) or acted
+        return acted
 
     def checks(self):
         text = self.fleet()

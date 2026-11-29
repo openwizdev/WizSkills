@@ -327,28 +327,35 @@ def _canonical_family(value):
     raise ValueError(f'unknown builder family {value!r}')
 
 
+def _review_candidates(models, excluded):
+    reviewer = models['roles']['reviewer']['choice']
+    fallbacks = models.get('reviewer_fallbacks', ())
+    if not excluded:
+        return [reviewer, *fallbacks]
+    if models['read'] == 'older_tables':
+        assignments = [models['reviews'][family]['choice'] for family in excluded]
+        primary = assignments[0]
+        return [primary] if all(choice == primary for choice in assignments) else []
+
+    for primary in (reviewer, models['roles']['builder']['choice']):
+        family = FAMILY.get(primary['provider'])
+        if family is not None and family not in excluded:
+            return [primary, *fallbacks]
+    return []
+
+
 def reviewer_order(models, refused=(), built=()):
     blocked = {f.lower() for f in refused}
     excluded = {_canonical_family(f) for f in built}
-    candidates = [models['roles']['reviewer']['choice'], *models.get('reviewer_fallbacks', ())]
-    if excluded:
-        if models.get('read') == 'older_tables':
-            candidates.extend(models['reviews'][f]['choice'] for f in ('claude', 'gpt', 'gemini'))
-        else:
-            candidates.append(models['roles']['builder']['choice'])
-    out, seen = [], set()
-    for c in candidates:
+    out = []
+    for c in _review_candidates(models, excluded):
         if c is None:
             continue
         family = FAMILY.get(c['provider'])
         if excluded and (family is None or family in excluded):
             continue
         aliases = set(REFUSAL_ALIASES.get(c['provider'], (c['provider'],)))
-        if aliases & blocked:
-            continue
-        key = (c['provider'], c['model'], c['effort'])
-        if key not in seen:
-            seen.add(key)
+        if not (aliases & blocked) and (not excluded or c not in out):
             out.append(c)
     return out
 

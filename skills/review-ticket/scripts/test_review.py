@@ -172,6 +172,8 @@ if post:
     issues.append(item)
     done(None if w.get("lose") else item, 1 if w.get("lose") else 0)
 if parts[0:2] == ["search", "issues"]:
+    if w.get("search_stale"):
+        done({"total_count": 0, "incomplete_results": False, "items": []})
     if w.get("search_fail"):
         done(None, 1)
     if w.get("search_incomplete"):
@@ -224,14 +226,21 @@ if parts[3] == "issues" and len(parts) == 5:
         w["hidden_issue_reads"] -= 1
         done(None, 1)
     found = [i for i in w["issues"].get(repo, []) if str(i.get("number")) == parts[4]]
-    done(found[0]) if found else done(None, 1)
+    done({**found[0], **w.get("read_back_fields", {})}) if found else done(None, 1)
 if parts[3] == "issues" and len(parts) == 4:
+    if "--slurp" in args and w.get("history_fail"):
+        done(None, 1)
+    if "sort=created" in url and "recent_override" in w:
+        done(w["recent_override"], 1 if w["recent_override"] is None else 0)
     if w["writes"] and w.get("hidden_issue_reads", 0):
         w["hidden_issue_reads"] -= 1
         done([[]] if "--slurp" in args else [])
     items = w["issues"].get(repo, [])
     if "state=open" in url:
         items = [i for i in items if i.get("state", "open") == "open"]
+    labels = parse_qs(url.partition("?")[2]).get("labels", [])
+    if labels:
+        items = [i for i in items if any(label["name"] in labels for label in i.get("labels", []))]
     done([items] if "--slurp" in args else items)
 done(None, 4)
 '''
@@ -1158,6 +1167,43 @@ class Review(unittest.TestCase):
                          (1, "unknown: not found on read-back; list the issues before filing again"))
         self.assertEqual(self.state()["writes"], 1)
 
+    def test_follow_up_finds_unindexed_duplicates_from_the_repository(self):
+        title = "Help says zip archive file (polish for #41, R2)"
+        for name, state, label, recent in (
+                ("recent closed", "closed", "triage: new", {}),
+                ("recent relabeled", "open", "triaged", {}),
+                ("failed recent read", "open", "triage: new", {"recent_override": None}),
+                ("malformed recent read", "open", "triage: new", {"recent_override": {}})):
+            with self.subTest(name):
+                issue = {"number": 68, "state": state, "title": title, "labels": [{"name": label}]}
+                self.world({"search_stale": True, "issues": {PRODUCT: [issue]}, **recent})
+                out = self.follow_up()
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "already filed #68"),
+                                 out.stdout + out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
+
+    def test_follow_up_stops_when_neither_repository_listing_is_available(self):
+        self.world({"recent_override": None, "history_fail": True, "search_stale": True})
+        out = self.follow_up()
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("cannot read", out.stderr)
+        self.assertEqual(self.state()["writes"], 0)
+
+    def test_follow_up_recovers_unindexed_create_outside_the_recent_page(self):
+        self.world({"lose": True, "recent_override": [], "search_stale": True})
+        out = self.follow_up()
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+        self.assertEqual(self.state()["writes"], 1)
+
+    def test_follow_up_does_not_confirm_a_mismatched_direct_read_back(self):
+        for fields in ({"number": 71}, {"body": "Different finding."}, {"body": []}):
+            with self.subTest(fields=fields):
+                self.world({"read_back_fields": fields})
+                out = self.follow_up()
+                self.assertEqual((out.returncode, out.stdout.strip()),
+                                 (1, "unknown: not found on read-back; list the issues before filing again"))
+                self.assertEqual(self.state()["writes"], 1)
+
     def test_follow_up_avoids_paginating_all_historical_issues_and_reads_back_by_number(self):
         out = self.follow_up()
         self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
@@ -1166,11 +1212,11 @@ class Review(unittest.TestCase):
         self.assertTrue(any(f"repos/{PRODUCT}/issues/70" in c for c in calls), calls)
 
     def test_follow_up_falls_back_to_paginated_list_when_search_fails_or_is_incomplete(self):
-        closed_dup = {"number": 68, "state": "closed",
+        closed_dup = {"number": 68, "state": "closed", "labels": [{"name": "triage: new"}],
                       "title": "Help says zip archive file (polish for #41, R2)"}
         for flag in ("search_fail", "search_incomplete"):
             with self.subTest(flag):
-                self.world({flag: True, "issues": {PRODUCT: [closed_dup]}})
+                self.world({flag: True, "recent_override": [], "issues": {PRODUCT: [closed_dup]}})
                 out = self.follow_up()
                 self.assertEqual((out.returncode, out.stdout.strip()), (0, "already filed #68"), out.stdout + out.stderr)
                 self.assertEqual(self.state()["writes"], 0)

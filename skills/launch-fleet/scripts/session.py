@@ -147,6 +147,27 @@ def stamp(text):
         raise Unreadable('a record has no readable time')
 
 
+def comment_order(comment):
+    try:
+        created = stamp(comment.get('created_at'))
+        updated = stamp(comment.get('updated_at'))
+    except (TypeError, Unreadable):
+        return None, None
+    if updated < created:
+        return None, None
+    number = comment['id']
+    return (created, number), (updated, number if updated == created else None)
+
+
+def precedes(earlier, later):
+    if earlier is None or later is None:
+        return False
+    first_time, first_id = earlier
+    last_time, last_id = later
+    return first_time < last_time or (
+        first_time == last_time and first_id is not None and last_id is not None and first_id < last_id)
+
+
 def first(comment):
     return comment['body'].split('\n')[0]
 
@@ -432,15 +453,16 @@ class Session:
     def builder_notes(self, n):
         comments = sorted(self.thread(n), key=lambda c: c['id'])
         resets = re.compile(r'launch-fleet: (?:start (?:withdrawn|failed|refused|not tried)|archived)(?:$|[ :,])')
-        checked = [c['id'] for c in comments if first(c).startswith('launch-fleet: start checked, branch ')]
-        reset_ids = [c['id'] for c in comments if resets.match(first(c))]
+        checked = [comment_order(c)[0] for c in comments if first(c).startswith('launch-fleet: start checked, branch ')]
+        reset_times = [comment_order(c)[1] for c in comments if resets.match(first(c))]
+        pre_branch_resets = [r for r in reset_times if all(precedes(r, branch) for branch in checked)]
         notes = []
         for c in comments:
             f = status.parse(c['body'])
             if not (f and f['agent'] == 'builder'):
                 continue
             if (f['state'] != 'done' and not f.get('pr')
-                    and any(r > c['id'] and not any(b < r for b in checked) for r in reset_ids)):
+                    and any(precedes(comment_order(c)[1], reset) for reset in pre_branch_resets)):
                 continue
             notes.append(f)
         return notes

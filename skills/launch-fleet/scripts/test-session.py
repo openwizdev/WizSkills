@@ -1742,13 +1742,11 @@ with open(os.environ['FAKE_WORLD']) as f:
 if args[0] == 'claim':
     with open(os.path.join(os.environ['HOME'], 'claim.log'), 'a') as log:
         log.write(json.dumps(args) + '\n')
-    ref = args[1]
-    if ref in w.get('withdraw_claims', []):
-        print('withdraw %s: an older review claim: "review starting %s"' % (ref, w['head']))
-    else:
-        print('go %s' % (ref if '#' in ref else '#' + ref))
+    print('go %s' % args[1])
     sys.exit(0)
-if args[0] == 'spec':
+if args[0] == 'overload':
+    os.execvp('sh', ['sh', os.environ['FAKE_REAL_FLEET'], *args])
+if args[0] in ('spec', 'every'):
     for line in w.get('custom_due', []):
         started = any(
             c['body'].startswith('launch-fleet: review started ')
@@ -1821,59 +1819,41 @@ class SessionRoutingAndIsolation(unittest.TestCase):
             (REPO, 13, 'review-ticket'),
         ])
 
-    def test_cross_repo_review_routes_claim_and_start_to_pr_repo_and_withdraws_on_claim_collision(self):
+    def test_cross_repo_review_does_not_start_a_run_outside_stop_all(self):
         self.program(self.home / 'bin/gh', CROSS_GH)
+        due = 'review %s#21 for #6 at %s: first review' % (CROSS_REPO, HEAD)
+        merge = 'merge #12 for #5 at %s: APPROVE and CI green' % HEAD
         self.program(self.scripts / 'fleet.sh', CROSS_FLEET)
-        self.tickets(5, 6, 7)
-        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.approved()
+        self.tickets(6)
         self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
-        self.comment(7, 'launch-fleet: start checked, branch room/7-synthetic')
         self.note(6, 'builder', harness='Claude Code')
-        self.note(7, 'builder', harness='Claude Code')
-        due = [
-            'review %s#21 for #6 at %s: first review' % (CROSS_REPO, HEAD),
-            'review %s#22 for #7 at %s: first review' % (CROSS_REPO, HEAD),
-        ]
-        self.change(lambda w: w.update(
-            head=HEAD,
-            custom_due=due,
-            withdraw_claims=['%s#22' % CROSS_REPO],
-            prs={
-                '%s#21' % CROSS_REPO: {'ticket': 6, 'head': HEAD, 'state': 'OPEN',
-                                       'checks': [{'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'name': 'check'}]},
-                '%s#22' % CROSS_REPO: {'ticket': 7, 'head': HEAD, 'state': 'OPEN',
-                                       'checks': [{'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'name': 'check'}]},
-            },
-        ))
-        process = self.session('--idle', '10')
-        def both_processed():
-            cur = json.loads(self.world.read_text()).get('other_comments', {})
-            c21 = [c['body'] for c in cur.get('21', [])]
-            c22 = [c['body'] for c in cur.get('22', [])]
-            return (any(b.startswith('launch-fleet: review started ' + HEAD) for b in c21)
-                    and any(b == 'launch-fleet: review withdrawn ' + HEAD for b in c22))
-        self.until(both_processed, 'cross-repo review start and collision withdrawal', process)
-        process.send_signal(signal.SIGINT)
-        out = self.ended(process, 130)
-        self.assertIn('review of %s#21 started' % CROSS_REPO, out)
-        self.assertNotIn('review of %s#22 started' % CROSS_REPO, out)
-        self.assertEqual(self.starts(), [{
-            'repository': CROSS_REPO, 'ticket': 21, 'skill': 'review-ticket',
-            'harness': 'codex', 'model': 'synthetic-table-reviewer',
-        }])
-        claims = [json.loads(line) for line in (self.home / 'claim.log').read_text().splitlines()]
-        self.assertEqual([c[:2] for c in claims], [
-            ['claim', '%s#21' % CROSS_REPO],
-            ['claim', '%s#22' % CROSS_REPO],
-        ])
-        w = json.loads(self.world.read_text())
-        self.assertNotIn('21', w['comments'])
-        self.assertNotIn('22', w['comments'])
-        pr21 = [c['body'] for c in w['other_comments']['21']]
-        pr22 = [c['body'] for c in w['other_comments']['22']]
-        self.assertTrue(pr21 and pr21[0].startswith('launch-fleet: review started ' + HEAD))
-        self.assertIn('pull request %s#21 at %s' % (CROSS_REPO, HEAD), pr21[0])
-        self.assertEqual(pr22, ['launch-fleet: review withdrawn ' + HEAD])
+        self.change(lambda w: w.update(custom_due=[due, merge]))
+        self.change(lambda w: w['prs'].update({
+            '%s#21' % CROSS_REPO: {'ticket': 6, 'head': HEAD, 'state': 'OPEN', 'checks': []},
+        }))
+        runs = self.home / 'fleet-runs.json'
+        out = self.ended(self.session('--idle', '1', LAUNCH_FLEET_RUNS=str(runs), **self.guard()), 3)
+
+        env = dict(self.env, LAUNCH_FLEET_RUNS=str(runs))
+        checkout = self.home / 'checkout'
+        preview = subprocess.run([sys.executable, '-I', str(HERE / 'stop-all.py'), REPO, SPEC, '--dry-run'],
+                                 cwd=checkout, env=env, capture_output=True, text=True, timeout=30)
+        stop = subprocess.run([sys.executable, '-I', str(HERE / 'host.py'), 'stop', CROSS_REPO, '21'],
+                              cwd=checkout, env=env, capture_output=True, text=True, timeout=30)
+
+        self.assertEqual((preview.returncode, preview.stdout.splitlines()[-1]),
+                         (0, 'stop-all: no live runs'), preview.stderr)
+        self.assertEqual((stop.returncode, stop.stdout),
+                         (1, 'no run: #21 was not started through a driver\n'), stop.stderr)
+        self.assertEqual(self.starts(), [], 'a host run exists even though stop-all found no live runs')
+        self.assertIn('the review of %s#21 waits: the fleet run map only supports %s' % (CROSS_REPO, REPO), out)
+        self.assertIn('#12 merged', out)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+        self.assertFalse((self.home / 'claim.log').exists())
+        self.assertEqual(json.loads(self.world.read_text()).get('other_comments', {}), {})
+        self.assertFalse(runs.exists())
+        self.assertEqual(list(self.lock_dir.parent.glob('runs-*.json')), [])
 
     def test_cross_repo_review_restore_and_status_tracking_reads_pr_repo(self):
         self.program(self.home / 'bin/gh', CROSS_GH)

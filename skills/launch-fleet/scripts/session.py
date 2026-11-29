@@ -178,27 +178,17 @@ class Session:
 
     def pr_key(self, url):
         found = PR.fullmatch(url or '')
-        if not found or not self.valid_repo(found[1]):
-            return None
-        return found[2] if found[1].lower() == self.repo.lower() else '%s#%s' % (found[1], found[2])
+        return found[2] if found and found[1].lower() == self.repo.lower() else None
 
-    def pr_parts(self, ref):
-        if '#' in ref:
-            repo, num = ref.split('#', 1)
-            return repo, num
-        return self.repo, ref
-
-    def thread(self, number, repo=None):
+    def thread(self, number):
         if self.authors is None:
             try:
                 self.authors = post.authors(self.repo)
             except post.Stop as e:
                 raise Unreadable(str(e))
-        target_repo = repo or self.repo
-        items = post.thread(target_repo, number)
+        items = post.thread(self.repo, number)
         if items is None:
-            ref = '%s#%s' % (target_repo, number) if target_repo.lower() != self.repo.lower() else '#%s' % number
-            raise Unreadable('%s could not be read' % ref)
+            raise Unreadable('#%s could not be read' % number)
         return [c for c in items if post.ours(c, self.authors) and isinstance(c.get('body'), str)]
 
     def due(self):
@@ -262,8 +252,7 @@ class Session:
                 if not notes or notes[-1]['state'] == 'working':
                     self.live[('builder', n)] = (since, n)
         for p, n in sorted(self.prs.items()):
-            pr_repo, num = self.pr_parts(p)
-            comments = self.thread(num, repo=pr_repo)
+            comments = self.thread(p)
             assigned = [c for c in comments if first(c).startswith(ASSIGNED)]
             if assigned:
                 since = stamp(max(assigned, key=lambda c: c['id']).get('created_at'))
@@ -272,15 +261,13 @@ class Session:
                     self.live[('reviewer', p)] = (since, n)
 
     def state(self, p):
-        target_repo, num = self.pr_parts(p)
-        text = post.gh('pr', 'view', num, '--repo', target_repo, '--json', 'state,statusCheckRollup')
-        ref = '%s#%s' % (target_repo, num) if target_repo.lower() != self.repo.lower() else '#%s' % num
+        text = post.gh('pr', 'view', p, '--repo', self.repo, '--json', 'state,statusCheckRollup')
         try:
             pr = json.loads(text or '')
         except ValueError:
-            raise Unreadable('pull request %s could not be read' % ref)
+            raise Unreadable('pull request #%s could not be read' % p)
         if not isinstance(pr, dict):
-            raise Unreadable('pull request %s could not be read' % ref)
+            raise Unreadable('pull request #%s could not be read' % p)
         self.rollup = pr.get('statusCheckRollup') or []
         return pr.get('state')
 

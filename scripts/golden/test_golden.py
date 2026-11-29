@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,6 +26,11 @@ NOT_WIZSKILLS = {'Decision answer', 'Models-offered snapshot', 'Fleet OpenWiz ro
 def generate(*args):
     return subprocess.run([sys.executable, '-I', str(GENERATE), *args], cwd=ROOT,
                           capture_output=True, text=True, timeout=300)
+
+
+def on_disk(folder):
+    return {p.relative_to(folder).as_posix(): (os.readlink(p) if p.is_symlink() else p.read_bytes())
+            for p in sorted(folder.rglob('*')) if p.is_symlink() or p.is_file()}
 
 
 def load(name, path):
@@ -106,6 +112,94 @@ class Golden(unittest.TestCase):
         result = generate('check', '--dir', str(target))
         self.assertEqual(result.returncode, 1)
         self.assertIn('index.json', result.stdout)
+
+    def scratch(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return Path(tmp.name)
+
+    def test_write_keeps_files_it_did_not_make(self):
+        target = self.copy()
+        (target / 'notes.txt').write_text('mine\n')
+        (target / 'status-note/mine.md').write_text('mine\n')
+        result = generate('write', '--dir', str(target))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((target / 'notes.txt').read_text(), 'mine\n')
+        self.assertEqual((target / 'status-note/mine.md').read_text(), 'mine\n')
+
+    def test_write_removes_only_fixtures_its_last_index_listed(self):
+        target = self.copy()
+        index = json.loads((target / 'index.json').read_text())
+        index['forms'][0]['fixtures'].append({'path': 'status-note/retired.md'})
+        (target / 'index.json').write_text(json.dumps(index))
+        (target / 'status-note/retired.md').write_text('old fixture\n')
+        result = generate('write', '--dir', str(target))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((target / 'status-note/retired.md').exists())
+        self.assertEqual(generate('check', '--dir', str(target)).returncode, 0)
+
+    def test_write_refuses_a_directory_it_does_not_own_before_changing_anything(self):
+        for name, setup in (
+                ('foreign file at a fixture path', lambda d: (d / 'fleet').mkdir() or (d / 'fleet/fleet.md').write_text('mine\n')),
+                ('foreign index', lambda d: (d / 'index.json').write_text('{"mine": true}\n')),
+                ('index naming a path outside', lambda d: (d / 'index.json').write_text(json.dumps(
+                    {'schema': 'wizskills.golden-records.v1', 'forms': [{'fixtures': [{'path': '../outside.txt'}]}]}))),
+        ):
+            with self.subTest(name):
+                parent = self.scratch()
+                target = parent / 'v1'
+                target.mkdir()
+                (parent / 'outside.txt').write_text('mine\n')
+                setup(target)
+                before = on_disk(parent)
+                for _ in range(2):  # the refused run and a retry
+                    result = generate('write', '--dir', str(target))
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn('generate.py:', result.stderr)
+                    self.assertEqual(on_disk(parent), before)
+
+    def test_write_refuses_links_before_changing_anything(self):
+        parent = self.scratch()
+        real = parent / 'real'
+        real.mkdir()
+        (real / 'notes.txt').write_text('mine\n')
+        (parent / 'link').symlink_to(real, target_is_directory=True)
+        target = self.copy()
+        (parent / 'mine.md').write_text('mine\n')
+        note = target / 'status-note/builder-working.md'
+        note.unlink()
+        note.symlink_to(parent / 'mine.md')
+        for folder in (parent / 'link', target):
+            with self.subTest(str(folder)):
+                before = on_disk(parent), on_disk(target)
+                result = generate('write', '--dir', str(folder))
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn('link', result.stderr)
+                self.assertEqual((on_disk(parent), on_disk(target)), before)
+
+    def test_write_into_a_fresh_directory_then_a_retry_succeeds(self):
+        target = self.scratch() / 'new'
+        for _ in range(2):
+            result = generate('write', '--dir', str(target))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(on_disk(target), on_disk(FIXTURES))
+
+    def test_archive_refuses_to_replace_an_existing_archive_or_follow_a_link(self):
+        out = self.scratch()
+        (out / 'wizskills-records-v1.tar.gz').write_bytes(b'previous release\n')
+        result = generate('archive', str(out))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('wizskills-records-v1.tar.gz', result.stderr)
+        self.assertEqual((out / 'wizskills-records-v1.tar.gz').read_bytes(), b'previous release\n')
+        linked = self.scratch()
+        (linked / 'wizskills-records-v1.tar.gz').symlink_to(out / 'elsewhere.tar.gz')
+        result = generate('archive', str(linked))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertFalse((out / 'elsewhere.tar.gz').exists())
+        (out / 'dir').symlink_to(self.scratch(), target_is_directory=True)
+        result = generate('archive', str(out / 'dir'))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('link', result.stderr)
 
     def test_release_archive_is_named_with_the_records_contract_version(self):
         with tempfile.TemporaryDirectory() as out:

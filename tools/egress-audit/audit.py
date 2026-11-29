@@ -1,5 +1,3 @@
-"""Offline audit carried from OpenWiz commit 87fea7ac8425193b8a9bd53dee6784a57bfed762."""
-
 import argparse
 import ast
 from collections import Counter

@@ -1722,6 +1722,8 @@ def main(w):
         w[comments_key].setdefault(rest[1], []).append(c)
         out(c)
     if rest[0] == 'issues' and rest[2:] == ['comments']:
+        if rest[1] == '12' and repo in w.get('unreadable_review_repos', []):
+            sys.exit(1)
         page = w[comments_key].get(rest[1], []) if 'page=2' not in tail else []
         out([page] if '--slurp' in args else page)
     if rest[:2] == ['issues', 'comments']:
@@ -1860,47 +1862,39 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.assertFalse(runs.exists())
         self.assertEqual(list(self.lock_dir.parent.glob('runs-*.json')), [])
 
-    def test_cross_repo_review_restore_and_status_tracking_reads_pr_repo(self):
+    def test_session_keeps_the_home_merge_bound_when_a_sibling_pr_has_the_same_number(self):
+        self.program(self.home / 'bin/gh-home', FAKE_GH)
         self.program(self.home / 'bin/gh', CROSS_GH)
         self.program(self.scripts / 'fleet.sh', CROSS_FLEET)
+        self.approved()
         self.tickets(6)
         self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
-        builder_note = status.body({
+        self.comment(6, status.body({
             'agent': 'builder', 'state': 'done', 'harness': 'Claude Code', 'model': 'Opus 5.5',
             'skills': 'build-ticket@0.2.1', 'step': 'handed back', 'time': stamp(),
-            'pr': 'https://github.com/%s/pull/21' % CROSS_REPO,
-        })
-        self.comment(6, builder_note)
+            'pr': 'https://github.com/%s/pull/12' % CROSS_REPO,
+        }))
         self.change(lambda w: w.update(
-            head=HEAD,
-            custom_due=[],
-            other_comments={
-                '21': [{
-                    'id': 501, 'body': 'launch-fleet: review started %s\nDriver review: other-family' % HEAD,
-                    'user': {'login': 'synthetic-owner'}, 'created_at': stamp(), 'updated_at': stamp(),
-                }],
-            },
-            prs={
-                '%s#21' % CROSS_REPO: {'ticket': 6, 'head': HEAD, 'state': 'OPEN',
-                                       'checks': [{'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'name': 'check'}]},
-            },
+            custom_due=[
+                'review %s#12 for #6 at %s: first review' % (CROSS_REPO, HEAD),
+                'merge #12 for #5 at %s: APPROVE and CI green' % HEAD,
+            ],
+            unreadable_review_repos=[REPO, CROSS_REPO],
         ))
-        spec = importlib.util.spec_from_file_location('session_cross', HERE / 'session.py')
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        saved = dict(os.environ)
-        try:
-            os.environ.update(self.env)
-            args = mod.arguments(['run', REPO, '--spec', SPEC, '--harness', 'claude', '--model', 'opus'])
-            sess = mod.Session(args, 'session.py')
-            sess.restore()
-            self.assertIn('%s#21' % CROSS_REPO, sess.prs)
-            self.assertNotIn('21', sess.prs)
-            self.assertIn(('reviewer', '%s#21' % CROSS_REPO), sess.live)
-            self.assertEqual(sess.state('%s#21' % CROSS_REPO), 'OPEN')
-        finally:
-            os.environ.clear()
-            os.environ.update(saved)
+        guard = self.guard()
+        process = self.session(**guard)
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 2, out + err)
+        self.assertIn('#12 could not be read', err)
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(self.starts(), [])
+
+        self.change(lambda w: w.update(unreadable_review_repos=[CROSS_REPO]))
+        out = self.ended(self.session(**guard), 3)
+        self.assertIn('merged: #12 for #5 at ' + HEAD, out)
+        self.assertEqual([m[:3] for m in self.merges()], [['admit', REPO, '12'], ['merge', REPO, '12']])
+        self.assertEqual(self.starts(), [])
+        self.assertFalse((self.home / 'claim.log').exists())
 
 
 if __name__ == '__main__':

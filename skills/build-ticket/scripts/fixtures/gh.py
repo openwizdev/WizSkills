@@ -89,6 +89,20 @@ if args[:1] == ['api'] and re.fullmatch(r'repos/[^/]+/[^/]+/issues/\d+', args[-1
     if item is None:
         fail('gh: Not Found (HTTP 404)')
     answer(item)
+if args[:1] == ['api'] and re.fullmatch(r'repos/[^/]+/[^/]+', args[-1]):
+    if world.get('rest_rate_limit'):
+        fail('gh: API rate limit exceeded (HTTP 403)')
+    item = (world.get('repos') or {}).get(args[-1])
+    if item is None or world.get('fail_reads'):
+        fail('gh: Not Found (HTTP 404)')
+    answer(item)
+if args[:1] == ['api'] and re.fullmatch(r'repos/[^/]+/[^/]+/contents/docs/agents/fleet\.md(?:\?ref=[^&]+)?', args[-1]):
+    if world.get('rest_rate_limit'):
+        fail('gh: API rate limit exceeded (HTTP 403)')
+    item = (world.get('contents') or {}).get(args[-1])
+    if item is None or world.get('fail_reads'):
+        fail('gh: Not Found (HTTP 404)')
+    answer(item)
 if args[:1] == ['api'] and '/pulls/' in args[-1]:
     answer({'head': {'sha': world['pr_head']}})
 if args[:3] == ['api', '--method', 'POST']:

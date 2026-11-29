@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 from datetime import datetime, timezone
 import json
 import os
@@ -252,8 +253,39 @@ def blocker_reason(node):
     return data.get('state'), data.get('stateReason')
 
 
-def record_authors(ref):
-    text = run(['git', 'show', f'{ref}:docs/agents/fleet.md'], f'docs/agents/fleet.md at {ref}')
+def local_fleet(ref):
+    what = f'docs/agents/fleet.md at {ref}'
+    commit = run(['git', 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{ref}^{{commit}}'], what).strip()
+    listed = run(['git', 'ls-tree', '--name-only', commit, '--', 'docs/agents/fleet.md'], what).strip()
+    if not listed:
+        return None
+    return run(['git', 'show', f'{commit}:docs/agents/fleet.md'], what)
+
+
+def remote_fleet(repo):
+    what = f'docs/agents/fleet.md in {repo}'
+    if not isinstance(repo, str) or not REPO_NAME.fullmatch(repo):
+        raise Unreadable(f'cannot read {what}')
+    info = gh_json(['api', f'repos/{repo}'], what, pool='core')
+    branch = info.get('default_branch') if isinstance(info, dict) else None
+    if not isinstance(branch, str) or not branch:
+        raise Unreadable(f'cannot read {what}: unexpected shape')
+    blob = gh_json(['api', f'repos/{repo}/contents/docs/agents/fleet.md?ref={quote(branch, safe="")}'],
+                   what, pool='core')
+    if not isinstance(blob, dict) or blob.get('encoding') != 'base64' or not isinstance(blob.get('content'), str):
+        raise Unreadable(f'cannot read {what}: unexpected shape')
+    try:
+        return base64.b64decode(''.join(blob['content'].split()), validate=True).decode('utf-8')
+    except (ValueError, UnicodeDecodeError):
+        raise Unreadable(f'cannot read {what}: invalid encoding')
+
+
+def record_authors(ref, repo=None):
+    text = local_fleet(ref)
+    if text is None:
+        if repo is None:
+            raise Unreadable(f'cannot read docs/agents/fleet.md at {ref}')
+        text = remote_fleet(repo)
     rows = [l for l in section(text, 'github identity') if re.match(r'\|\s*Record authors\s*\|', l)]
     if len(rows) != 1:
         raise Unreadable('no single Record authors row in the GitHub identity table: trust nobody')
@@ -311,7 +343,7 @@ def cmd_read(repo, n, ref):
         print(f'blocked by: #{b.get("number")} {" ".join(x for x in reasons[b.get("number")] if x)}')
     for b in blocking:
         print(f'blocks: #{b.get("number")} {b.get("state")}')
-    authors = record_authors(ref)
+    authors = record_authors(ref, repo)
     starts = [c for c in comments(repo, n) if author_of(c) in authors and START.match(first_line(c))]
     if starts:
         print(f'start: comment {starts[-1].get("id")} by {author_of(starts[-1])}: {first_line(starts[-1])}')
@@ -322,8 +354,16 @@ def cmd_read(repo, n, ref):
         why = f'the ticket is {t["state"]}'
     elif 'ready-for-agent' not in labels:
         why = 'no ready-for-agent label'
+    elif 'held' in labels:
+        why = 'ticket is held'
     elif 'needs-info' in labels:
         why = 'needs-info is open'
+    elif 'needs-triage' in labels:
+        why = 'needs-triage is open'
+    elif 'ready-for-human' in labels:
+        why = 'ticket is ready-for-human'
+    elif 'wontfix' in labels:
+        why = 'ticket is wontfix'
     elif open_blockers:
         why = ', '.join(f'#{b.get("number")}' for b in open_blockers) + ' is open'
     elif unfinished:
@@ -471,7 +511,7 @@ def binding(c, at, verdict, head):
 
 
 def cmd_records(repo, n, ref, on_ticket, named):
-    authors = record_authors(ref)
+    authors = record_authors(ref, repo)
     items = comments(repo, n)
     trusted = [c for c in items if author_of(c) in authors]
     print('authors: ' + ', '.join(authors))
@@ -806,7 +846,7 @@ def cmd_post_receipt(repo, pr, receipt, ref):
         raise Unreadable('cannot read the receipt file')
     if not re.fullmatch(r'First successful push: [0-9a-f]{40} at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n', body):
         raise Unreadable('the receipt file is not one receipt line')
-    authors = record_authors(ref)
+    authors = record_authors(ref, repo)
 
     def existing():
         return next((c for c in comments(repo, pr)

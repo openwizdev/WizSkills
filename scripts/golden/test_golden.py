@@ -152,7 +152,7 @@ class Golden(unittest.TestCase):
                 (parent / 'outside.txt').write_text('mine\n')
                 setup(target)
                 before = on_disk(parent)
-                for _ in range(2):  # the refused run and a retry
+                for refused_run_then_retry in range(2):
                     result = generate('write', '--dir', str(target))
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                     self.assertIn('generate.py:', result.stderr)

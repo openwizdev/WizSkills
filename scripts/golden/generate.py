@@ -20,6 +20,7 @@ ROOT = HERE.parents[1]
 CONTRACT = 1
 FIXTURES = ROOT / f'fixtures/records/v{CONTRACT}'
 ARCHIVE = f'wizskills-records-v{CONTRACT}.tar.gz'
+SCHEMA = 'wizskills.golden-records.v1'
 REGENERATE = 'python3 -I scripts/golden/generate.py write'
 TIME = '2099-01-01T00:00:00Z'
 OWNER = 'synthetic-owner'
@@ -385,7 +386,7 @@ def records():
             forms.append({'form': name, 'fixtures': [], 'why_none': NOT_WIZSKILLS[name]})
         else:
             forms.append({'form': name, 'fixtures': [{'path': path} | meta for path, _, meta in made if picks(path)]})
-    index = {'schema': 'wizskills.golden-records.v1', 'records_contract': CONTRACT, 'regenerate': REGENERATE,
+    index = {'schema': SCHEMA, 'records_contract': CONTRACT, 'regenerate': REGENERATE,
              'forms': forms}
     files['index.json'] = json.dumps(index, indent=2, ensure_ascii=False) + '\n'
     return files
@@ -395,14 +396,63 @@ def on_disk(folder):
     return {p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob('*')) if p.is_file()}
 
 
-def write(folder):
-    folder.mkdir(parents=True, exist_ok=True)
+def safe_rel(rel):
+    if not isinstance(rel, str) or rel.startswith('/') or any(part in ('', '.', '..') for part in rel.split('/')):
+        raise Refused(f'index.json lists an unsafe fixture path {rel!r}; refusing to touch it')
+    return rel
+
+
+def files_the_last_write_listed(folder):
+    index = folder / 'index.json'
+    if not os.path.lexists(index):
+        return set()
+    if index.is_symlink() or not index.is_file():
+        raise Refused(f'{index} is a link or not a regular file; refusing to write through it')
+    try:
+        data = json.loads(index.read_text())
+        if data.get('schema') != SCHEMA:
+            raise ValueError
+        return {'index.json'} | {safe_rel(fixture['path']) for form in data['forms'] for fixture in form['fixtures']}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise Refused(f'{index} was not written by generate.py; refusing to write into {folder}') from None
+
+
+def no_links(folder, rel):
+    path = folder
+    parts = rel.split('/')
+    for depth, part in enumerate(parts, 1):
+        path = path / part
+        if path.is_symlink():
+            raise Refused(f'{path} is a link; refusing to write through it')
+        if depth < len(parts) and path.exists() and not path.is_dir():
+            raise Refused(f'{path} is not a directory; refusing to replace it')
+    if path.exists() and not path.is_file():
+        raise Refused(f'{path} is not a regular file; refusing to replace it')
+
+
+def index_first_so_a_failed_run_still_owns_what_it_wrote(rel):
+    return rel != 'index.json'
+
+
+def write(folder, given):
     files = records()
-    for rel in set(on_disk(folder)) - set(files):
-        (folder / rel).unlink()
-    for rel, text in files.items():
+    if given.is_symlink():
+        raise Refused(f'{given} is a link; give the real directory')
+    if folder.exists() and not folder.is_dir():
+        raise Refused(f'{folder} is not a directory')
+    mine = files_the_last_write_listed(folder) if folder.is_dir() else set()
+    for rel in sorted(mine | set(files)):
+        no_links(folder, rel)
+    foreign = sorted(rel for rel in files if rel not in mine and os.path.lexists(folder / rel))
+    if foreign:
+        raise Refused(f'refusing to replace files generate.py did not write in {folder}: {", ".join(foreign)}')
+    folder.mkdir(parents=True, exist_ok=True)
+    for rel in sorted(mine - set(files)):
+        if (folder / rel).exists():
+            (folder / rel).unlink()
+    for rel in sorted(files, key=index_first_so_a_failed_run_still_owns_what_it_wrote):
         (folder / rel).parent.mkdir(parents=True, exist_ok=True)
-        (folder / rel).write_bytes(text.encode())
+        (folder / rel).write_bytes(files[rel].encode())
     print(f'wrote {len(files)} files to {folder}')
     return 0
 
@@ -427,7 +477,14 @@ def check(folder):
     return 0
 
 
-def archive(out):
+def archive(out, given):
+    if given.is_symlink():
+        raise Refused(f'{given} is a link; give the real directory')
+    if out.exists() and not out.is_dir():
+        raise Refused(f'{out} is not a directory')
+    target = out / ARCHIVE
+    if os.path.lexists(target):
+        raise Refused(f'{target} already exists; refusing to replace it (give an empty directory)')
     if stale(FIXTURES):
         print(f'golden records are not fresh; run `{REGENERATE}` first', file=sys.stderr)
         return 1
@@ -437,10 +494,18 @@ def archive(out):
             info = tarfile.TarInfo(f'records/v{CONTRACT}/{rel}')
             info.size, info.mode, info.mtime = len(data), 0o644, 0
             tar.addfile(info, io.BytesIO(data))
-    target = out / ARCHIVE
+    packed = gzip.compress(raw.getvalue(), mtime=0)
     out.mkdir(parents=True, exist_ok=True)
-    with open(target, 'wb') as stream, gzip.GzipFile(filename='', mode='wb', fileobj=stream, mtime=0) as packed:
-        packed.write(raw.getvalue())
+    try:
+        stream = open(target, 'xb')
+    except FileExistsError:
+        raise Refused(f'{target} already exists; refusing to replace it (give an empty directory)') from None
+    try:
+        with stream:
+            stream.write(packed)
+    except OSError:
+        target.unlink()
+        raise
     print(target)
     return 0
 
@@ -455,10 +520,10 @@ def main(argv):
     args = parser.parse_args(argv)
     try:
         if args.command == 'write':
-            return write(args.dir.resolve())
+            return write(args.dir.resolve(), args.dir)
         if args.command == 'check':
             return check(args.dir.resolve())
-        return archive(args.out.resolve())
+        return archive(args.out.resolve(), args.out)
     except Refused as error:
         print(f'generate.py: {error}', file=sys.stderr)
         return 2

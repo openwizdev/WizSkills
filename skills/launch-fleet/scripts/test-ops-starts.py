@@ -1051,6 +1051,58 @@ class ModelsTable(unittest.TestCase):
             (0, '--provider antigravity --model gemini-4-neon --reasoning-level medium\n'),
         )
 
+    def review_order(self, fleet, *args):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, _ = run_cli(tmp, fleet, 'reviewer-order', '--repo', 'synthetic/ops', *args)
+        return run.returncode, run.stdout.splitlines()
+
+    def test_reviewer_order_resolves_primary_before_usage_fallbacks(self):
+        claude = '--provider claude-code --model claude-opus-5-5 --reasoning-level medium'
+        gemini = '--provider antigravity --model gemini-4-neon --reasoning-level medium'
+        fleet = self.one.split('\n\n## Loop', 1)[0] + (
+            f'\n| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | Medium | `{gemini}` |\n'
+        )
+        for case, settings, args, expected in (
+            ('Builder is primary', fleet, ('--built', 'gpt'), (0, [claude, gemini])),
+            ('independent Reviewer refused', self.one, ('--built', 'gemini', '--refused', 'gpt'), (1, [])),
+            ('substitute primary refused', fleet, ('--built', 'gpt', '--refused', 'claude'), (0, [gemini])),
+            ('no eligible primary', fleet, ('--built', 'claude', '--built', 'codex'), (1, [])),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self.review_order(settings, *args), expected)
+
+    def test_reviewer_order_uses_applicable_legacy_assignments(self):
+        five = (MODELS / 'five-tables/fleet.md').read_text()
+        gemini_table = (
+            '\n## Reviewer for Gemini-built\n\n'
+            '| Setting | Value | `room-cli thread spawn` flag |\n'
+            '| --- | --- | --- |\n'
+            '| Harness | Claude Code | `--provider claude-code` |\n'
+            '| Model | Opus 5.5 | `--model claude-opus-5-5` |\n'
+            '| Effort | Medium | `--reasoning-level medium` |\n'
+        )
+        six = five + gemini_table
+        claude = '--provider claude-code --model claude-opus-5-5 --reasoning-level medium'
+        for case, settings, args, expected in (
+            ('explicit Gemini reviewer', six, ('--built', 'gemini'), (0, [claude])),
+            ('absent Gemini reviewer', five, ('--built', 'gemini'), (1, [])),
+            ('refused Gemini reviewer', six, ('--built', 'gemini', '--refused', 'claude'), (1, [])),
+            ('excluded by another contribution', six, ('--built', 'gemini', '--built', 'claude'), (1, [])),
+            ('missing applicable table', five, ('--built', 'gpt', '--built', 'gemini'), (1, [])),
+            ('shared assignment', six, ('--built', 'codex', '--built', 'gemini'), (0, [claude])),
+            ('different assignments', five + gemini_table.replace('Medium', 'High').replace('medium', 'high'),
+             ('--built', 'codex', '--built', 'gemini'), (1, [])),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self.review_order(settings, *args), expected)
+
+    def test_reviewer_order_without_built_preserves_duplicate_rows(self):
+        codex = '--provider codex --model gpt-6.2-sol --reasoning-level medium'
+        fleet = self.one.split('\n\n## Loop', 1)[0] + (
+            f'\n| Reviewer fall-back 1 | Codex | Sol 6.2 | Medium | `{codex}` |\n'
+        )
+        self.assertEqual(self.review_order(fleet), (0, [codex, codex]))
+
     def test_reviewer_order_enforces_independent_family_and_multi_family_exclusion(self):
         neon_fallback = (
             '# Fleet settings\n\n'
@@ -1090,7 +1142,6 @@ class ModelsTable(unittest.TestCase):
                 (gem.returncode, gem.stdout.splitlines()),
                 (0, [
                     '--provider codex --model gpt-6.2-sol --reasoning-level medium',
-                    '--provider claude-code --model claude-opus-5-5 --reasoning-level medium',
                 ]),
             )
             same, _ = run_cli(tmp, same_family, 'reviewer-order', '--repo', 'synthetic/ops', '--built', 'claude')
@@ -1128,10 +1179,8 @@ class ModelsTable(unittest.TestCase):
         )
         models = self.api.read_models(older_gemini_builder)
         self.assertIsNone(models['roles']['reviewer']['choice'])
-        self.assertEqual(
-            [c['provider'] for c in self.api.reviewer_order(models, built=('gemini',))],
-            ['codex', 'claude-code'],
-        )
+        self.assertEqual(self.api.reviewer_order(models), [])
+        self.assertEqual(self.api.reviewer_order(models, built=('gemini',)), [])
         self.assertEqual(self.api.reviewer_order(models, built=('claude', 'gpt')), [])
 
 

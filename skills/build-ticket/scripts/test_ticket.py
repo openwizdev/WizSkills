@@ -857,6 +857,205 @@ class Identity(Case):
                 self.assertEqual(code, 0, out + err)
 
 
+class Seed(Case):
+    source = 'example/public-history'
+    prefix = 'src/export'
+
+    def split_source(self, **identity):
+        upstream = self.dir / 'public.git'
+        self.git('init', '-q', '--bare', str(upstream))
+        self.git('checkout', '-q', 'main')
+        self.write('src/export/run.py', 'x = 2\n')
+        self.commit('public author', GIT_AUTHOR_NAME='Robin Dev')
+        self.write('src/export/run.py', 'x = 3\n')
+        self.commit('public merge', **identity)
+        source_tip = self.git('rev-parse', 'HEAD').strip()
+        self.git('push', '-q', str(upstream), 'main')
+        self.git('config', f'url.{upstream}.insteadOf', f'https://github.com/{self.source}.git')
+        self.metadata = self.dir / 'metadata.json'
+        self.metadata.write_text(json.dumps({'full_name': self.source, 'visibility': 'public',
+                                             'private': False, 'default_branch': 'main'}))
+        ref = self.dir / 'source-ref.json'
+        ref.write_text(json.dumps({'ref': 'refs/heads/main', 'object': {'type': 'commit', 'sha': source_tip}}))
+        (self.bin / 'gh').write_text(
+            f'#!/bin/sh\ncase "$*" in\n'
+            f'  "api repos/{self.source}") cat "{self.metadata}" ;;\n'
+            f'  "api repos/{self.source}/git/ref/heads/main") cat "{ref}" ;;\n'
+            '  *) exit 9 ;;\nesac\n')
+        self.split = self.git('subtree', 'split', '--ignore-joins', '--prefix', self.prefix, source_tip).strip()
+        self.git('checkout', '-q', '-B', 'work', self.split)
+        self.git('update-ref', '-d', 'refs/heads/main', GIT_DIR=str(self.origin))
+        self.seed_from = f'{self.source}@{source_tip}:{self.prefix}'
+        self.receipt = self.dir / 'seed-receipt.txt'
+
+    def seed(self):
+        return self.run_ticket('push', str(self.receipt), '--seed-from', self.seed_from,
+                               '--', 'git', 'push', '-q', 'origin', 'HEAD')
+
+    def remote_refs(self):
+        return self.git('ls-remote', '--refs', 'origin')
+
+    def test_seed_preserves_c3_valid_history_and_safe_retry_keeps_first_receipt(self):
+        self.split_source(GIT_COMMITTER_NAME='GitHub', GIT_COMMITTER_EMAIL='noreply@github.com')
+        code, out, err = self.run_ticket('push', str(self.receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {self.split[:12]} committer is not '
+                                                'a GitHub noreply address; nothing pushed'), err)
+        self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
+
+        hook = self.origin / 'hooks' / 'pre-receive'
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        code, out, err = self.seed()
+        self.assertEqual((code, last(out)), (1, 'push failed: no receipt'), out + err)
+        self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
+
+        hook.unlink()
+        code, out, err = self.seed()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.remote_refs(), f'{self.split}\trefs/heads/work\n')
+        first = self.receipt.read_text()
+        self.assertRegex(first, rf'^First successful push: {self.split} at \S+\n$')
+
+        code, out, err = self.seed()
+        self.assertEqual((code, last(out)), (1, 'push refused: seed history requires an empty origin; nothing pushed'), err)
+        self.assertEqual((self.remote_refs(), self.receipt.read_text()),
+                         (f'{self.split}\trefs/heads/work\n', first))
+
+    def test_seed_refuses_unreadable_source_and_unrelated_history(self):
+        self.split_source()
+        metadata = self.metadata.read_bytes()
+        self.metadata.unlink()
+        code, _, err = self.seed()
+        self.assertEqual(code, 2)
+        self.assertIn('cannot read the seed source repository', err)
+        self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
+
+        self.metadata.write_bytes(metadata)
+        self.git('checkout', '-q', '-B', 'work', 'main')
+        code, out, err = self.seed()
+        self.assertEqual((code, last(out)), (1, 'push refused: the public split is not in HEAD; nothing pushed'), err)
+        self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
+
+    def test_seed_refuses_a_push_that_disables_hooks_or_overwrites_refs(self):
+        self.split_source()
+        for push_args in (('--no-verify', 'origin', 'HEAD'), ('--force', 'origin', 'HEAD'),
+                          ('origin', '+HEAD:refs/heads/work'), ('origin', 'HEAD:refs/tags/work')):
+            with self.subTest(push_args=push_args):
+                code, out, err = self.run_ticket('push', str(self.receipt), '--seed-from', self.seed_from,
+                                                  '--', 'git', 'push', '-q', *push_args)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn('the command must push HEAD to origin', out)
+                self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
+
+    def test_seed_refuses_github_webflow_as_historical_author(self):
+        self.split_source(GIT_AUTHOR_NAME='GitHub', GIT_AUTHOR_EMAIL='noreply@github.com')
+        code, out, err = self.seed()
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {self.split[:12]} author is not '
+                                                'a GitHub noreply address; nothing pushed'), err)
+        self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
+
+    def test_seed_keeps_strict_identity_for_new_commits(self):
+        self.split_source()
+        self.write('run.py', 'x = 4\n')
+        self.commit('new', GIT_AUTHOR_NAME='Robin Dev')
+        head = self.git('rev-parse', 'HEAD').strip()
+        code, out, err = self.seed()
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {head[:12]} author name is not '
+                                                "its noreply address's login; nothing pushed"), err)
+        self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
+
+
+class RateLimit(Case):
+    RESET = 1795903200
+    RESET_ISO = '2026-11-28T22:00:00Z'
+
+    def rest_world(self, state='open', labels=('ready-for-agent',), blockers=(), parent=40):
+        self.update(
+            graphql_rate_limit=True,
+            rate_limit={'graphql': {'limit': 5000, 'remaining': 0, 'reset': self.RESET},
+                        'core': {'limit': 5000, 'remaining': 4200, 'reset': self.RESET}},
+            rest_issues={'41': {'number': 41, 'title': 'Export refuses an existing destination',
+                                'state': state, 'labels': [{'name': n} for n in labels], 'body': BODY}},
+            rest_blocked_by={'41': [{'number': n, 'state': s.lower(),
+                                     'state_reason': (r.lower() if r else None),
+                                     'html_url': f'https://github.com/{REPO}/issues/{n}'}
+                                    for n, s, r in blockers]},
+            rest_blocking={'41': [{'number': 44, 'state': 'open'}]},
+            rest_parent={'41': ({'number': parent} if parent is not None else None)},
+        )
+
+    def test_read_reports_rate_limit_and_reset_time_without_saying_unreadable(self):
+        self.update(
+            graphql_rate_limit=True,
+            rest_rate_limit=True,
+            rate_limit={'graphql': {'limit': 5000, 'remaining': 0, 'reset': self.RESET},
+                        'core': {'limit': 5000, 'remaining': 0, 'reset': self.RESET}},
+        )
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, out), (3, ''), out + err)
+        self.assertIn('rate limit', last(err).lower())
+        self.assertIn(self.RESET_ISO, last(err))
+        self.assertNotIn('cannot read', (out + err).lower())
+        self.assertNotIn('unreadable', (out + err).lower())
+        self.assertFalse(any('POST' in c for c in self.load().get('calls', [])))
+
+    def test_read_reports_graphql_rate_limit_when_rest_has_no_answer(self):
+        self.update(
+            graphql_rate_limit=True,
+            rate_limit={'graphql': {'limit': 5000, 'remaining': 0, 'reset': self.RESET}},
+        )
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, out), (3, ''), out + err)
+        self.assertIn('graphql', last(err).lower())
+        self.assertIn(self.RESET_ISO, last(err))
+        self.assertNotIn('cannot read', (out + err).lower())
+
+    def test_read_falls_back_to_rest_when_graphql_is_rate_limited(self):
+        self.rest_world(blockers=((39, 'CLOSED', 'COMPLETED'),))
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, out + err)
+        lines = out.splitlines()
+        self.assertIn('ticket #41: Export refuses an existing destination', lines)
+        self.assertIn('spec: #40', lines)
+        self.assertIn('blocked by: #39 CLOSED COMPLETED', lines)
+        self.assertIn('blocks: #44 OPEN', lines)
+        self.assertEqual(last(out), 'ready: yes')
+
+    def test_read_rest_fallback_preserves_dependency_and_label_gates(self):
+        self.rest_world(blockers=((39, 'CLOSED', 'NOT_PLANNED'),))
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (1, 'ready: no: #39 was closed as NOT_PLANNED'), err)
+        self.rest_world(labels=('ready-for-agent', 'needs-info'))
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (1, 'ready: no: needs-info is open'), err)
+        self.rest_world(parent=None)
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('spec: none', out.splitlines())
+
+    def test_read_rest_fallback_keeps_missing_ticket_exit_2(self):
+        self.rest_world()
+        code, out, err = self.run_ticket('read', REPO, '99')
+        self.assertEqual((code, out), (2, ''), out + err)
+        self.assertIn('cannot read', err)
+
+    def test_blocker_reason_falls_back_to_rest_on_graphql_rate_limit(self):
+        self.set_issue(41, issue(blockers=((39, 'CLOSED', 'NOT_PLANNED'),)))
+        self.update(
+            graphql_rate_limit=['39'],
+            rate_limit={'graphql': {'limit': 5000, 'remaining': 0, 'reset': self.RESET}},
+            rest_issues={'39': {'number': 39, 'state': 'closed', 'state_reason': 'not_planned'}},
+        )
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (1, 'ready: no: #39 was closed as NOT_PLANNED'), err)
+
+    def test_skill_text_routes_rate_limit_without_asking_on_ticket(self):
+        text = (HERE.parent / 'SKILL.md').read_text(encoding='utf-8')
+        self.assertIn('exit 3', text)
+        self.assertIn('rate limit', text.lower())
+        self.assertIn('never ask on the ticket', text.lower())
+
+
 class SkillText(unittest.TestCase):
     def test_the_one_allowed_wait_finishes_push_and_matches_the_remote_tip(self):
         lines = (HERE.parent / 'SKILL.md').read_text(encoding='utf-8').splitlines()

@@ -1055,9 +1055,16 @@ class Session(unittest.TestCase):
         self.until(lambda: json.loads(self.world.read_text())['prs']['12'].get('queued'), 'the queue', process)
         time.sleep(0.5)
         self.change(lambda w: w['prs']['12'].update(queued=False))
-        self.until(lambda: [m[0] for m in self.merges()].count('merge') == 2, 'the merge sent again', process)
-        process.send_signal(signal.SIGINT)
-        self.ended(process, 130)
+        self.until(lambda: json.loads(self.world.read_text())['prs']['12'].get('queued'), 'the re-queue', process)
+
+        def land(w):
+            w['prs']['12']['state'] = 'MERGED'
+            for number in ('5', '6'):
+                w['tickets'][number]['state'] = 'CLOSED'
+
+        self.change(land)
+        self.ended(process, 0)
+        self.assertEqual([m[0] for m in self.merges() if m[0] != 'read'], ['admit', 'merge'] * 2)
 
     def supplier(self, fails=False, waiting=0, log=None):
         path = self.home / 'supply.py'
@@ -1338,6 +1345,65 @@ class Session(unittest.TestCase):
             {'repository': REPO, 'ticket': 5, 'skill': 'build-ticket', 'harness': 'claude', 'model': 'synthetic-builder'},
             {'repository': REPO, 'ticket': 12, 'skill': 'review-ticket', 'harness': 'codex',
              'model': 'synthetic-table-reviewer'}])
+
+    def test_lowercase_provider_harnesses_start_other_family_review_and_merge(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='claude-code')
+        self.green(12, 5)
+        process = self.session(**self.guard())
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the reviewer', process)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                          'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='codex')
+        self.ended(process, 0)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+
+    def test_one_blocked_review_does_not_abort_remaining_waiting_reviews_in_the_pass(self):
+        self.tickets(5, 6)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        self.note(5, 'builder', pr=12, harness='Codex')
+        self.note(6, 'builder', pr=13, harness='Claude Code')
+        self.green(12, 5)
+        self.green(13, 6)
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn("needs you: #5's builder family is unknown or conflicting", out)
+        self.assertIn('review of #13 started', out)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 13, 'skill': 'review-ticket',
+                                          'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
+
+    def test_refusal_records_definite_non_starts_and_leaves_unknown_for_reconciliation(self):
+        spec = importlib.util.spec_from_file_location('session_unit', HERE / 'session.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        edits = []
+
+        class Stub(mod.Session):
+            def __init__(self):
+                pass
+
+            def edit(self, claim, body):
+                edits.append((claim, body))
+
+        stub = Stub()
+        kind = 'launch-fleet: review refused %s: %%s' % HEAD
+        msg1 = stub.refusal('101', kind, '12', SimpleNamespace(
+            returncode=1, stdout="stopped (driver can't run): local driver can't run codex at high effort\n", stderr=''))
+        msg2 = stub.refusal('102', kind, '12', SimpleNamespace(
+            returncode=1, stdout='Roster refused: row 1 has 4 cells, not 5\n', stderr=''))
+        msg3 = stub.refusal('103', kind, '12', SimpleNamespace(
+            returncode=1, stdout='unknown: the local driver answered no run; reconcile before any retry\n', stderr=''))
+        self.assertTrue(msg1.startswith("stopped (driver can't run)"))
+        self.assertIn('Roster refused:', msg2)
+        self.assertIn('unknown:', msg3)
+        self.assertEqual(edits, [
+            ('101', "launch-fleet: review refused %s: driver can't run" % HEAD),
+            ('102', 'launch-fleet: review refused %s: the host refused it' % HEAD),
+        ])
 
 
 class OverloadAlarm(unittest.TestCase):

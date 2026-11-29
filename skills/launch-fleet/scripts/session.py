@@ -32,9 +32,13 @@ LEFT = re.compile(r'archive #[1-9][0-9]*: ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
 ASSIGNED = ('launch-fleet: review started ', 'launch-fleet: re-check sent ')
 BUILT = ('launch-fleet: starting', 'launch-fleet: started', 'launch-fleet: start checked, branch ')
-DRIVERS = {'Claude Code': 'claude', 'Codex': 'codex'}
+DRIVERS = {'claude code': 'claude', 'claude-code': 'claude', 'claude': 'claude', 'codex': 'codex'}
 OTHER = {'claude': 'codex', 'codex': 'claude'}
 PROVIDERS = {'claude-code': 'claude', 'codex': 'codex'}
+
+
+def driver(harness):
+    return DRIVERS.get(harness.strip().lower()) if isinstance(harness, str) else None
 REVIEWS = {'claude': 'review_of_claude_built', 'codex': 'review_of_gpt_built'}
 WORKERS = ('Builder', 'Small builder', 'Fixer', 'Reviewer')
 FLAGS = re.compile(r'--provider (\S+) --model (\S+) --reasoning-level \S+')
@@ -308,7 +312,9 @@ class Session:
         line = r.stdout.strip().split('\n')[0] or r.stderr.strip() or 'host.py exit %d' % r.returncode
         if r.returncode == 1 and line.startswith('stopped (driver start failed)'):
             self.edit(claim, kind % 'driver start failed')
-        elif r.returncode == 1 and line.startswith('refused:'):
+        elif r.returncode == 1 and line.startswith("stopped (driver can't run)"):
+            self.edit(claim, kind % "driver can't run")
+        elif r.returncode == 1 and (line.startswith('refused:') or line.startswith('Roster refused:')):
             self.edit(claim, kind % 'the host refused it')
         return line if line.startswith('stopped') else '#%s did not start: %s' % (number, line)
 
@@ -349,10 +355,11 @@ class Session:
     def built(self, n):
         harnesses = {f['harness'] for f in (status.parse(c['body']) for c in self.thread(n))
                      if f and f['agent'] == 'builder'}
-        if len(harnesses) != 1 or next(iter(harnesses)) not in DRIVERS:
+        families = {driver(h) for h in harnesses}
+        if len(families) != 1 or None in families:
             raise NeedsYou("#%s's builder family is unknown or conflicting (%s), so its review waits"
                            % (n, ', '.join(sorted(harnesses)) or 'no builder status note'))
-        return DRIVERS[next(iter(harnesses))]
+        return next(iter(families))
 
     def rule(self):
         r = script('ops-starts.py', 'flags', '--repo', self.repo)
@@ -499,12 +506,21 @@ class Session:
         if ready[room:]:
             did.append('%s wait%s for the cap (%d)' % (', '.join('#' + n for n in ready[room:]),
                                                        's' if len(ready) - room == 1 else '', self.a.max))
+        stops = []
         for line in todo:
             review = REVIEW.fullmatch(line)
-            if review and self.review(*review.groups()):
-                self.acted.add(line)
-                did.append('review of #%s started' % review[1])
-                acted = True
+            if not review:
+                continue
+            try:
+                if self.review(*review.groups()):
+                    self.acted.add(line)
+                    did.append('review of #%s started' % review[1])
+                    acted = True
+            except NeedsYou as e:
+                if str(e) not in stops:
+                    stops.append(str(e))
+        if stops:
+            raise NeedsYou('; '.join(stops))
         merges = [MERGE.fullmatch(line) for line in todo if MERGE.fullmatch(line)]
         return self.merge(merges, did) or acted
 
@@ -580,7 +596,7 @@ class Session:
             return 'block', ("%d reviewer notes were posted on #%s since its reviewer started, so its selected "
                              "reviewer can't be told apart" % (len(notes), n))
         pr_url = notes[0][1].get('pr', '').lower() if notes else ''
-        harness_ok = bool(notes) and DRIVERS.get(notes[0][1]['harness']) == selected
+        harness_ok = bool(notes) and driver(notes[0][1]['harness']) == selected
         if harness_ok and (not pr_url or pr_url == url.lower()):
             if notes[0][1]['state'] == 'working':
                 return 'wait', stamp(started[-1].get('created_at')), notes[0][0]['id']

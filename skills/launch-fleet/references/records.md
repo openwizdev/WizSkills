@@ -42,6 +42,10 @@ The loop's memory: comments on GitHub, each starting `launch-fleet:`. Edit a cla
 | A run's commit | `launch-fleet: nightly telling <run> attempt <attempt>` / `nightly told <run> attempt <attempt>` / `nightly uncertain <run> attempt <attempt>` | Notification claimed, delivered, or settled after one uncertainty notice |
 | Any of them | `launch-fleet: look: <the line's reason>` | Someone was asked to look |
 
+### Agent pings
+
+With `GH_REPO` set to the tracker, run `python3 -I scripts/ping.py send <agent name> <message> --sender <name>`. Use `wiz` only for the owner's proxy. The command resolves both names from trusted GitHub records and posts the exact [ping comment](https://github.com/openwizdev/OpenWiz/blob/main/contracts/agent-states.v1.md#ping-comment) to the target's ticket, pull request or spec. Review and fixer lookup checks public repositories of the tracker owner for same-numbered assignments. It refuses incomplete reads and collisions. On an unknown write outcome, read that target record before retrying.
+
 ## Public records and private routing
 
 Follow `contracts/open-development.v1.md`, Fleet records. Every GitHub write, on either repository, uses the public form. Never put a thread id in a comment, report, reason or helper log. Due lines and CloudRoom commands are private routing inputs: do not copy their identities into public `look` or failure reasons. Name the ticket, pull request, commit, branch or claim comment instead. Check every proposed public body for thread ids before posting; if its reason contains one, replace the reason with a plain description tied to those public facts.

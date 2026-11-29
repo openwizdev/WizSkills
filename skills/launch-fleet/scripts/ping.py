@@ -193,7 +193,12 @@ class Records:
 
     @lru_cache
     def authors(self, repo):
-        data = status.get(f"repos/{repo}/contents/docs/agents/fleet.md")
+        try:
+            data = status.get(f"repos/{repo}/contents/docs/agents/fleet.md")
+        except status.Failed as error:
+            if repo != self.repo and "HTTP 404" in str(error):
+                return self.authors(self.repo)
+            raise
         require(data["encoding"] == "base64", "cannot read record authors")
         encoded = "".join(data["content"].splitlines())
         return grants.record_authors(base64.b64decode(encoded, validate=True).decode("utf-8"))
@@ -284,11 +289,16 @@ class Records:
             return location
 
         matches = []
+        ambiguous = False
         for pull in self.numbered_pulls(number):
+            if pull["state"] != "OPEN":
+                continue
             tickets = [n for repo, n in map(reference, nodes(pull["closingIssuesReferences"])) if repo == self.repo]
             if not tickets:
                 continue
-            require(len(tickets) == 1, "pull request has ambiguous tracker tickets")
+            if len(tickets) != 1:
+                ambiguous = True
+                continue
             location = reference(pull)
             lines = self.lines(location)
             if role == "reviewer":
@@ -302,7 +312,8 @@ class Records:
                     continue
                 active = state
             matches.append((pull, location, active, tickets[0]))
-        require(len(matches) == 1, "pull request agent is unknown or ambiguous")
+        require(len(matches) == 1, "pull request has ambiguous tracker tickets" if not matches and ambiguous
+                else "pull request agent is unknown or ambiguous")
         pull, location, active, ticket = matches[0]
         require(active and pull["state"] == "OPEN", "pull request agent is not active")
         selected = self.closing(ticket)

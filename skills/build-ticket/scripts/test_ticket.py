@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 import json
 import os
 from pathlib import Path
@@ -224,6 +225,77 @@ class Read(Case):
         code, out, err = self.run_ticket('read', REPO, '99')
         self.assertEqual((code, out), (2, ''))
         self.assertIn('cannot read', err)
+
+    def test_read_refuses_conflicting_hold_and_triage_labels(self):
+        for label, reason in (('held', 'ticket is held'),
+                              ('needs-triage', 'needs-triage is open'),
+                              ('ready-for-human', 'ticket is ready-for-human'),
+                              ('wontfix', 'ticket is wontfix')):
+            self.set_issue(41, issue(labels=('ready-for-agent', label)))
+            code, out, _ = self.run_ticket('read', REPO, '41')
+            self.assertEqual((code, last(out)), (1, f'ready: no: {reason}'), label)
+
+    def test_read_and_records_fall_back_to_ticket_repo_fleet_when_local_repo_has_none(self):
+        self.git('rm', '-q', 'docs/agents/fleet.md')
+        self.commit('remove local fleet')
+        self.git('push', '-q', 'origin', 'HEAD:main')
+        self.git('fetch', '-q', 'origin')
+        encoded = base64.b64encode(FLEET.encode('utf-8')).decode('ascii')
+        self.update(
+            repos={f'repos/{REPO}': {'default_branch': 'main'}},
+            contents={f'repos/{REPO}/contents/docs/agents/fleet.md?ref=main': {
+                'encoding': 'base64', 'content': encoded[:20] + '\n' + encoded[20:]}},
+        )
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (0, 'ready: yes'), out + err)
+        code, out, err = self.run_ticket('records', REPO, '41', '--ticket')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('authors: example[bot], owner-1', out.splitlines())
+
+    def test_fleet_fallback_fails_closed_on_missing_ref_malformed_local_or_rate_limit(self):
+        encoded = base64.b64encode(FLEET.encode('utf-8')).decode('ascii')
+        remote = {
+            'repos': {f'repos/{REPO}': {'default_branch': 'main'}},
+            'contents': {f'repos/{REPO}/contents/docs/agents/fleet.md?ref=main': {
+                'encoding': 'base64', 'content': encoded}},
+        }
+        with self.subTest('malformed local fleet.md never falls back'):
+            self.write('docs/agents/fleet.md', '# Fleet\n\n## GitHub identity\n\n| Record authors | |\n')
+            self.commit('malformed local fleet')
+            self.git('push', '-q', 'origin', 'HEAD:main')
+            self.git('fetch', '-q', 'origin')
+            self.update(**remote)
+            code, out, err = self.run_ticket('read', REPO, '41')
+            self.assertEqual(code, 2)
+            self.assertNotIn('ready:', out)
+            self.assertIn('trust nobody', err)
+        with self.subTest('missing local ref never falls back'):
+            self.update(**remote)
+            code, out, err = self.run_ticket('read', REPO, '41', '--fleet-ref', 'refs/heads/missing')
+            self.assertEqual(code, 2)
+            self.assertNotIn('ready:', out)
+            self.assertIn('cannot read docs/agents/fleet.md', err)
+        self.git('rm', '-q', 'docs/agents/fleet.md')
+        self.commit('drop local fleet')
+        self.git('push', '-q', 'origin', 'HEAD:main')
+        self.git('fetch', '-q', 'origin')
+        with self.subTest('missing remote fleet.md exits 2'):
+            self.update(repos={f'repos/{REPO}': {'default_branch': 'main'}}, contents={})
+            code, out, err = self.run_ticket('read', REPO, '41')
+            self.assertEqual(code, 2)
+            self.assertNotIn('ready:', out)
+            self.assertIn('cannot read docs/agents/fleet.md', err)
+        with self.subTest('rate-limited remote fleet.md exits 3'):
+            self.update(
+                rest_rate_limit=True,
+                rate_limit={'core': {'limit': 5000, 'remaining': 0, 'reset': 1795824000}},
+                **remote,
+            )
+            code, out, err = self.run_ticket('read', REPO, '41')
+            self.assertEqual(code, 3, out + err)
+            self.assertNotIn('ready:', out)
+            self.assertIn('rate limit', last(err).lower())
+            self.assertIn('2026-11-28T00:00:00Z', last(err))
 
 
 class Scope(Case):
@@ -1080,6 +1152,83 @@ class SkillText(unittest.TestCase):
         self.assertIn(repair, step[0])
         self.assertIn(finish, step[0])
         self.assertLess(step[0].index(repair), step[0].index(finish))
+
+
+
+
+class PaginatedLinks(Case):
+    def test_read_paginates_truncated_blocking_links(self):
+        value = issue()
+        value['blocking'] = {'nodes': [{'number': 44, 'state': 'OPEN'},
+                                       {'number': 45, 'state': 'OPEN'}],
+                             'totalCount': 4}
+        self.set_issue(41, value)
+        self.update(rest_blocking={'41': [
+            {'number': 44, 'state': 'open'},
+            {'number': 45, 'state': 'open'},
+            {'number': 46, 'state': 'open'},
+            {'number': 47, 'state': 'closed'},
+        ]})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        for expected in ('blocks: #44 OPEN', 'blocks: #45 OPEN', 'blocks: #46 OPEN', 'blocks: #47 CLOSED'):
+            self.assertIn(expected, lines)
+        self.assertEqual(last(out), 'ready: yes')
+
+    def test_read_paginates_truncated_blocked_by_and_enforces_gates(self):
+        value = issue(blockers=((36, 'CLOSED', 'COMPLETED'),))
+        value['blockedBy']['totalCount'] = 3
+        self.set_issue(41, value)
+        self.set_issue(36, {'state': 'CLOSED', 'stateReason': 'COMPLETED'})
+        base_deps = [
+            {'number': 36, 'state': 'closed', 'state_reason': 'completed',
+             'html_url': f'https://github.com/{REPO}/issues/36'},
+            {'number': 37, 'state': 'closed', 'state_reason': 'completed',
+             'html_url': f'https://github.com/{REPO}/issues/37'},
+        ]
+        self.update(rest_blocked_by={'41': base_deps + [
+            {'number': 38, 'state': 'open', 'state_reason': None,
+             'html_url': f'https://github.com/{REPO}/issues/38'},
+        ]})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (1, 'ready: no: #38 is open'), err)
+
+        self.update(rest_blocked_by={'41': base_deps + [
+            {'number': 38, 'state': 'closed', 'state_reason': 'not_planned',
+             'html_url': f'https://github.com/{REPO}/issues/38'},
+        ]})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (1, 'ready: no: #38 was closed as NOT_PLANNED'), err)
+
+        self.update(rest_blocked_by={'41': base_deps + [
+            {'number': 38, 'state': 'closed', 'state_reason': 'completed',
+             'html_url': f'https://github.com/{REPO}/issues/38'},
+        ]})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, last(out)), (0, 'ready: yes'), err)
+
+    def test_read_fails_closed_when_paginated_links_stay_short_or_malformed(self):
+        value = issue()
+        value['blocking'] = {'nodes': [{'number': 44, 'state': 'OPEN'}], 'totalCount': 4}
+        self.set_issue(41, value)
+        self.update(rest_blocking={'41': [
+            {'number': 44, 'state': 'open'},
+            {'number': 45, 'state': 'open'},
+        ]})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('incomplete blocker data in blocking', err)
+
+        self.update(rest_blocking={'41': [
+            {'number': True, 'state': 'open'},
+            {'number': 45, 'state': 'open'},
+            {'number': 46, 'state': 'open'},
+            {'number': 47, 'state': 'open'},
+        ]})
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('incomplete blocker data in blocking', err)
 
 
 if __name__ == '__main__':

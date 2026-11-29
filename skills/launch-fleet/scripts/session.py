@@ -55,6 +55,7 @@ FAMILY = re.compile(r'Driver review: (other-family|same-family)')
 GREEN = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 RUNS = ('queued', 'in_progress', 'waiting', 'pending', 'requested')
 ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
+GH_CLI_ZERO_TIME = '0001-01-01T00:00:00Z'
 ACTION_JOB = re.compile(r'^https://github\.com/[^/]+/[^/]+/actions/runs/[1-9][0-9]*/job/([1-9][0-9]*)$')
 
 
@@ -73,7 +74,7 @@ def check_kind(item):
 
 
 def iso_stamp(value):
-    if not isinstance(value, str) or not ISO_TIME.fullmatch(value):
+    if not isinstance(value, str) or value == GH_CLI_ZERO_TIME or not ISO_TIME.fullmatch(value):
         return None
     try:
         parsed = datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)

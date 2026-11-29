@@ -2,4 +2,4 @@
 "review-ticket": patch
 ---
 
-Avoid paginating all historical `needs-triage` issues in `review.py follow-up`: check recent open issues and targeted title search before creating, and read back the created issue by number.
+Speed up `review.py follow-up` with a recent issue listing, targeted title search, and read-back by issue number. The listing covers closed and relabeled issues before they appear in search.

@@ -656,14 +656,14 @@ def follow_up(a):
         body = head + f"{finding} Found in pull request {a.pr} at {a.head}; it is polish and did not block the merge.\n"
     if PRIVATE.search(title + body):
         raise Refusal("private material: a token or thread id")
-    url = f"repos/{repo}/issues?state=all&per_page=100&labels={quote(found[0], safe='')}"
-    recent_url = (f"repos/{repo}/issues?state=open&sort=created&direction=desc&per_page=100"
-                  f"&labels={quote(found[0], safe='')}")
+    url = f"repos/{repo}/issues?state=all&per_page=100"
+    recent_url = f"{url}&sort=created&direction=desc"
     needles = ([title, f"(follow-up for #{a.ticket}, {a.id})"]
                if a.logged else [f"(polish for #{a.ticket}, {a.id})"])
 
     def matches(issue):
-        if not isinstance(issue, dict) or not isinstance(issue.get("number"), int):
+        if (not isinstance(issue, dict) or "pull_request" in issue
+                or type(issue.get("number")) is not int or issue["number"] <= 0):
             return False
         issue_title = issue.get("title")
         if issue_title == title and (not a.logged or same(issue, body)):
@@ -684,15 +684,15 @@ def follow_up(a):
                     return issue, True
         return None, True
 
-    def existing():
+    def existing(*, recovering=False):
         code, recent = gh(recent_url)
         if code == 0 and isinstance(recent, list):
             for issue in recent:
                 if matches(issue):
                     return issue
-        found_issue, complete = search_existing()
-        if found_issue is not None or complete:
-            return found_issue
+            found_issue, complete = search_existing()
+            if found_issue is not None or (complete and not recovering):
+                return found_issue
         for issue in pages(url):
             if matches(issue):
                 return issue
@@ -706,16 +706,23 @@ def follow_up(a):
         made = json.loads(raw) if isinstance(raw, str) and raw.strip() else None
     except ValueError:
         made = None
-    created = made["number"] if isinstance(made, dict) and isinstance(made.get("number"), int) else None
+    created = made.get("number") if isinstance(made, dict) else None
     for delay in (0, 1, 2):
         if delay:
             time.sleep(delay)
-        if created is not None:
+        if type(created) is int and created > 0:
             code, back = gh(f"repos/{repo}/issues/{created}")
-            if code == 0 and matches(back):
-                return f"filed #{back['number']}"
-        elif issue := existing():
-            return f"filed #{issue['number']}"
+            if (code == 0 and isinstance(back, dict) and type(back.get("number")) is int
+                    and back["number"] == created and back.get("title") == title
+                    and isinstance(back.get("body"), str) and same(back, body)):
+                return f"filed #{created}"
+        else:
+            try:
+                issue = existing(recovering=True)
+            except Refusal:
+                continue
+            if issue is not None:
+                return f"filed #{issue['number']}"
     raise Stop("unknown: not found on read-back; list the issues before filing again")
 
 

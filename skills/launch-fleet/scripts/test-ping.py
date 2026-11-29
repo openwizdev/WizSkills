@@ -160,6 +160,44 @@ class PingTests(unittest.TestCase):
         self.assertIn("ambiguous tracker tickets", refused.stderr)
         self.assertEqual(len(self.data["writes"]), 1)
 
+    def add_multi_ticket_sibling_with_active_agents(self):
+        multi = dict(self.pull, repository=dict(self.pull["repository"], nameWithOwner="example/multi"),
+                     closingIssuesReferences=connection([
+                         {"number": 9102, "repository": {"nameWithOwner": REPO}},
+                         {"number": 9103, "repository": {"nameWithOwner": REPO}},
+                     ]))
+        self.data["repos"]["example/multi"] = {"9201": multi}
+        other_head = "b" * 40
+        self.data["records"]["example/multi/issues/9201"] = [
+            comment(4, f"launch-fleet: review started {other_head}"),
+            comment(5, f"launch-fleet: findings sent {other_head}: fresh round started, branch work"),
+        ]
+        self.data["records"][self.pr].append(
+            comment(6, f"launch-fleet: findings sent {HEAD}: fresh round started, branch work"))
+
+    def test_send_refuses_colliding_multi_ticket_reviewer_and_fixer_names(self):
+        self.add_multi_ticket_sibling_with_active_agents()
+        for name in ("reviewer-9201-1", "fixer-9201-2"):
+            for sender, target in (("wiz", name), (name, "fleet-9001")):
+                with self.subTest(sender=sender, target=target):
+                    before = len(self.data["writes"])
+                    run = self.send(target, sender=sender)
+                    self.assertEqual(
+                        (run.returncode, run.stderr, self.data["writes"][before:]),
+                        (1, "ping.py: pull request agent is unknown or ambiguous\n", []))
+
+    def test_due_does_not_return_pings_for_colliding_multi_ticket_agents(self):
+        self.add_multi_ticket_sibling_with_active_agents()
+        for ident, name in enumerate(("reviewer-9201-1", "fixer-9201-2"), start=10):
+            body = f"openwiz:ping v1\nSender: wiz\nTarget: {name}\nMessage: Can you share an ETA?"
+            self.data["records"][self.pr].append(comment(ident, body))
+        prior = self.data["records"][self.pr].copy()
+        run = self.run_ping("due", "9001")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.data["records"][self.pr], prior)
+        self.assertEqual(self.data["writes"], [])
+        self.assertEqual(json.loads(run.stdout), [])
+
     def test_sibling_repo_without_fleet_md_falls_back_to_tracker_authors_only_on_404(self):
         self.data["no_fleet_md"] = ["example/other"]
         run = self.send("reviewer-9201-1", sender="wiz")

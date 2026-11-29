@@ -154,7 +154,7 @@ with world() as w:
         elif starts[-1] == 'launch-fleet: started' and n in w['branches']:
             print('check start #%s: thread run:%s, branch %s' % (n, n, w['branches'][n]))
         for p, pr in sorted(w['prs'].items()):
-            if pr['ticket'] != int(n) or pr['state'] != 'OPEN' or pr['checks'][0]['conclusion'] != 'SUCCESS':
+            if pr['ticket'] != int(n) or pr['state'] != 'OPEN' or pr['checks'][-1].get('conclusion') != 'SUCCESS':
                 continue
             at = '#%s for #%s at %s' % (p, n, pr['head'])
             if records(w, p, 'VERDICT: APPROVE at ' + pr['head']):
@@ -1606,6 +1606,113 @@ class Session(unittest.TestCase):
         out = self.ended(self.session('--idle', '5'), 3)
         self.assertIn('needs you: the review of #12 waits: ops-starts: review_of_gemini_built waits', out)
         self.assertEqual(self.starts(), [])
+
+    def test_green_uses_latest_run_per_check_name_and_fails_closed_on_ambiguous_reruns(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        cancelled_then_green = [
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'CANCELLED',
+             'startedAt': '2026-11-29T01:18:49Z', 'completedAt': '2026-11-29T01:18:59Z',
+             'detailsUrl': 'https://github.com/example/repo/actions/runs/1/job/101'},
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS',
+             'startedAt': '2026-11-29T01:19:01Z', 'completedAt': '2026-11-29T01:19:13Z',
+             'detailsUrl': 'https://github.com/example/repo/actions/runs/2/job/102'},
+        ]
+        self.change(lambda w: w['prs'].update({'12': {'ticket': 5, 'head': HEAD, 'state': 'OPEN',
+                                                      'checks': cancelled_then_green}}))
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='Codex')
+        process = self.session(**self.guard())
+        self.ended(process, 0)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+
+        spec = importlib.util.spec_from_file_location('session_latest', HERE / 'session.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class Stub(mod.Session):
+            def __init__(self, rollup):
+                self.rollup = rollup
+                self.prs = {'12': '5'}
+
+            def state(self, p):
+                return 'OPEN'
+
+        self.assertTrue(Stub(cancelled_then_green).green('12', ['check']))
+        self.assertFalse(Stub([
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS',
+             'startedAt': '2026-11-29T01:18:49Z'},
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'FAILURE',
+             'startedAt': '2026-11-29T01:19:01Z'},
+        ]).green('12', ['check']))
+        in_progress = [
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS',
+             'startedAt': '2026-11-29T01:18:49Z'},
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS', 'conclusion': None,
+             'startedAt': '2026-11-29T01:19:01Z'},
+        ]
+        self.assertFalse(Stub(in_progress).green('12', ['check']))
+        self.assertTrue(Stub(in_progress).checks_running())
+        self.assertTrue(Stub([
+            {'__typename': 'StatusContext', 'context': 'privacy', 'state': 'FAILURE',
+             'startedAt': '2026-11-29T01:18:00Z'},
+            {'__typename': 'StatusContext', 'context': 'privacy', 'state': 'SUCCESS',
+             'startedAt': '2026-11-29T01:19:00Z'},
+        ]).green('12', ['privacy']))
+        self.assertFalse(Stub([
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'CANCELLED'},
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'},
+        ]).green('12', ['check']))
+        self.assertFalse(Stub([
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS',
+             'startedAt': '2026-11-29T01:19:01Z'},
+            {'__typename': 'StatusContext', 'context': 'check', 'state': 'FAILURE',
+             'createdAt': '2026-11-29T01:18:00Z'},
+        ]).green('12', ['check']))
+
+
+class QueuedReruns(unittest.TestCase):
+    def test_zero_start_time_keeps_queued_rerun_pending(self):
+        spec = importlib.util.spec_from_file_location('session_queued', HERE / 'session.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        success = {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED',
+                   'conclusion': 'SUCCESS', 'startedAt': '2026-01-01T00:00:00Z',
+                   'detailsUrl': 'https://github.com/example/repo/actions/runs/1/job/101'}
+        queued = {'__typename': 'CheckRun', 'name': 'check', 'status': 'QUEUED',
+                  'conclusion': None, 'startedAt': '0001-01-01T00:00:00Z'}
+        merge_line = mod.MERGE.fullmatch(f'merge #12 for #5 at {HEAD}: APPROVE and CI green')
+        for url in ('https://github.com/example/repo/actions/runs/2/job/102', ''):
+            checks = [dict(queued, detailsUrl=url), success]
+            response = json.dumps({'state': 'OPEN', 'statusCheckRollup': checks})
+            session = mod.Session(SimpleNamespace(repo=REPO, spec=SPEC, idle=10, ci_poll=1), None)
+            session.prs = {'12': '5'}
+            session.moved = 0
+            with mock.patch.object(mod.post, 'gh', return_value=response):
+                with self.subTest(job_url=url, decision='green'):
+                    self.assertFalse(session.green('12', ['check']))
+                with self.subTest(job_url=url, decision='running'):
+                    self.assertTrue(session.checks_running())
+                with self.subTest(job_url=url, decision='ready'):
+                    self.assertFalse(session.ci_moved())
+                with self.subTest(job_url=url, decision='wait'):
+                    with mock.patch.object(session, 'closed', return_value=False), \
+                         mock.patch.object(mod.time, 'monotonic', return_value=0), mock.patch.object(mod.time, 'sleep'):
+                        try:
+                            session.wait()
+                        except mod.NeedsYou as error:
+                            self.fail(str(error))
+                with self.subTest(job_url=url, decision='merge'):
+                    with mock.patch.object(session, 'checks', return_value=['check']), \
+                         mock.patch.object(session, 'approval', return_value=None), \
+                         mock.patch.object(session, 'batch'), mock.patch.object(mod, 'script') as script:
+                        script.side_effect = [SimpleNamespace(stdout='admit: synthetic', returncode=0),
+                                              SimpleNamespace(stdout='merged synthetic', returncode=0)]
+                        session.merge([merge_line], [])
+                        self.assertEqual([call.args[1] for call in script.call_args_list], [])
+                        self.assertEqual(session.held, {'12'})
 
 
 class OverloadAlarm(unittest.TestCase):

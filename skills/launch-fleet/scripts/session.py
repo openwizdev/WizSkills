@@ -54,6 +54,95 @@ VERDICT = re.compile(r'VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})')
 FAMILY = re.compile(r'Driver review: (other-family|same-family)')
 GREEN = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 RUNS = ('queued', 'in_progress', 'waiting', 'pending', 'requested')
+ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
+GH_CLI_ZERO_TIME = '0001-01-01T00:00:00Z'
+ACTION_JOB = re.compile(r'^https://github\.com/[^/]+/[^/]+/actions/runs/[1-9][0-9]*/job/([1-9][0-9]*)$')
+
+
+def check_kind(item):
+    if not isinstance(item, dict):
+        return None
+    kind = item.get('__typename')
+    if kind in ('CheckRun', 'StatusContext'):
+        return kind
+    if kind is None:
+        if 'name' in item and 'context' not in item:
+            return 'CheckRun'
+        if 'context' in item and 'name' not in item:
+            return 'StatusContext'
+    return None
+
+
+def iso_stamp(value):
+    if not isinstance(value, str) or value == GH_CLI_ZERO_TIME or not ISO_TIME.fullmatch(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+        return parsed.astimezone(timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def action_job_id(item):
+    url = item.get('detailsUrl')
+    if not isinstance(url, str):
+        return None
+    found = ACTION_JOB.fullmatch(url)
+    return int(found.group(1)) if found else None
+
+
+def group_checks(items):
+    groups = {}
+    for c in items:
+        if isinstance(c, dict):
+            name = c.get('name') or c.get('context')
+            if isinstance(name, str) and name:
+                groups.setdefault(name, []).append(c)
+    return groups
+
+
+def latest_check(group):
+    if not group:
+        return None
+    if len(group) == 1:
+        return group[0] if isinstance(group[0], dict) else None
+    kinds = {check_kind(c) for c in group}
+    if len(kinds) != 1 or None in kinds:
+        return None
+    kind = kinds.pop()
+    if kind == 'CheckRun':
+        if all(type(c.get('databaseId')) is int for c in group):
+            keys = [c['databaseId'] for c in group]
+        else:
+            times = [iso_stamp(c.get('startedAt')) for c in group]
+            jobs = [action_job_id(c) for c in group]
+            if all(t is not None for t in times):
+                keys = list(zip(times, jobs)) if all(j is not None for j in jobs) else times
+            elif all(j is not None for j in jobs):
+                keys = jobs
+            else:
+                return None
+        top = max(keys)
+        winners = [c for c, k in zip(group, keys) if k == top]
+        outcomes = {(c.get('status', 'COMPLETED'), c.get('conclusion')) for c in winners}
+        return winners[0] if len(outcomes) == 1 else None
+    times = [iso_stamp(c.get('createdAt') if isinstance(c.get('createdAt'), str) else c.get('startedAt'))
+             for c in group]
+    if any(t is None for t in times):
+        return None
+    top = max(times)
+    winners = [c for c, t in zip(group, times) if t == top]
+    outcomes = {c.get('state') for c in winners}
+    return winners[0] if len(outcomes) == 1 else None
+
+
+def check_running(c):
+    return c.get('status', 'COMPLETED') != 'COMPLETED' or c.get('state') in ('PENDING', 'EXPECTED')
+
+
+def check_green(c):
+    done = c.get('conclusion') if 'conclusion' in c else c.get('state')
+    return c.get('status', 'COMPLETED') == 'COMPLETED' and done in GREEN
 
 
 def sibling(name):
@@ -266,9 +355,15 @@ class Session:
         for p in sorted(self.prs):
             if self.state(p) != 'OPEN':
                 continue
-            if not self.rollup or any(c.get('status', 'COMPLETED') != 'COMPLETED'
-                                      or c.get('state') in ('PENDING', 'EXPECTED') for c in self.rollup):
+            if not self.rollup:
                 return True
+            groups = group_checks(self.rollup)
+            if not groups:
+                return True
+            for group in groups.values():
+                latest = latest_check(group)
+                if check_running(latest) if latest is not None else any(check_running(c) for c in group):
+                    return True
         return False
 
     def detached(self, label, name, *args):
@@ -668,15 +763,12 @@ class Session:
     def green(self, p, checks):
         if self.state(p) != 'OPEN':
             return False
-        seen = {}
-        for c in self.rollup:
-            name = c.get('name') or c.get('context')
-            done = c.get('conclusion') if 'conclusion' in c else c.get('state')
-            if c.get('status', 'COMPLETED') == 'COMPLETED' and done in GREEN:
-                seen.setdefault(name, True)
-            else:
-                seen[name] = False
-        return all(seen.get(name) for name in checks)
+        groups = group_checks(self.rollup)
+        for name in checks:
+            latest = latest_check(groups.get(name, []))
+            if latest is None or not check_green(latest):
+                return False
+        return True
 
     def approval(self, p, n, head):
         comments = sorted(self.thread(p), key=lambda c: c['id'])
@@ -931,10 +1023,16 @@ class Session:
 
     def ready(self, p):
         state, rollup = self.ci[p]
-        return state == 'OPEN' and bool(rollup) and all(
-            c.get('status', 'COMPLETED') == 'COMPLETED' and
-            (c.get('conclusion') if 'conclusion' in c else c.get('state')) in GREEN
-            for c in map(json.loads, rollup))
+        if state != 'OPEN' or not rollup:
+            return False
+        groups = group_checks([json.loads(c) for c in rollup])
+        if not groups:
+            return False
+        for group in groups.values():
+            latest = latest_check(group)
+            if latest is None or not check_green(latest):
+                return False
+        return True
 
     def wait(self):
         while time.monotonic() - self.moved < self.a.idle:

@@ -63,7 +63,7 @@ def sibling(name):
     return module
 
 
-post, status = sibling('post'), sibling('status')
+post, status, host = sibling('post'), sibling('status'), sibling('host')
 
 
 class Refused(Exception):
@@ -358,9 +358,17 @@ class Session:
         self.edit(max(records, key=lambda c: c['id'])['id'], 'launch-fleet: start checked, branch %s' % branch)
 
     def built(self, n):
-        harnesses = {f['harness'] for f in (status.parse(c['body']) for c in self.thread(n))
-                     if f and f['agent'] == 'builder'}
-        families = {driver(h) for h in harnesses}
+        notes = self.builder_notes(n)
+        harnesses = {note['harness'] for note in notes}
+        roster = self.roster_settings() if any(driver(h) is None for h in harnesses) else None
+        families = set()
+        for note in notes:
+            family = driver(note['harness'])
+            if family:
+                families.add(family)
+                continue
+            matches = {harness for harness, _, _ in self.roster_builder_models(n, note, roster)}
+            families.add(matches.pop() if len(matches) == 1 else None)
         if len(families) != 1 or None in families:
             raise NeedsYou("#%s's builder family is unknown or conflicting (%s), so its review waits"
                            % (n, ', '.join(sorted(harnesses)) or 'no builder status note'))
@@ -396,60 +404,77 @@ class Session:
     def other_family_ok(self, built, harness):
         return harness == OTHER[built] if built in OTHER else harness in REVIEW_HARNESSES
 
-    def driver_has_own_sandbox(self, host_name):
-        adapters = os.environ.get('OPENWIZ_ADAPTERS', '')
-        if not (host_name and adapters and os.path.isabs(adapters) and re.fullmatch(r'[a-z0-9]+(-[a-z0-9]+)*', host_name)):
+    def roster_settings(self):
+        try:
+            text = host.setting_text(host.FLEET_SETTINGS)
+            entries = host.roster(text) if text is not None else None
+        except (host.Unreadable, host.Outcome) as e:
+            raise NeedsYou(str(e)) from e
+        return (text, entries) if entries else None
+
+    def roster_assignment(self, roster, number, skill, harness, model, row):
+        if roster is None or row is None:
+            return None, None
+        text, entries = roster
+        try:
+            _, entry, effort = host.roster_start(text, entries, self.repo, number, harness, model, skill, row)
+        except host.Outcome:
+            return None, None
+        return entry, effort
+
+    def roster_note_matches(self, note, entry, effort):
+        if not entry or note['harness'] != entry['note']['harness']:
             return False
-        path = Path(adapters, host_name, 'driver')
-        if not (path.is_file() and os.access(path, os.X_OK)):
+        default = entry['note']['model']
+        return note['model'] == default or (
+            effort is not None and note['model'] == default[:-len('default effort')] + effort + ' effort')
+
+    def builder_notes(self, n):
+        return [f for c in self.thread(n) for f in [status.parse(c['body'])] if f and f['agent'] == 'builder']
+
+    def roster_builder_models(self, n, note, roster):
+        if roster is None:
+            return []
+        matches = []
+        for harness, _, model, row in self.identities(roster[0]):
+            if harness is None or row not in WORKERS:
+                continue
+            cli = 'antigravity' if harness == 'gemini' else harness
+            entry, effort = self.roster_assignment(roster, n, 'build-ticket', cli, model, row)
+            if self.roster_note_matches(note, entry, effort):
+                matches.append((harness, model, row))
+        return matches
+
+    def driver_has_own_sandbox(self, host_name):
+        if not (host_name and len(host_name) <= 40 and host.NAME.fullmatch(host_name)):
             return False
         try:
-            r = run([str(path), 'version'])
-            answer = json.loads(r.stdout) if r.returncode == 0 else None
-        except (Unreadable, ValueError):
+            return 'own-sandbox' in host.can(host_name)
+        except host.Unreadable:
             return False
-        return isinstance(answer, dict) and isinstance(answer.get('can'), list) and 'own-sandbox' in answer['can']
 
-    def roster_review_drivers(self, harness):
-        want = {'claude': 'Claude Code', 'codex': 'Codex'}.get(harness)
-        drivers, on = [], False
-        for line in self.fleet().splitlines():
-            if line.startswith('# ') or line.startswith('## '):
-                on = line == '## Roster'
-                continue
-            if not on or not line.lstrip().startswith('|'):
-                continue
-            cells = [c.strip() for c in line.strip().strip('|').split('|')]
-            if len(cells) != 5 or cells[0] == 'Name' or all(c and set(c) == {'-'} for c in cells):
-                continue
-            name, kind, drv, roles, _ = cells
-            role_set = {r.strip() for r in roles.split(',')}
-            if 'reviewer' not in role_set:
-                continue
-            if want is None or kind != 'harness' or name == want:
-                drivers.append(drv)
-        return drivers
-
-    def remote_review_host(self, row, rostered):
-        if rostered:
-            drivers = self.roster_review_drivers(row[0] if row else None)
-            return any(self.driver_has_own_sandbox(drv) for drv in drivers)
+    def remote_review_host(self, p, row, roster, picked):
+        if roster is not None:
+            entry, _ = self.roster_assignment(roster, p, 'review-ticket', *row, picked) if row else (None, None)
+            return self.driver_has_own_sandbox(entry['driver']) if entry else False
         r = script('host.py', 'which')
         out = r.stdout.strip() if r.returncode == 0 else ''
         host_name = out[len('host: '):] if out.startswith('host: ') and out != 'host: none' else ''
         return self.driver_has_own_sandbox(host_name)
 
+    def review_row(self, built, choice):
+        if choice is None or not self.other_family_ok(built, choice[0]):
+            return None
+        r = script('ops-starts.py', 'host', '--repo', self.repo, REVIEWS[built])
+        parts = r.stdout.strip().split(' ', 2)
+        return parts[2] if r.returncode == 0 and len(parts) == 3 and tuple(parts[:2]) == choice else None
+
     def reviewer(self, p, n):
         built = self.built(n)
         row = self.review_choice(built)
-        rostered = self.rostered()
-        picked = None
-        if rostered and row is not None and self.other_family_ok(built, row[0]):
-            r = script('ops-starts.py', 'host', '--repo', self.repo, REVIEWS[built])
-            parts = r.stdout.strip().split(' ', 2)
-            if r.returncode == 0 and len(parts) == 3 and tuple(parts[:2]) == row:
-                picked = parts[2]
-        remote = self.remote_review_host(row, rostered)
+        roster = self.roster_settings()
+        picked = self.review_row(built, row) if roster is not None else None
+        remote = self.remote_review_host(p, row, roster, picked)
         local_other = (bool(shutil.which('claude') and shutil.which('codex')) if built in OTHER
                        else bool(row is not None and row[0] in REVIEW_HARNESSES and shutil.which(row[0])))
         if remote or local_other:
@@ -459,7 +484,7 @@ class Session:
             if not self.other_family_ok(built, row[0]):
                 want = OTHER[built] if built in OTHER else 'other-family'
                 raise NeedsYou('the review of #%s waits: the models rule names no %s reviewer' % (p, want))
-            if not rostered:
+            if roster is None:
                 return row[0], row[1], 'other-family', []
             if picked is None:
                 raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
@@ -473,26 +498,50 @@ class Session:
                            % (n, row[0] or 'other-family'))
         if not shutil.which(built):
             raise NeedsYou("#%s's builder harness %s is not installed, so its review waits" % (n, built))
-        recorded = [f['model'] for f in (status.parse(c['body']) for c in self.thread(n))
-                    if f and f['agent'] == 'builder']
-        matched = [(cli, row) for harness, names, cli, row in self.identities()
-                   if harness == built and recorded[-1:] and recorded[-1] in names]
+        model, picked = self.builder_model(p, n, built, roster)
+        return built, model, 'same-family', ['--row', picked] if picked else []
+
+    def builder_model(self, p, n, built, roster):
+        notes = self.builder_notes(n)
+        note = notes[-1] if notes else {'harness': '', 'model': '(none)'}
+        recorded = note['model']
+        if driver(note['harness']):
+            matched = [(cli, row) for harness, names, cli, row in self.identities()
+                       if harness == built and recorded in names]
+        else:
+            matched = [(cli, row) for harness, cli, row in self.roster_builder_models(n, note, roster)
+                       if harness == built]
         models = {cli for cli, _ in matched}
         if len(models) != 1:
             raise NeedsYou("the review of #%s waits: the builder's recorded model %s is %s a %s model in the "
-                           "models rule" % (p, (recorded or ['(none)'])[-1], 'not' if not models else 'more than',
-                                            built))
-        if not rostered:
-            return built, models.pop(), 'same-family', []
+                           "models rule" % (p, recorded, 'not' if not models else 'more than', built))
+        if roster is None:
+            return models.pop(), None
         rows = [row for _, row in matched if row in WORKERS]
         if not rows:
             raise NeedsYou("the review of #%s waits: the builder's recorded model %s is on no builder, fixer or "
-                           "reviewer row of the Models table" % (p, recorded[-1]))
-        return built, models.pop(), 'same-family', ['--row', rows[0]]
+                           "reviewer row of the Models table" % (p, recorded))
+        return models.pop(), rows[0]
 
-    def identities(self):
+    def reviewer_note_matches(self, p, n, note, built, selected, same):
+        if driver(note['harness']) is not None:
+            return driver(note['harness']) == selected
+        roster = self.roster_settings()
+        if roster is None:
+            return False
+        if same:
+            model, row = self.builder_model(p, n, built, roster)
+        else:
+            choice = self.review_choice(built)
+            if not choice or choice[0] != selected:
+                return False
+            model, row = choice[1], self.review_row(built, choice)
+        entry, effort = self.roster_assignment(roster, p, 'review-ticket', selected, model, row)
+        return self.roster_note_matches(note, entry, effort)
+
+    def identities(self, text=None):
         found, section, setting = [], None, {}
-        for row in self.fleet().splitlines() + ['## end']:
+        for row in (self.fleet() if text is None else text).splitlines() + ['## end']:
             if row.startswith('## '):
                 if {'Harness', 'Model', 'Effort'} <= set(setting):
                     harness, model, effort = (setting[k] for k in ('Harness', 'Model', 'Effort'))
@@ -684,7 +733,7 @@ class Session:
             return 'block', ("%d reviewer notes were posted on #%s since its reviewer started, so its selected "
                              "reviewer can't be told apart" % (len(notes), n))
         pr_url = notes[0][1].get('pr', '').lower() if notes else ''
-        harness_ok = bool(notes) and driver(notes[0][1]['harness']) == selected
+        harness_ok = bool(notes) and self.reviewer_note_matches(p, n, notes[0][1], built, selected, same)
         if harness_ok and (not pr_url or pr_url == url.lower()):
             if notes[0][1]['state'] == 'working':
                 return 'wait', stamp(started[-1].get('created_at')), notes[0][0]['id']

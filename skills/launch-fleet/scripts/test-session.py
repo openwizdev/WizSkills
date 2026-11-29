@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 import shlex
 import shutil
 import signal
@@ -221,10 +222,14 @@ ROSTER = ('\n## Roster\n\n| Name | Kind | Driver | Roles | Writes as |\n| --- | 
           "| Claude Code | harness | local | orchestrator, builder, reviewer | synthetic-owner's App |\n"
           "| Codex | harness | local | reviewer | synthetic-owner's App |\n")
 HOST_LOG = r"""
-import json, os, sys
-with open(os.path.join(os.environ['HOME'], 'host.log'), 'a') as log:
-    log.write(json.dumps(sys.argv[1:]) + '\n')
-os.execv(sys.executable, [sys.executable, '-I', %r, *sys.argv[1:]])
+import json, os, runpy, sys
+path = %r
+if __name__ == '__main__':
+    with open(os.path.join(os.environ['HOME'], 'host.log'), 'a') as log:
+        log.write(json.dumps(sys.argv[1:]) + '\n')
+    os.execv(sys.executable, [sys.executable, '-I', path, *sys.argv[1:]])
+else:
+    globals().update(runpy.run_path(path))
 """
 
 
@@ -940,18 +945,21 @@ class Session(unittest.TestCase):
         self.assertIn('#12 merged', out)
         self.assertEqual(self.blocks(), [])
 
-    def test_an_approval_whose_reviewer_is_still_finishing_waits_for_its_done_note(self):
-        note = self.approved(state='working')
+    def finish_waiting_review(self, note):
         process = self.session('--idle', '10', **self.guard())
-        time.sleep(1.5)
-        self.assertIsNone(process.poll(), process.poll() is not None and process.stdout.read())
+        ready, _, _ = select.select([process.stdout], [], [], 30)
+        self.assertEqual(ready, [process.stdout], 'the session did not report its review status')
+        self.assertIn('#12 waits for its reviewer to finish', process.stdout.readline())
+        self.assertIsNone(process.poll())
         self.assertEqual(self.merges(), [])
         self.note(5, 'reviewer', pr=12, harness='Codex', edit=note)
         out = self.ended(process, 0)
         self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
-        self.assertIn('#12 waits for its reviewer to finish', out)
         self.assertIn('#12 merged', out)
         self.assertEqual(self.blocks(), [])
+
+    def test_an_approval_whose_reviewer_is_still_finishing_waits_for_its_done_note(self):
+        self.finish_waiting_review(self.approved(state='working'))
 
     def test_an_asking_reviewer_stops_the_session_without_a_block_record(self):
         self.approved(state='asking')
@@ -962,17 +970,7 @@ class Session(unittest.TestCase):
         self.assertEqual(self.blocks(), [])
 
     def test_a_working_reviewer_without_a_pr_field_still_waits_for_its_done_note(self):
-        note = self.approved(reviewed=None, state='working')
-        process = self.session('--idle', '10', **self.guard())
-        time.sleep(1.5)
-        self.assertIsNone(process.poll(), process.poll() is not None and process.stdout.read())
-        self.assertEqual(self.merges(), [])
-        self.note(5, 'reviewer', pr=12, harness='Codex', edit=note)
-        out = self.ended(process, 0)
-        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
-        self.assertIn('#12 waits for its reviewer to finish', out)
-        self.assertIn('#12 merged', out)
-        self.assertEqual(self.blocks(), [])
+        self.finish_waiting_review(self.approved(reviewed=None, state='working'))
 
     def test_an_asking_reviewer_without_a_pr_field_stops_without_a_block_record(self):
         self.approved(reviewed=None, state='asking')

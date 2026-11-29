@@ -100,9 +100,18 @@ def owned_bullets(body, ticket_repo):
         all_tokens = list(re.finditer(r'`([^`]*)`', text))
         repos = {m.group(1).lower() for m in all_tokens
                  if REPO_NAME.fullmatch(m.group(1)) and text[:m.start()].endswith('in ')}
+        note_starts, note_spans = [], []
+        for token in re.finditer(r'`[^`]*`|[()]', text):
+            if token[0] == '(':
+                note_starts.append(token.start())
+            elif token[0] == ')' and note_starts:
+                start = note_starts.pop()
+                while note_spans and note_spans[-1][0] > start:
+                    note_spans.pop()
+                note_spans.append((start, token.end()))
         outside = text
-        while re.search(r'\([^()]*\)', outside):
-            outside = re.sub(r'\([^()]*\)', '', outside)
+        for start, end in reversed(note_spans):
+            outside = outside[:start] + outside[end:]
         tokens = list(re.finditer(r'`([^`]*)`', outside))
         paths = [m.group(1) for m in tokens
                  if m.group(1).lower() not in repos and m.group(1).strip() == m.group(1)
@@ -111,7 +120,7 @@ def owned_bullets(body, ticket_repo):
         if len(repos) > 1:
             paths = []
         repo = next(iter(repos)) if repos else ticket_repo.lower()
-        notes = re.findall(r'\([^()]*\)', text)
+        notes = [text[start:end] for start, end in note_spans]
         rest = re.sub(r'`[^`]*`', '', outside)
         plain = not re.sub(r'\b(in|and)\b|[,\s]', '', rest)
         out.append({'text': text, 'paths': [(p, repo) for p in paths],

@@ -4,4 +4,4 @@
 "to-tickets": patch
 ---
 
-Owned-path parsers ignore backticked prose inside parenthetical notes and recognize dot-prefixed repository names such as `.github`.
+Owned-path parsers ignore backticked prose inside parenthetical notes, preserve parentheses in quoted paths, and recognize dot-prefixed repository names such as `.github`.

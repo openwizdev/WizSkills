@@ -1663,7 +1663,9 @@ def release_due($s): release_candidate($s)
 # nor the line'"'"'s files hold an input the ticket relies on, and the two
 # tickets'"'"' owned paths don'"'"'t clash. Anything else is hard.
 def scope_tickets: [$W.specs[].subIssues.nodes[], $W.singles[], ($W.active // [])[]];
-def owned_read: ((.body // "") | split("\n")) as $l
+def owned_read:
+  def drop_notes: gsub("(?<code>`[^`]*`)|\\((?:`[^`]*`|[^()`])*\\)"; .code // "");
+  ((.body // "") | split("\n")) as $l
   | ([range(0; $l | length) | select($l[.] | rtrimstr("\r") | test("^## Owned paths\\s*$"))] | first) as $h
   | if $h == null then [] else
       ([$l[$h + 1:][] | rtrimstr("\r")] | (([to_entries[] | select(.value | startswith("## ")) | .key] | first) // length) as $e | .[:$e]
@@ -1674,7 +1676,7 @@ def owned_read: ((.body // "") | split("\n")) as $l
            | (if ($ins | length) > 0 and ($ins | last | test("^[A-Za-z0-9-]+/(?:\\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)$")) then $ins | last
               elif ($named | length) == 1 then $named[0] else null end) as $repo
            | if $repo == null and ($named | length) > 1 then {bad: $b}
-             else ($b | until(test("\\([^()]*\\)") | not; gsub("\\([^()]*\\)"; ""))) as $outside
+             else ($b | until(. == drop_notes; drop_notes)) as $outside
                | ([$outside | scan("`([^`]+)`") | .[0] | select(. != $repo)]) as $ps
                | if ($ps | length) == 0 then {bad: $b}
                  else $ps[] | (rtrimstr("/") | split("/")) as $parts

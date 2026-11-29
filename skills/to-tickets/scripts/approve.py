@@ -97,6 +97,7 @@ def owned(ticket, default_repo):
     bullets = [line[2:] for line in lines if line.startswith('- ')]
     if not bullets:
         raise ValueError('no owned path bullet')
+    code_or_note = re.compile(r'(?P<code>`[^`]*`)|\((?:`[^`]*`|[^()`])*\)')
     out = []
     for bullet in bullets:
         repos = re.findall(r'\bin `([^`]+)`', bullet)
@@ -106,8 +107,8 @@ def owned(ticket, default_repo):
                 raise ValueError(f'unclear repository in "{bullet}"')
             repo = repos[0]
         outside = bullet
-        while re.search(r'\([^()]*\)', outside):
-            outside = re.sub(r'\([^()]*\)', '', outside)
+        while (stripped := code_or_note.sub(lambda match: match['code'] or '', outside)) != outside:
+            outside = stripped
         paths = [p for p in re.findall(r'`([^`]+)`', outside) if p not in repos]
         if not paths:
             raise ValueError(f'a bullet names no exact path: "{bullet}"')

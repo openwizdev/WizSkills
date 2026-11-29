@@ -194,6 +194,22 @@ class Read(Case):
         self.assertIn('owned: profile/README.md in example/.github (shared: only the line)', lines)
         self.assertIn('owned: .changeset/ in example/skills (one new note in `example/skills`)', lines)
 
+    def test_read_preserves_parentheses_in_owned_paths(self):
+        body = BODY.replace(
+            '- its suite in `example/project`\n',
+            '- `app/(marketing)/page.tsx`\n'
+            '- `app/(support)/page.tsx` in `example/site` '
+            '(shared: the `format(value)` check (one line))\n')
+        self.set_issue(41, issue(body=body))
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, err)
+        paths = [line for line in out.splitlines() if 'app/' in line]
+        self.assertEqual(paths, [
+            'owned: app/(marketing)/page.tsx in example/project',
+            'owned: app/(support)/page.tsx in example/site '
+            '(shared: the `format(value)` check (one line))',
+        ])
+
     def test_read_refuses_an_open_blocker(self):
         self.set_issue(41, issue(blockers=((39, 'CLOSED', 'COMPLETED'), (42, 'OPEN', None))))
         self.set_issue(39, {'state': 'CLOSED', 'stateReason': 'COMPLETED'})

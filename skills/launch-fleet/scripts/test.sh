@@ -1576,10 +1576,10 @@ EOF
 expect 'F6 claim: a running ticket with no owned-path bullet withdraws, saying so (#2197 R2)' 0 check.json "$OWN13"' claim13 | issue(70; .body = "## Owned paths\n\n`src/page/`\n") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 withdraw #13: #70's Owned paths section has no bullet, and #70 is running or claimed first
 EOF
-expect 'F6 claim: backticked command inside a shared note does not fail unreadable (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/` (shared: only the `openwiz update --hot` dispatch line)")' -- claim 13 1301 <<EOF
+expect 'F6 claim: parenthesized path and backticked command in its note allow a claim (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`app/(marketing)/page.tsx` (shared: only the `openwiz update --hot` dispatch line)")' -- claim 13 1301 <<EOF
 go #13
 EOF
-expect 'F6 claim: running ticket with backticked command in a shared note does not block unrelated starts (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(70; "`src/other/` (shared: only the `openwiz update --hot` dispatch line)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+expect 'F6 claim: running ticket with a parenthesized path and backticked note does not block unrelated starts (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(70; "`app/(marketing)/page.tsx` (shared: only the `openwiz update --hot` dispatch line)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 go #13
 EOF
 expect 'F6 claim: backticked path inside a shared note does not fabricate a collision (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(70; "`src/other/` (shared: references `src/page/` only)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF

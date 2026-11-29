@@ -108,6 +108,19 @@ class SizeLimit(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn('Checks: 4 tickets; links 0; relies 4; sizes S 4, M 0, L 0;', out.stdout)
 
+    def test_owned_paths_preserve_parentheses_in_paths(self):
+        t1 = ticket(9301, 'Size: S.', 'app/(marketing)/page.tsx')
+        t2 = ticket(9302, 'Size: S.', 'app/panel(support)/page.tsx')
+        t3 = ticket(9303, 'Size: S.', 'app/panel/page.tsx')
+        t2['body'] = t2['body'].replace(
+            '- `app/panel(support)/page.tsx`',
+            '- `app/panel(support)/page.tsx` (shared: the `format(value)` check)')
+        for plan in ([t1], [t2, t3]):
+            with self.subTest(path=plan[0]['body']):
+                out = self.approve(SINCE, plan)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn(f'Checks: {len(plan)} tickets;', out.stdout)
+
 
 SECOND = 'synthetic-owner/second-repo'
 CONTRACT = 'contracts/shared.v1.md'

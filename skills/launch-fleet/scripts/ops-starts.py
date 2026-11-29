@@ -317,13 +317,38 @@ def refused_families_for_commit(comments, commit):
     return tuple(out)
 
 
-def reviewer_order(models, refused=()):
+def _canonical_family(value):
+    if not isinstance(value, str):
+        raise ValueError(f'unknown builder family {value!r}')
+    token = value.strip().lower()
+    for provider, aliases in REFUSAL_ALIASES.items():
+        if token in aliases:
+            return FAMILY[provider]
+    raise ValueError(f'unknown builder family {value!r}')
+
+
+def reviewer_order(models, refused=(), built=()):
     blocked = {f.lower() for f in refused}
+    excluded = {_canonical_family(f) for f in built}
     candidates = [models['roles']['reviewer']['choice'], *models.get('reviewer_fallbacks', ())]
-    out = []
+    if excluded:
+        if models.get('read') == 'older_tables':
+            candidates.extend(models['reviews'][f]['choice'] for f in ('claude', 'gpt', 'gemini'))
+        else:
+            candidates.append(models['roles']['builder']['choice'])
+    out, seen = [], set()
     for c in candidates:
+        if c is None:
+            continue
+        family = FAMILY.get(c['provider'])
+        if excluded and (family is None or family in excluded):
+            continue
         aliases = set(REFUSAL_ALIASES.get(c['provider'], (c['provider'],)))
-        if not (aliases & blocked):
+        if aliases & blocked:
+            continue
+        key = (c['provider'], c['model'], c['effort'])
+        if key not in seen:
+            seen.add(key)
             out.append(c)
     return out
 
@@ -605,16 +630,21 @@ def main():
                 return 0
         elif len(args) >= 3 and args[:2] == ['reviewer-order', '--repo']:
             rest = args[3:]
-            refused = []
+            refused, built = [], []
             if len(rest) % 2 != 0:
-                raise ValueError('expected --refused <family> pairs')
+                raise ValueError('expected --built <family> or --refused <family> pairs')
             for i in range(0, len(rest), 2):
-                if rest[i] != '--refused' or not ID.fullmatch(rest[i + 1]):
-                    raise ValueError(f'bad reviewer-order argument {rest[i]!r}')
-                refused.append(rest[i + 1])
-            choices = reviewer_order(read_models(read_fleet(args[2])), refused)
+                flag, value = rest[i], rest[i + 1]
+                if flag == '--refused' and ID.fullmatch(value):
+                    refused.append(value)
+                elif flag == '--built' and ID.fullmatch(value):
+                    built.append(value)
+                else:
+                    raise ValueError(f'bad reviewer-order argument {flag!r}')
+            choices = reviewer_order(read_models(read_fleet(args[2])), refused, built)
             if not choices:
-                print('ops-starts: reviewer-order waits: all configured reviewers refused', file=sys.stderr)
+                why = 'no independent-family reviewer available' if built else 'all configured reviewers refused'
+                print(f'ops-starts: reviewer-order waits: {why}', file=sys.stderr)
                 return 1
             for c in choices:
                 print(_format_flags(c))
@@ -632,6 +662,7 @@ def main():
         else:
             print('usage: ops-starts.py pass WORLD.json [--bench BENCH.json] | flags --repo OWNER/REPO [START] | '
                   'host --repo OWNER/REPO START | '
+                  'reviewer-order --repo OWNER/REPO [--built FAMILY]... [--refused FAMILY]... | '
                   'loop-agent --repo OWNER/REPO LOOP_ID LIST.json|- | report BENCH.json', file=sys.stderr)
             return 2
     except (OSError, ValueError, KeyError, TypeError) as error:

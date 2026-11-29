@@ -118,12 +118,26 @@ def literals(expr):
     return []
 
 
-def argv(expr):
+def argv(expr, lookup, seen=frozenset()):
+    if isinstance(expr, ast.Starred):
+        return argv(expr.value, lookup, seen)
+    if isinstance(expr, ast.Name):
+        value = lookup(expr)
+        if value is not None and value not in seen:
+            if words := argv(value, lookup, seen | {value}):
+                return words
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-        return argv(expr.left) + argv(expr.right)
+        return argv(expr.left, lookup, seen) + argv(expr.right, lookup, seen)
     if isinstance(expr, (ast.List, ast.Tuple)):
-        return [word for element in expr.elts for word in literals(element)]
+        return [word for element in expr.elts
+                for word in (argv(element, lookup, seen) if isinstance(element, ast.Starred) else literals(element))]
     return literals(expr)
+
+
+def parameters(node):
+    args = node.args
+    return {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg)
+            if arg is not None}
 
 
 def configured_driver(vector):
@@ -143,10 +157,13 @@ def python_sites(text):
         tree = ast.parse(text)
     except SyntaxError as error:
         raise AuditError(f"invalid Python source at line {error.lineno}") from None
-    source_functions = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    nodes = list(ast.walk(tree))
+    source_functions = {node.name for node in nodes if isinstance(node, ast.FunctionDef)}
     aliases = {}
     openers = set()
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    bindings = {}
+    function_scopes = (ast.FunctionDef, ast.AsyncFunctionDef)
+    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
 
     def scope(node):
         while node in parents:
@@ -159,7 +176,7 @@ def python_sites(text):
         first, _, tail = name.partition(".")
         return aliases.get(first, first) + ("." + tail if tail else "")
 
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.ImportFrom) and node.module:
             for alias in node.names:
                 aliases[alias.asname or alias.name] = node.module + "." + alias.name
@@ -167,18 +184,50 @@ def python_sites(text):
             for alias in node.names:
                 if alias.asname:
                     aliases[alias.asname] = alias.name
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
-            if qualified(node.value.func) == "urllib.request.build_opener":
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    bindings.setdefault((scope(node), target.id), []).append(node.value)
+            if isinstance(node.value, ast.Call) and qualified(node.value.func) == "urllib.request.build_opener":
                 openers.update(qualified(target) for target in targets)
 
-    wrappers = {(scope(node), node.name): [] for node in ast.walk(tree)
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    for node in ast.walk(tree):
+    def lookup(name):
+        level = scope(name)
+        position = name.lineno, name.col_offset
+        while True:
+            values = bindings.get((level, name.id))
+            if values:
+                end = lambda value: (value.end_lineno, value.end_col_offset)
+                return max((value for value in values if end(value) <= position), key=end, default=None)
+            if level is tree or (isinstance(level, function_scopes) and name.id in parameters(level)):
+                return None
+            level = scope(level)
+            while isinstance(level, ast.ClassDef):
+                level = scope(level)
+
+    def arguments(expr):
+        return argv(expr, lookup)
+
+    def returned(expr):
+        if isinstance(expr, ast.Name):
+            yield from returned(lookup(expr))
+        elif isinstance(expr, ast.IfExp):
+            yield from returned(expr.body)
+            yield from returned(expr.orelse)
+        elif isinstance(expr, (ast.List, ast.Tuple, ast.BinOp)):
+            if call := command(arguments(expr)):
+                yield expr.lineno, call, ast.get_source_segment(text, expr) or call
+            elif isinstance(expr, (ast.Tuple, ast.List)):
+                for item in expr.elts:
+                    yield from returned(item)
+
+    wrappers = {(scope(node), node.name): [] for node in nodes if isinstance(node, function_scopes)}
+    for node in nodes:
         if not isinstance(node, ast.Call) or not node.args:
             continue
         owner = scope(node)
-        if not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)) or owner.args.vararg is None:
+        if not isinstance(owner, function_scopes) or owner.args.vararg is None:
             continue
         runner = resolve(qualified(node.func))
         vector = node.args[0]
@@ -186,16 +235,15 @@ def python_sites(text):
             continue
         if not isinstance(vector, (ast.List, ast.Tuple)) or not vector.elts:
             continue
-        program = literals(vector.elts[0])
+        program = arguments(vector.elts[0])
         if not program or program[0].rsplit("/", 1)[-1] not in {"git", "gh"}:
             continue
         for index, element in enumerate(vector.elts[1:], 1):
             if isinstance(element, ast.Starred) and qualified(element.value) == owner.args.vararg.arg:
-                prefix = program + [part.value for part in vector.elts[1:index]
-                                    if isinstance(part, ast.Constant) and isinstance(part.value, str)]
+                prefix = program + [word for part in vector.elts[1:index] for word in arguments(part)]
                 if command(prefix) is None:
                     consumed = len(owner.args.posonlyargs) + len(owner.args.args)
-                    suffix = [word for part in vector.elts[index + 1:] for word in literals(part)]
+                    suffix = [word for part in vector.elts[index + 1:] for word in arguments(part)]
                     wrappers[scope(owner), owner.name].append((consumed, prefix, suffix))
 
     def templates(node, name):
@@ -208,7 +256,7 @@ def python_sites(text):
             owner = scope(owner)
 
     connections = {}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
             service = resolve(qualified(node.value.func))
             if service in {"http.client.HTTPConnection", "http.client.HTTPSConnection",
@@ -216,13 +264,15 @@ def python_sites(text):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
                     connections.setdefault((scope(node), qualified(target)), set()).add(service)
-    for node in ast.walk(tree):
+    for node in nodes:
+        if isinstance(node, ast.Return):
+            yield from returned(node.value)
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             value = node.value
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if (isinstance(value, (ast.List, ast.Tuple, ast.BinOp))
                     and any(qualified(target) in {"argv", "args", "cmd", "command"} for target in targets)):
-                if call := command(argv(value)):
+                if call := command(arguments(value)):
                     yield value.lineno, call, ast.get_source_segment(text, value)
             if isinstance(value, ast.Constant) and isinstance(value.value, str):
                 if PYTHON_SHEBANG.match(value.value):
@@ -238,7 +288,7 @@ def python_sites(text):
         if isinstance(node.func, ast.Name) and (forwarding := templates(node, name)):
             source = ast.get_source_segment(text, node)
             for consumed, prefix, suffix in forwarding:
-                words = [word for arg in node.args[consumed:] for word in argv(arg)]
+                words = [word for arg in node.args[consumed:] for word in arguments(arg)]
                 if call := command([*prefix, *words, *suffix]):
                     yield node.lineno, call, source or call
             continue
@@ -272,7 +322,7 @@ def python_sites(text):
                                     "subprocess.check_call", "subprocess.check_output"}
                        or tool in {"run", "command", "run_out", "check_output", "Popen", "run_with_headers"})
             if tool in GIT_WRAPPERS or (tool == "out" and "git" in source_functions):
-                words = [word for arg in node.args for word in argv(arg)]
+                words = [word for arg in node.args for word in arguments(arg)]
                 call = command(["git", *words])
             elif name == "os.system" or any(
                 option.arg == "shell" and isinstance(option.value, ast.Constant)
@@ -283,10 +333,10 @@ def python_sites(text):
                         yield node.lineno + offset - 1, operation, source
             elif process:
                 for arg in node.args:
-                    if call := command(argv(arg)):
+                    if call := command(arguments(arg)):
                         break
                 if not call and node.args:
-                    prefix = argv(node.args[0])
+                    prefix = arguments(node.args[0])
                     if prefix[:1] in (["boat"], ["sprites"], ["room-cli"]):
                         call = prefix[0]
                     elif (prefix[:1] == ["gh"] and isinstance(node.args[0], (ast.List, ast.Tuple))
@@ -297,7 +347,7 @@ def python_sites(text):
             if not call and tool not in PROGRAMS:
                 words = [word for arg in node.args for word in literals(arg)]
                 if tool in {"gh", "gh_api", "gh_json"}:
-                    words.extend(word for arg in node.args if isinstance(arg, (ast.List, ast.Tuple)) for word in argv(arg))
+                    words.extend(word for arg in node.args if isinstance(arg, (ast.List, ast.Tuple)) for word in arguments(arg))
                 call = command([tool, *words])
         if call:
             yield node.lineno, call, ast.get_source_segment(text, node) or call
@@ -364,6 +414,21 @@ def shell_words(line):
     return list(lexer)
 
 
+def shell_command(words):
+    if words and words[0].rsplit("/", 1)[-1] == "gh":
+        arguments = iter(words[1:])
+        for argument in arguments:
+            if argument in ("--help", "--version", "-h"):
+                return None
+            if argument in ("-R", "--repo", "--hostname"):
+                next(arguments, None)
+            elif not argument.startswith("-"):
+                if argument.startswith("$") or (argument == "auth" and next(arguments, "").startswith("$")):
+                    return "gh (delegated arguments)"
+                break
+    return command(words)
+
+
 def shell_sites(text):
     lines = text.splitlines()
     if "python_below = True" in lines:
@@ -391,7 +456,7 @@ def shell_sites(text):
                     "then", "do", "if", "elif", "else", "exec", "command", "env", "!", "{"
                 } or re.fullmatch(r"[A-Za-z_]\w*=.*", segment[0])):
                     segment.pop(0)
-                if call := command(segment):
+                if call := shell_command(segment):
                     yield start + 1, call, " ".join(segment)
                 segment = []
             else:
@@ -479,7 +544,7 @@ def source_files(root, roots):
                              and not d.startswith(".") and not (Path(directory) / d).is_symlink())
             for file in sorted(files):
                 path = Path(directory) / file
-                if (file == "test.py" or file.startswith(("test_", "test-", "."))
+                if (file in {"test.py", "test.sh"} or file.startswith(("test_", "test-", "."))
                         or file.endswith(("_test.py", "_tests.rs", ".test.js", ".test.mjs", ".test.cjs"))
                         ):
                     continue

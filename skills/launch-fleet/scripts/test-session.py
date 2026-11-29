@@ -154,7 +154,7 @@ with world() as w:
         elif starts[-1] == 'launch-fleet: started' and n in w['branches']:
             print('check start #%s: thread run:%s, branch %s' % (n, n, w['branches'][n]))
         for p, pr in sorted(w['prs'].items()):
-            if pr['ticket'] != int(n) or pr['state'] != 'OPEN' or pr['checks'][0]['conclusion'] != 'SUCCESS':
+            if pr['ticket'] != int(n) or pr['state'] != 'OPEN' or pr['checks'][-1].get('conclusion') != 'SUCCESS':
                 continue
             at = '#%s for #%s at %s' % (p, n, pr['head'])
             if records(w, p, 'VERDICT: APPROVE at ' + pr['head']):
@@ -1606,6 +1606,71 @@ class Session(unittest.TestCase):
         out = self.ended(self.session('--idle', '5'), 3)
         self.assertIn('needs you: the review of #12 waits: ops-starts: review_of_gemini_built waits', out)
         self.assertEqual(self.starts(), [])
+
+    def test_green_uses_latest_run_per_check_name_and_fails_closed_on_ambiguous_reruns(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        cancelled_then_green = [
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'CANCELLED',
+             'startedAt': '2026-11-29T01:18:49Z', 'completedAt': '2026-11-29T01:18:59Z',
+             'detailsUrl': 'https://github.com/example/repo/actions/runs/1/job/101'},
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS',
+             'startedAt': '2026-11-29T01:19:01Z', 'completedAt': '2026-11-29T01:19:13Z',
+             'detailsUrl': 'https://github.com/example/repo/actions/runs/2/job/102'},
+        ]
+        self.change(lambda w: w['prs'].update({'12': {'ticket': 5, 'head': HEAD, 'state': 'OPEN',
+                                                      'checks': cancelled_then_green}}))
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='Codex')
+        process = self.session(**self.guard())
+        self.ended(process, 0)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+
+        spec = importlib.util.spec_from_file_location('session_latest', HERE / 'session.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class Stub(mod.Session):
+            def __init__(self, rollup):
+                self.rollup = rollup
+                self.prs = {'12': '5'}
+
+            def state(self, p):
+                return 'OPEN'
+
+        self.assertTrue(Stub(cancelled_then_green).green('12', ['check']))
+        self.assertFalse(Stub([
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS',
+             'startedAt': '2026-11-29T01:18:49Z'},
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'FAILURE',
+             'startedAt': '2026-11-29T01:19:01Z'},
+        ]).green('12', ['check']))
+        in_progress = [
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS',
+             'startedAt': '2026-11-29T01:18:49Z'},
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS', 'conclusion': None,
+             'startedAt': '2026-11-29T01:19:01Z'},
+        ]
+        self.assertFalse(Stub(in_progress).green('12', ['check']))
+        self.assertTrue(Stub(in_progress).checks_running())
+        self.assertTrue(Stub([
+            {'__typename': 'StatusContext', 'context': 'privacy', 'state': 'FAILURE',
+             'startedAt': '2026-11-29T01:18:00Z'},
+            {'__typename': 'StatusContext', 'context': 'privacy', 'state': 'SUCCESS',
+             'startedAt': '2026-11-29T01:19:00Z'},
+        ]).green('12', ['privacy']))
+        self.assertFalse(Stub([
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'CANCELLED'},
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'},
+        ]).green('12', ['check']))
+        self.assertFalse(Stub([
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS',
+             'startedAt': '2026-11-29T01:19:01Z'},
+            {'__typename': 'StatusContext', 'context': 'check', 'state': 'FAILURE',
+             'createdAt': '2026-11-29T01:18:00Z'},
+        ]).green('12', ['check']))
 
 
 class OverloadAlarm(unittest.TestCase):

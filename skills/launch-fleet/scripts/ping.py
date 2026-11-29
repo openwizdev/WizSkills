@@ -289,16 +289,15 @@ class Records:
             return location
 
         matches = []
-        ambiguous = False
+        saw_multi_ticket = False
         for pull in self.numbered_pulls(number):
             if pull["state"] != "OPEN":
                 continue
             tickets = [n for repo, n in map(reference, nodes(pull["closingIssuesReferences"])) if repo == self.repo]
             if not tickets:
                 continue
-            if len(tickets) != 1:
-                ambiguous = True
-                continue
+            multi_ticket = len(tickets) > 1
+            saw_multi_ticket |= multi_ticket
             location = reference(pull)
             lines = self.lines(location)
             if role == "reviewer":
@@ -311,12 +310,14 @@ class Records:
                 if round_no != 2 or state is None:
                     continue
                 active = state
-            matches.append((pull, location, active, tickets[0]))
-        require(len(matches) == 1, "pull request has ambiguous tracker tickets" if not matches and ambiguous
+            if not multi_ticket or active:
+                matches.append((location, active, tickets))
+        require(len(matches) == 1, "pull request has ambiguous tracker tickets" if not matches and saw_multi_ticket
                 else "pull request agent is unknown or ambiguous")
-        pull, location, active, ticket = matches[0]
-        require(active and pull["state"] == "OPEN", "pull request agent is not active")
-        selected = self.closing(ticket)
+        location, active, tickets = matches[0]
+        require(len(tickets) == 1, "pull request has ambiguous tracker tickets")
+        require(active, "pull request agent is not active")
+        selected = self.closing(tickets[0])
         require(selected and reference(selected) == location, "pull request is no longer assigned to its ticket")
         return location
 

@@ -1645,8 +1645,15 @@ def ordering_open_claims: . as $t
      | {id: $c.databaseId, hold: $id, at: $c.createdAt, edited: ($c.updatedAt // $c.createdAt), r: $r}];
 def ordering_inflight: (ordering_open_claims | length) > 0;
 # An existing contract hold needs a newer approval, exclusive hold ownership,
-# and no unresolved release claim. The plan fingerprint is checked for each candidate.
-def release_candidate($s): labelled_held and released($s) and (ordering_inflight | not);
+# no conflicting triage/state label, no unapproved post-approval edit on a
+# standalone ticket (KN13), and no unresolved release claim. The plan
+# fingerprint is checked for each planned candidate.
+def release_labels_clear($s):
+  ([has_role("needs-info"), has_role("needs-triage"), has_role("wontfix"),
+    (if is_person($s) then has_role("ready-for-agent") else has_role("ready-for-human") end)] | any | not);
+def release_candidate($s): labelled_held and released($s) and (ordering_inflight | not)
+  and release_labels_clear($s)
+  and ($s != null or (.lastEditedAt == null or .lastEditedAt < own));
 def release_due($s): release_candidate($s)
   and ($s == null or (current($s) and $W.fingerprint_agreement["\($s.number)"] == true));
 # F6 (#1353): only a hard blocker holds a start. A native blocker is context,

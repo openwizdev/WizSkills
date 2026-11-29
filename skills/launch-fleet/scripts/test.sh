@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1107
+CASES=1116
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -1670,6 +1670,19 @@ EOF
 expect 'contract release: names custom configured ready-for-human label' 0 check.json 'merge12 | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "human-step"], 14]) @@then@@ .files["docs/agents/triage-labels.md"] |= sub("[|] `ready-for-human` [|] `ready-for-human`"; "| `ready-for-human` | `human-step`")' -- check <<EOF
 release #13: approved again since its hold; restore human-step and remove held
 EOF
+expect 'contract release: standalone ticket edited after re-approval stays held (KN13)' 0 check.json 'own_approval(70; 7001; "09:00") | labelled(70; "09:00"; "Synthetic-Owner") | issue(70; .labels = ["held"]) | held_at(70; "10:00") | say(70; 7002; "10:10"; "launch-fleet: held for #23: contract changed, re-approve.") | own_approval(70; 7003; "11:00") | body_edited(70; "11:15"; outsider)' -- check < /dev/null
+expect 'contract release: standalone ticket edited the same second as re-approval stays held (KN13)' 0 check.json 'own_approval(70; 7001; "09:00") | labelled(70; "09:00"; "Synthetic-Owner") | issue(70; .labels = ["held"]) | held_at(70; "10:00") | say(70; 7002; "10:10"; "launch-fleet: held for #23: contract changed, re-approve.") | own_approval(70; 7003; "11:00") | body_edited(70; "11:00"; outsider)' -- check < /dev/null
+expect 'contract release: standalone ticket edited before re-approval releases' 0 check.json 'own_approval(70; 7001; "09:00") | labelled(70; "09:00"; "Synthetic-Owner") | issue(70; .labels = ["held"]) | held_at(70; "10:00") | say(70; 7002; "10:10"; "launch-fleet: held for #23: contract changed, re-approve.") | body_edited(70; "10:30"; "Synthetic-Owner") | own_approval(70; 7003; "11:00")' -- check <<EOF
+release #70: approved again since its hold; restore ready-for-agent and remove held
+EOF
+expect 'contract release: held agent ticket with needs-info does not restore ready-for-agent' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "needs-answer"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check <<EOF
+needs-info #13: a question for the orchestrator
+EOF
+expect 'contract release: held agent ticket with needs-triage stays held' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "needs-triage"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
+expect 'contract release: held agent ticket with wontfix stays held' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "wontfix"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
+expect 'contract release: held agent ticket with ready-for-human stays held' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-human"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
+expect 'contract release: held person ticket with wontfix stays held' 0 check.json 'merge12 | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "wontfix"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "ready-for-human"], 14])' -- check < /dev/null
+expect 'contract release: held person ticket with ready-for-agent stays held' 0 check.json 'merge12 | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-agent"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "ready-for-human"], 14])' -- check < /dev/null
 expect 'merged pull requests read across pages, files cached' 0 check.json 'contract23 | merged_pr(24; 98; "10:30"; [changed("README.md"; "modified")]) | merged_pr(25; 97; "10:40"; [changed("docs/widgets/a.md"; "modified"), changed("docs/widgets/b.md"; "modified"), changed("docs/widgets/c.md"; "added")]) | say(13; 1301; "10:50"; "launch-fleet: start checked, thread thr_syn13, branch room/13-widget-cccc")' FAKE_GH_PAGE=1 -- holds <<EOF
 note #12: contracts/widget.v1.md changed in #23; tell its builder, thread thr_syn12
 note #13: contracts/widget.v1.md changed in #23; tell its builder, thread thr_syn13

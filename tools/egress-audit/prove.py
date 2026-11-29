@@ -109,6 +109,96 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn('unlisted: skills/example/action.py:4 urllib.request.urlopen', error)
 
+    def unlisted_calls(self):
+        status, stdout, stderr = self.run_entry(self.root)
+        self.assertEqual((status, stdout), (1, ''))
+        return [line.rsplit(' ', 1)[0] for line in stderr.splitlines()]
+
+    def test_python_runner_resolves_named_vectors_in_their_scope(self):
+        self.source.write_text(
+            "import subprocess\n"
+            "CATALOG = ['room-cli', 'thread', 'list', '--json']\n"
+            "LOOKUP = CATALOG\n"
+            "subprocess.run(LOOKUP)\n"
+            "def plan():\n"
+            "    local: list = ['gh', 'api', 'repos/example/catalog']\n"
+            "    subprocess.run(local)\n"
+            "def inspect():\n"
+            "    CATALOG = ['git', 'status']\n"
+            "    subprocess.run(CATALOG)\n"
+        )
+        self.assertEqual(self.unlisted_calls(), [
+            'unlisted: skills/example/action.py:4 room-cli',
+            'unlisted: skills/example/action.py:7 gh api',
+        ])
+
+    def test_python_reports_returned_command_vectors(self):
+        self.source.write_text(
+            "import subprocess\n"
+            "def build():\n"
+            "    return ['room-cli', 'mac', 'run', 'synthetic']\n"
+            "def route():\n"
+            "    return None, ['room-cli', 'thread', 'list', '--json']\n"
+            "subprocess.run(build())\n"
+        )
+        self.assertEqual(self.unlisted_calls(), [
+            'unlisted: skills/example/action.py:3 room-cli',
+            'unlisted: skills/example/action.py:5 room-cli',
+        ])
+
+    def test_python_expands_starred_prefix_and_leaves_local_git_alone(self):
+        self.source.write_text(
+            "import subprocess\n"
+            "GIT = ['git', '-C', '.']\n"
+            "subprocess.run([*GIT, 'fetch', 'https://example.invalid/r.git'])\n"
+            "subprocess.run([*GIT, 'status'])\n"
+            "def transfer(git):\n"
+            "    subprocess.run([*git, 'fetch', 'origin'])\n"
+        )
+        self.assertEqual(self.unlisted_calls(), [
+            'unlisted: skills/example/action.py:3 git fetch',
+            'unlisted: skills/example/action.py:6 git fetch',
+        ])
+
+    def test_python_starred_wrapper_keeps_static_subcommands(self):
+        self.source.write_text(
+            "import subprocess\n"
+            "def inspect(git):\n"
+            "    def reach(*parts):\n"
+            "        return subprocess.run([*git, *parts])\n"
+            "    reach('ls-remote', '--get-url', 'origin')\n"
+            "    reach('ls-remote', '--heads', 'origin')\n"
+            "    reach('fetch', 'origin')\n"
+        )
+        self.assertEqual(self.unlisted_calls(), [
+            'unlisted: skills/example/action.py:6 git ls-remote',
+            'unlisted: skills/example/action.py:7 git fetch',
+        ])
+
+    def test_shell_delegated_gh_keeps_local_subcommands_excluded(self):
+        self.source.unlink()
+        (self.source.parent / 'catalog.sh').write_text(
+            '#!/bin/sh\n'
+            'set -- api repos/example/repo\n'
+            'if gh "$@" "$endpoint" > result; then :; fi\n'
+            'gh --hostname "$host" "$subcommand"\n'
+            'gh auth "$action"\n'
+            'gh --version\n'
+            'gh --help\n'
+            'gh auth setup-git --hostname "$host"\n'
+            'gh auth token --hostname "$host"\n'
+        )
+        self.assertEqual(self.unlisted_calls(), [
+            'unlisted: skills/example/catalog.sh:3 gh (delegated arguments)',
+            'unlisted: skills/example/catalog.sh:4 gh (delegated arguments)',
+            'unlisted: skills/example/catalog.sh:5 gh (delegated arguments)',
+        ])
+
+    def test_shell_test_entry_point_is_outside_shipped_scan(self):
+        self.source.unlink()
+        (self.source.parent / 'test.sh').write_text('#!/bin/sh\ncurl https://example.invalid/fixture\n')
+        self.assertEqual(self.run_entry(self.root), (0, 'egress audit: 0 call sites checked\n', ''))
+
 
 if __name__ == '__main__':
     passed = unittest.main(exit=False).result.wasSuccessful()

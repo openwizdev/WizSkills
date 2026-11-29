@@ -1666,23 +1666,10 @@ class OverloadAlarm(unittest.TestCase):
 
 CROSS_REPO = 'synthetic-owner/synthetic-sibling'
 
-CROSS_GH = r'''
-import json, os, re, sys
-from datetime import datetime, timezone
+CROSS_GH = WORLD + r'''
+import re
 
 args = sys.argv[1:]
-path_file = os.environ['FAKE_WORLD']
-with open(path_file) as f:
-    w = json.load(f)
-
-
-def save():
-    with open(path_file, 'w') as f:
-        json.dump(w, f)
-
-
-def now():
-    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def flag(name):
@@ -1693,53 +1680,57 @@ def flag(name):
 
 
 def out(value):
-    save()
     if '--include' in args:
         sys.stdout.write('HTTP/2.0 200 OK\r\n\r\n')
     sys.stdout.write(json.dumps(value))
     sys.exit(0)
 
 
-if args[:2] == ['pr', 'view']:
-    repo = args[args.index('--repo') + 1]
-    key = args[2] if repo == w['repo'] else '%s#%s' % (repo, args[2])
-    pr = w['prs'][key]
-    out({'state': pr['state'], 'statusCheckRollup': pr['checks']})
+def main(w):
+    if args[:2] == ['pr', 'view']:
+        repo = args[args.index('--repo') + 1]
+        key = args[2] if repo == w['repo'] else '%s#%s' % (repo, args[2])
+        pr = w['prs'][key]
+        out({'state': pr['state'], 'statusCheckRollup': pr['checks']})
 
-api_path = next((a for a in args if a.startswith('repos/')), '')
-m = re.match(r'^repos/([^/]+/[^/]+)/(.+)$', api_path)
-if not m:
+    api_path = next((a for a in args if a.startswith('repos/')), '')
+    m = re.match(r'^repos/([^/]+/[^/]+)/(.+)$', api_path)
+    if not m:
+        print('unexpected gh call: %s' % ' '.join(args), file=sys.stderr)
+        sys.exit(1)
+    repo, tail = m.group(1), m.group(2)
+    rest = tail.split('?')[0].split('/')
+    method = args[args.index('--method') + 1] if '--method' in args else 'GET'
+    comments_key = 'comments' if repo == w['repo'] else 'other_comments'
+    w.setdefault('other_comments', {})
+    if rest == ['contents', 'docs', 'agents', 'fleet.md']:
+        if repo != w['repo']:
+            sys.exit(1)
+        sys.stdout.write(w['fleet_md'])
+        sys.exit(0)
+    if rest[0] == 'issues' and rest[2:] == ['sub_issues']:
+        page = [{'number': int(n), 'state': t['state'].lower()} for n, t in sorted(w['tickets'].items())]
+        out([page] if '--slurp' in args else page)
+    if rest[0] == 'issues' and rest[2:] == ['comments'] and method == 'POST':
+        w['next_id'] += 1
+        c = {'id': w['next_id'], 'body': flag('body'), 'user': {'login': w['me']},
+             'created_at': now(), 'updated_at': now()}
+        w[comments_key].setdefault(rest[1], []).append(c)
+        out(c)
+    if rest[0] == 'issues' and rest[2:] == ['comments']:
+        page = w[comments_key].get(rest[1], []) if 'page=2' not in tail else []
+        out([page] if '--slurp' in args else page)
+    if rest[:2] == ['issues', 'comments']:
+        c = next(c for items in w[comments_key].values() for c in items if c['id'] == int(rest[2]))
+        if method == 'PATCH':
+            c.update(body=flag('body'), updated_at=now())
+        out(c)
     print('unexpected gh call: %s' % ' '.join(args), file=sys.stderr)
     sys.exit(1)
-repo, tail = m.group(1), m.group(2)
-rest = tail.split('?')[0].split('/')
-method = args[args.index('--method') + 1] if '--method' in args else 'GET'
-comments_key = 'comments' if repo == w['repo'] else 'other_comments'
-w.setdefault('other_comments', {})
-if rest == ['contents', 'docs', 'agents', 'fleet.md']:
-    if repo != w['repo']:
-        sys.exit(1)
-    sys.stdout.write(w['fleet_md'])
-    sys.exit(0)
-if rest[0] == 'issues' and rest[2:] == ['sub_issues']:
-    page = [{'number': int(n), 'state': t['state'].lower()} for n, t in sorted(w['tickets'].items())]
-    out([page] if '--slurp' in args else page)
-if rest[0] == 'issues' and rest[2:] == ['comments'] and method == 'POST':
-    w['next_id'] += 1
-    c = {'id': w['next_id'], 'body': flag('body'), 'user': {'login': w['me']},
-         'created_at': now(), 'updated_at': now()}
-    w[comments_key].setdefault(rest[1], []).append(c)
-    out(c)
-if rest[0] == 'issues' and rest[2:] == ['comments']:
-    page = w[comments_key].get(rest[1], []) if 'page=2' not in tail else []
-    out([page] if '--slurp' in args else page)
-if rest[:2] == ['issues', 'comments']:
-    c = next(c for items in w[comments_key].values() for c in items if c['id'] == int(rest[2]))
-    if method == 'PATCH':
-        c.update(body=flag('body'), updated_at=now())
-    out(c)
-print('unexpected gh call: %s' % ' '.join(args), file=sys.stderr)
-sys.exit(1)
+
+
+with world() as w:
+    main(w)
 '''
 
 CROSS_FLEET = r'''

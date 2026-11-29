@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1051
+CASES=1111
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -89,7 +89,7 @@ done
 
 # A 40-character commit made of TEXT repeated, as the jq `sha` below makes it.
 sha() { s=''; while [ ${#s} -lt 40 ]; do s=$s$1; done; printf '%.40s' "$s"; }
-S31=$(sha 31) S31F=$(sha 31f) S31E=$(sha 31e) S31B=$(sha 31b) S99=$(sha 99)
+S31=$(sha 31) S31F=$(sha 31f) S31E=$(sha 31e) S31B=$(sha 31b) S99=$(sha 99) S32=$(sha 32) S77=$(sha 77)
 
 # Small changes to a fixture, for the cases' filters.
 LIB='
@@ -169,6 +169,21 @@ def merge12: issue(12; .state = "CLOSED") | say(12; 1202; "11:05"; "launch-fleet
 def all_closed: merge12 | issue(13; .state = "CLOSED") | issue(14; .state = "CLOSED")
   | merged_pr(24; 13; "11:10"; []) | merged_pr(25; 14; "11:20"; []);
 def pr31: open_pr(31; 12; "#12: widget store, green");
+# AD3 (#3117): the tip of the default branch, sha(77), one check run per
+# [name, conclusion]. A null conclusion is still in progress.
+def base_runs($runs): .baseChecks = [$runs | to_entries[] | {id: (700 + .key), name: .value[0],
+  status: (if .value[1] == null then "in_progress" else "completed" end), conclusion: .value[1], head_sha: sha(77),
+  html_url: "https://github.com/synthetic-owner/synthetic-repo/actions/runs/7\(.key)/job/70\(.key)"}];
+# A short synthetic builder thread, so a new line carries no private-shaped token.
+def red31: pr31 | pull(31; .rollup = "FAILURE" | .checks[1] |= (.conclusion = "FAILURE" | .completedAt = at("11:00")))
+  | (.issues[] | select(.number == 12) | .comments[].body) |= gsub("thread thr_" + "syn12"; "thread room-12");
+def main_red: base_runs([["build", "success"], ["test", "failure"]]);
+def legacy_pause31: pr_say(31; 3101; "11:10"; "launch-fleet: paused, base red \(sha(77)) test");
+def paused31: pr_say(31; 3101; "11:10"; "launch-fleet: paused, base red \(sha(77)) test; head \(sha(31))");
+def resumed31: pr_say(31; 3102; "11:20"; "launch-fleet: resumed \(sha(31)), base green \(sha(77))");
+def main_green: base_runs([["build", "success"], ["test", "success"]]);
+def fix_claim($id; $body): .commitComments += [{id: $id, commit_id: sha(77), body: $body, created_at: at("11:59")}];
+def fix_issue($n; $title): .issues += [{number: $n, title: $title, state: "OPEN", parent: null, labels: [], blockedBy: [], body: "", comments: []}];
 # #923: three configured required names; all run IDs and times are synthetic.
 def ci31: pr31
   | .files["docs/agents/fleet.md"] |= sub("\\| `test` \\| 4 \\| `main` \\|"; "| `test` | 4 | `main` |\n| `package` | 5 | `main` |")
@@ -435,7 +450,7 @@ take() {
 
 # only_reads LOG...: every gh call in these logs was one of fleet.sh's reads.
 only_reads() {
-  grep -h -v -E '^(repo view|nightly runs branch=[^ ]+|commit comments [0-9a-f]{40}|contents docs/agents/(fleet|triage-labels)\.md|graphql (Specs|Merged) cursor=[0-9a-z]+|graphql Spec number=[0-9]+( size=[0-9]+)?|graphql (Singles|Search) cursor=[0-9a-z]+|files [0-9]+|refs heads/room/[0-9]+-|graphql (Nodes|Blockers) count=[0-9]+|graphql Writer login=[a-z0-9-]+|graphql Facts count=[0-9]+|graphql Comments number=[0-9]+ before=[0-9a-zA-Z=+/_-]+|rate limit|graphql Checks oid=[0-9a-f]{40} cursor=[0-9]+|graphql Item number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|issue view [0-9]+ (subIssues|body|number,title,blockedBy)|issues page=[0-9]+|search issues page=[0-9]+|issue comments [0-9]+ page=[0-9]+|detail [0-9]+|dependencies [0-9]+ page=[0-9]+|repo clone|repository|user|installation repositories|sub issues [0-9]+ page=[0-9]+|timeline [0-9]+ page=[0-9]+|(check runs|status) [0-9a-f]{40}|ref heads/[A-Za-z0-9._/-]+)$' "$@" 2> /dev/null \
+  grep -h -v -E '^(repo view|nightly runs branch=[^ ]+|commit comments [0-9a-f]{40}|contents docs/agents/(fleet|triage-labels)\.md|graphql (Specs|Merged) cursor=[0-9a-z]+|graphql Spec number=[0-9]+( size=[0-9]+)?|graphql (Singles|Search) cursor=[0-9a-z]+|files [0-9]+|refs heads/room/[0-9]+-|graphql (Nodes|Blockers) count=[0-9]+|graphql Writer login=[a-z0-9-]+|graphql Facts count=[0-9]+|graphql Comments number=[0-9]+ before=[0-9a-zA-Z=+/_-]+|rate limit|graphql Checks oid=[0-9a-f]{40} cursor=[0-9]+|graphql Item number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|issue view [0-9]+ (subIssues|body|number,title,blockedBy)|issues page=[0-9]+|search issues page=[0-9]+|issue comments [0-9]+ page=[0-9]+|detail [0-9]+|dependencies [0-9]+ page=[0-9]+|repo clone|repository|user|installation repositories|sub issues [0-9]+ page=[0-9]+|timeline [0-9]+ page=[0-9]+|(check runs|status) [0-9a-f]{40}|check runs [^ ]+|ref heads/[A-Za-z0-9._/-]+)$' "$@" 2> /dev/null \
     | sed 's/^/    /' > "$tmp/odd-calls"
   if [ -s "$tmp/odd-calls" ]; then bad 'only reads' "unexpected gh calls:"; cat "$tmp/odd-calls"; else echo "ok   every gh call was one of fleet.sh's reads"; fi
 }
@@ -808,6 +823,18 @@ EOF
 expect 'review subject: older open claim still withdraws' 0 check.json "$LONG31 | pr_say(31; 3104; \"11:58\"; \"launch-fleet: review starting \(sha(31))\") | $LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: an older review claim: "review starting $S31"
 EOF
+GIVEN_UP_CLAIM="$LONG31
+  | pr_say(31; 3101; \"10:30\"; \"launch-fleet: review started \(sha(31))\nDriver review: other-family\")
+  | pr_say(31; 3102; \"11:35\"; \"launch-fleet: review given up \(sha(31)): quiet for an hour\")"
+expect 'review retry: fresh claim after separate review given up wins go' 0 check.json "$GIVEN_UP_CLAIM | $LONG_CLAIM" -- claim 31 3105 <<EOF
+go #31
+EOF
+expect 'review retry: racing second claim after review given up still withdraws' 0 check.json "$GIVEN_UP_CLAIM | pr_say(31; 3104; \"11:58\"; \"launch-fleet: review starting \(sha(31))\") | $LONG_CLAIM" -- claim 31 3105 <<EOF
+withdraw #31: an older review claim: "review starting $S31"
+EOF
+expect 'review retry: unclosed review started still withdraws concurrent claim' 0 check.json "$LONG31 | pr_say(31; 3101; \"10:30\"; \"launch-fleet: review started \(sha(31))\nDriver review: other-family\") | $LONG_CLAIM" -- claim 31 3105 <<EOF
+withdraw #31: an older review claim: "review started $S31"
+EOF
 expect 'review subject: missing ci still withdraws' 0 check.json "$LONG31 | pull(31; .checks = [{name: \"optional\", status: \"COMPLETED\", conclusion: \"SUCCESS\"}]) | $LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: it is not due a review at $S31
 EOF
@@ -824,6 +851,113 @@ expect 'CI failed: tell the builder' 0 check.json 'pr31 | pull(31; .rollup = "FA
 CI failed #31 for #12 at $S31: tell its builder, thread thr_syn12
 EOF
 expect 'a CI failure already sent is not sent again' 0 check.json 'pr31 | pull(31; .rollup = "FAILURE" | .checks[1].conclusion = "FAILURE") | pr_say(31; 3101; "11:10"; "launch-fleet: CI failure sent \(sha(31))")' -- check < /dev/null
+RUN70=https://github.com/synthetic-owner/synthetic-repo/actions/runs/70/job/700
+RUN71=https://github.com/synthetic-owner/synthetic-repo/actions/runs/71/job/701
+expect 'base red: a check that also fails on main pauses the PR' 0 check.json 'red31 | main_red' -- check <<EOF
+base red #31 for #12 at $S31: test fails on main at $S77 too; record paused, base red $S77 test; head $S31, and leave its builder be; open issue "Main is red: test" labelled ready-for-agent, naming test and its first red run $RUN71
+EOF
+expect 'base red: a wake reads main too' 0 check.json 'red31 | main_red' -- wake 31 <<EOF
+base red #31 for #12 at $S31: test fails on main at $S77 too; record paused, base red $S77 test; head $S31, and leave its builder be; open issue "Main is red: test" labelled ready-for-agent, naming test and its first red run $RUN71
+EOF
+expect 'base red: a check green on main is still the builder'"'"'s' 0 check.json 'red31 | base_runs([["build", "success"], ["test", "success"]])' -- check <<EOF
+CI failed #31 for #12 at $S31: tell its builder, thread room-12
+EOF
+expect 'base red: main still running is still the builder'"'"'s' 0 check.json 'red31 | base_runs([["build", "success"], ["test", null]])' -- check <<EOF
+CI failed #31 for #12 at $S31: tell its builder, thread room-12
+EOF
+expect 'base red: an open fix issue is not opened again' 0 check.json 'red31 | main_red | fix_issue(90; "Main is red: test")' -- check <<EOF
+base red #31 for #12 at $S31: test fails on main at $S77 too; record paused, base red $S77 test; head $S31, and leave its builder be
+EOF
+expect 'base red: two paused PRs ask for one fix issue' 0 check.json 'red31 | open_pr(32; 13; "#13: widget page, green") | pull(32; .rollup = "FAILURE" | .checks[1].conclusion = "FAILURE") | main_red' -- check <<EOF
+base red #31 for #12 at $S31: test fails on main at $S77 too; record paused, base red $S77 test; head $S31, and leave its builder be; open issue "Main is red: test" labelled ready-for-agent, naming test and its first red run $RUN71
+base red #32 for #13 at $S32: test fails on main at $S77 too; record paused, base red $S77 test; head $S32, and leave its builder be
+EOF
+expect 'base red: a recorded pause and fix issue write nothing again' 0 check.json 'red31 | main_red | paused31 | fix_issue(90; "Main is red: test")' -- check < /dev/null
+expect 'base red: paused while main still runs, it waits' 0 check.json 'red31 | paused31 | base_runs([["build", "success"], ["test", null]])' -- check < /dev/null
+expect 'base red: a green main resumes the paused PR' 0 check.json 'red31 | paused31 | base_runs([["build", "success"], ["test", "success"]])' -- check <<EOF
+resume #31 for #12 at $S31: main is green again at $S77 (test); tell its builder to merge main in and re-run CI, thread room-12; record resumed $S31, base green $S77
+EOF
+expect 'base red: a resume recorded is not sent again' 0 check.json 'red31 | paused31 | base_runs([["build", "success"], ["test", "success"]]) | pr_say(31; 3102; "11:20"; "launch-fleet: resumed \(sha(31)), base green \(sha(77))")' -- check < /dev/null
+expect 'base red: one green check on main keeps the failure with the builder' 0 check.json 'red31 | pull(31; .checks[0].conclusion = "FAILURE") | base_runs([["build", "success"], ["test", "failure"]])' -- check <<EOF
+CI failed #31 for #12 at $S31: tell its builder, thread room-12
+EOF
+expect 'base red: cancelled on main is not a red main' 0 check.json 'red31 | base_runs([["build", "success"], ["test", "cancelled"]])' -- check <<EOF
+CI failed #31 for #12 at $S31: tell its builder, thread room-12
+EOF
+expect 'base red: an incomplete search asks for no fix issue' 0 check.json 'red31 | main_red | .searchIncomplete = true' -- check <<EOF
+base red #31 for #12 at $S31: test fails on main at $S77 too; record paused, base red $S77 test; head $S31, and leave its builder be
+EOF
+expect 'base red: a builder-owned failure while paused is still CI failed' 0 check.json 'red31 | pull(31; .checks[0].conclusion = "FAILURE") | paused31 | main_red' -- check <<EOF
+CI failed #31 for #12 at $S31: tell its builder, thread room-12
+EOF
+expect 'base red: both failing checks red on main names both' 0 check.json 'red31 | pull(31; .checks[0].conclusion = "FAILURE") | base_runs([["build", "failure"], ["test", "failure"]])' -- check <<EOF
+base red #31 for #12 at $S31: build, test fail on main at $S77 too; record paused, base red $S77 build, test; head $S31, and leave its builder be; open issue "Main is red: build" labelled ready-for-agent, naming build, test and its first red run $RUN70
+EOF
+expect 'base red: timed out on main pauses the PR' 0 check.json 'red31 | base_runs([["build", "success"], ["test", "timed_out"]])' -- check <<EOF
+base red #31 for #12 at $S31: test fails on main at $S77 too; record paused, base red $S77 test; head $S31, and leave its builder be; open issue "Main is red: test" labelled ready-for-agent, naming test and its first red run $RUN71
+EOF
+expect 'base red: a check run with no id is refused' 2 check.json 'red31 | main_red | .baseChecks[1].id = "nope"' -- check <<EOF
+invalid checks on main
+EOF
+expect 'base red: a cross-repository pull request stays CI failed' 0 check.json 'red31 | main_red | pull(31; .repo = "other-owner/other-repo")' -- check <<EOF
+CI failed other-owner/other-repo#31 for #12 at $S31: tell its builder, thread room-12
+EOF
+expect 'base red: retry the missing issue after a pause' 0 check.json 'red31 | main_red | paused31' -- check <<EOF
+base red #31 for #12 at $S31: pause already recorded at $S77; open issue "Main is red: test" labelled ready-for-agent, naming test and its first red run $RUN71
+EOF
+expect 'base red: a retry still refuses incomplete issue search' 0 check.json 'red31 | main_red | paused31 | .searchIncomplete = true' -- check < /dev/null
+expect 'base red: a resumed head can fail a different check' 0 check.json 'red31 | pull(31; .checks[0].conclusion = "FAILURE" | .checks[1].conclusion = "SUCCESS") | paused31 | resumed31 | main_green' -- check <<EOF
+CI failed #31 for #12 at $S31: tell its builder, thread room-12
+EOF
+expect 'base red: a check rerun can fail after resume' 0 check.json 'red31 | pull(31; .checks[1].completedAt = at("11:30")) | paused31 | resumed31 | main_green' -- check <<EOF
+CI failed #31 for #12 at $S31: tell its builder, thread room-12
+EOF
+expect 'base red: a status context can fail after resume' 0 check.json 'red31 | pull(31; .checks[1] = {type: "StatusContext", context: "test", state: "FAILURE", createdAt: at("11:30")}) | paused31 | resumed31 | main_green' -- check <<EOF
+CI failed #31 for #12 at $S31: tell its builder, thread room-12
+EOF
+expect 'base red: a new head on green main inherits no pause' 0 check.json 'red31 | legacy_pause31 | pull(31; .head = sha(99)) | main_green' -- check <<EOF
+CI failed #31 for #12 at $S99: tell its builder, thread room-12
+EOF
+expect 'base red: a new head on running main inherits no pause' 0 check.json 'red31 | legacy_pause31 | pull(31; .head = sha(99)) | base_runs([["build", "success"], ["test", null]])' -- check <<EOF
+CI failed #31 for #12 at $S99: tell its builder, thread room-12
+EOF
+expect 'base red: a concurrent wake sees the first wake claim' 0 check.json 'red31 | main_red | fix_claim(9001; "launch-fleet: base fix opening")' -- wake 31 <<EOF
+base red #31 for #12 at $S31: test fails on main at $S77 too; record paused, base red $S77 test; head $S31, and leave its builder be
+EOF
+expect 'base red: a later wake sees the issue before search does' 0 check.json 'red31 | open_pr(32; 13; "#13: widget page, green") | pull(32; .rollup = "FAILURE" | .checks[1].conclusion = "FAILURE") | main_red | fix_claim(9001; "launch-fleet: base fix opened #90")' -- wake 32 <<EOF
+base red #32 for #13 at $S32: test fails on main at $S77 too; record paused, base red $S77 test; head $S32, and leave its builder be
+EOF
+expect 'base red: an interrupted issue create stays visible for reconciliation' 0 check.json 'red31 | main_red | paused31 | fix_claim(9001; "launch-fleet: base fix opening") | .commitComments[0].created_at = at("11:10")' -- check <<EOF
+base red #31 for #12 at $S31: pause already recorded at $S77; reconcile fix issue claim 9001
+EOF
+expect 'base red: an existing multi-check fix covers a narrower PR failure' 0 check.json 'red31 | base_runs([["build", "failure"], ["test", "failure"]]) | fix_issue(90; "Main is red: build")' -- check <<EOF
+base red #31 for #12 at $S31: test fails on main at $S77 too; record paused, base red $S77 test; head $S31, and leave its builder be
+EOF
+FR14_APPROVED='reviewing31 | issue(12; .comments = []) | pr_say(31; 3102; "11:30"; "VERDICT: APPROVE at \(sha(31))") | pull(31; .queue = true)'
+FR14_RECEIPT='pr_say(31; 3103; "11:40"; "launch-fleet: merge queued \(sha(31)): synthetic approval")'
+FR14_RED='pull(31; .rollup = "FAILURE" | .checks[1].conclusion = "FAILURE")'
+FR14_PENDING='pull(31; .rollup = "PENDING" | .checks[1].status = "IN_PROGRESS" | .checks[1].conclusion = null)'
+expect 'FR14: red receipted head tells the builder and wakes the drop reader' 0 check.json "$FR14_APPROVED | $FR14_RECEIPT | $FR14_RED" -- check <<EOF
+CI failed #31 for #12 at $S31: tell its builder
+merge #31 for #12 at $S31: exact-head queue receipt; run merge.py merge to read the drop, skipping merge.py admit
+EOF
+expect 'FR14: red receipted head wakes again after the CI notice' 0 check.json "$FR14_APPROVED | $FR14_RECEIPT | $FR14_RED"' | pr_say(31; 3104; "11:50"; "launch-fleet: CI failure sent \(sha(31))")' -- check <<EOF
+merge #31 for #12 at $S31: exact-head queue receipt; run merge.py merge to read the drop, skipping merge.py admit
+EOF
+expect 'FR14: pending receipted head wakes the drop reader' 0 check.json "$FR14_APPROVED | $FR14_RECEIPT | $FR14_PENDING" -- wake 31 <<EOF
+merge #31 for #12 at $S31: exact-head queue receipt; run merge.py merge to read the drop, skipping merge.py admit
+EOF
+expect 'FR14: red approved head without a receipt only tells the builder' 0 check.json "$FR14_APPROVED | $FR14_RED" -- check <<EOF
+CI failed #31 for #12 at $S31: tell its builder
+EOF
+expect 'FR14: pending approved head without a receipt keeps waiting' 0 check.json "$FR14_APPROVED | $FR14_PENDING" -- check < /dev/null
+expect 'FR14: receipt for an older head cannot wake the current head' 0 check.json "$FR14_APPROVED | $FR14_PENDING"' | pr_say(31; 3103; "11:40"; "launch-fleet: merge queued \(sha(99)): before \(sha(31))")' -- check < /dev/null
+expect 'FR14: a receipt from an outsider does not count' 0 check.json "$FR14_APPROVED | $FR14_PENDING"' | pr_by(31; 3103; "11:40"; outsider; "launch-fleet: merge queued \(sha(31)): synthetic approval")' -- check < /dev/null
+expect 'FR14: a receipted head without current approval keeps waiting' 0 check.json "$FR14_APPROVED | $FR14_RECEIPT | $FR14_PENDING"' | pr_say(31; 3104; "11:50"; "VERDICT: CHANGES at \(sha(31))")' -- check < /dev/null
+expect 'FR14: a blocked receipted head keeps waiting' 0 check.json "$FR14_APPROVED | $FR14_RECEIPT | $FR14_PENDING"' | pr_say(31; 3104; "11:50"; "launch-fleet: merge blocked \(sha(31)): dropped twice at this head")' -- check < /dev/null
+expect 'FR14: a green receipted head keeps its usual merge line' 0 check.json "$FR14_APPROVED | $FR14_RECEIPT" -- check <<EOF
+merge #31 for #12 at $S31: APPROVE and CI green
+EOF
 # #2119: synthetic API windows; required names occur only after 40 contexts.
 expect 'contexts: overflow reads required checks on the third page' 0 check.json 'pr31 | pull(31; .checks = ([range(40) | {name: "optional-\(.)", status: "COMPLETED", conclusion: "SUCCESS"}] + .checks))' -- check <<EOF
 review #31 for #12 at $S31: first review
@@ -1028,8 +1162,13 @@ EOF
 expect 'a failed claim whose reason names a thread does not retire that reviewer' 0 check.json 'rechecking31("11:00") | pull(31; .comments |= map(if .id == 3104 then .body = "launch-fleet: review failed \(sha("31f")): thread thr_synrev31 never got the message" else . end))' -- check <<EOF
 re-check #31 for #12 at $S31F: tell its reviewer, thread thr_synrev31 (retry after "review failed $S31F: thread thr_synrev31 never got the message")
 EOF
-expect 'a review record that names no thread: look, since its reviewer cannot be checked' 0 check.json 'pr31 | pr_say(31; 3101; "11:00"; "launch-fleet: review started \(sha(31))")' -- check <<EOF
+printf '%s\n' '{"repo":"synthetic-owner/synthetic-repo","threads":{}}' > "$tmp/discovery-routes.json"
+expect 'a review record that names no thread: look, since its reviewer cannot be checked' 0 check.json 'pr31 | pr_say(31; 3101; "11:00"; "launch-fleet: review started \(sha(31))")' \
+  LAUNCH_FLEET_STATE="$tmp/discovery-routes.json" -- check <<EOF
 look #31: thread discovery is out of reach
+EOF
+expect 'a fresh install with no private thread map names the file to create' 0 check.json 'pr31 | pr_say(31; 3101; "11:00"; "launch-fleet: review started \(sha(31))")' -- check <<EOF
+look #31: private thread map LAUNCH_FLEET_STATE is unset; create it outside the checkout with {"repo": "synthetic-owner/synthetic-repo", "threads": {}}
 EOF
 expect 'a review claim with no outcome after 10 minutes is reconciled' 0 check.json 'pr31 | pr_say(31; 3101; "11:40"; "launch-fleet: review starting \(sha(31))")' -- check <<EOF
 reconcile review #31 for #12 at $S31: claimed at 2026-11-01T11:40:00Z, no outcome after 10 minutes
@@ -1493,19 +1632,42 @@ expect 'a held ticket does not start, even with its label still on' 0 check.json
 expect 'a held label stops a start; with no hold of launch-fleet'"'"'s behind it, it is left on' 0 check.json 'merge12 | issue(13; .labels += ["held"])' -- check < /dev/null
 expect 'held, labelled, and no new approval yet: quiet' 0 check.json 'merge12 | contract23 | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held"])' -- check < /dev/null
 expect 'a new approval after the hold: the held label comes off first' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-agent"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'a held label put on after launch-fleet'"'"'s hold ended is not launch-fleet'"'"'s to release (Sol R4)' 0 check.json 'merge12 | contract23 | held_at(13; "10:59") | say(13; 1301; "11:00"; "launch-fleet: held for #23: contract changed, re-approve.") | approve(10; 1002; "11:30"; 2; [11, 12, 13, 14]) | issue(13; .labels = ["held"]) | held_at(13; "11:45")' -- check < /dev/null
 expect 'launch-fleet'"'"'s hold of a ticket already labelled held is launch-fleet'"'"'s to release' 0 check.json 'merge12 | contract23 | issue(13; .labels = ["held"]) | held_at(13; "10:00") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'launch-fleet holds again after a release: an older approval does not release it' 0 check.json 'merge12 | contract23 | held_at(13; "10:59") | say(13; 1301; "11:00"; "launch-fleet: held for #23: contract changed, re-approve.") | approve(10; 1002; "11:30"; 2; [11, 12, 13, 14]) | merged_pr(24; 98; "11:40"; [changed("contracts/widget.v1.md"; "modified")]) | issue(13; .labels = ["held"]) | held_at(13; "11:49") | say(13; 1302; "11:50"; "launch-fleet: held for #24: contract changed, re-approve.")' -- check < /dev/null
 expect 'launch-fleet holds again after a release: a newer approval releases it' 0 check.json 'merge12 | contract23 | held_at(13; "10:59") | say(13; 1301; "11:00"; "launch-fleet: held for #23: contract changed, re-approve.") | approve(10; 1002; "11:30"; 2; [11, 12, 13, 14]) | merged_pr(24; 98; "11:40"; [changed("contracts/widget.v1.md"; "modified")]) | issue(13; .labels = ["held"]) | held_at(13; "11:49") | say(13; 1302; "11:50"; "launch-fleet: held for #24: contract changed, re-approve.") | approve(10; 1003; "11:55"; 3; [11, 12, 13, 14])' -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'a held ticket starts once a new revision approves it' 0 check.json 'merge12 | contract23 | say(13; 1301; "11:10"; "launch-fleet: held for #23") | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check <<EOF
 start #13: W3: widget page (spec #10)
 EOF
+expect 'contract release: removing held without restoring ready-for-agent strands the ticket' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = []) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
+expect 'contract release: restoring ready-for-agent and removing held admits the ticket' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["ready-for-agent"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check <<EOF
+start #13: W3: widget page (spec #10)
+EOF
+expect 'contract release: names custom configured ready-for-agent label' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "agent-go"], 14]) @@then@@ .files["docs/agents/triage-labels.md"] |= sub("[|] `ready-for-agent` [|] `ready-for-agent`"; "| `ready-for-agent` | `agent-go`")' -- check <<EOF
+release #13: approved again since its hold; restore agent-go and remove held
+EOF
+expect 'contract release: names custom configured ready-for-human label' 0 check.json 'merge12 | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "human-step"], 14]) @@then@@ .files["docs/agents/triage-labels.md"] |= sub("[|] `ready-for-human` [|] `ready-for-human`"; "| `ready-for-human` | `human-step`")' -- check <<EOF
+release #13: approved again since its hold; restore human-step and remove held
+EOF
+expect 'contract release: standalone ticket edited after re-approval stays held (KN13)' 0 check.json 'own_approval(70; 7001; "09:00") | labelled(70; "09:00"; "Synthetic-Owner") | issue(70; .labels = ["held"]) | held_at(70; "10:00") | say(70; 7002; "10:10"; "launch-fleet: held for #23: contract changed, re-approve.") | own_approval(70; 7003; "11:00") | body_edited(70; "11:15"; outsider)' -- check < /dev/null
+expect 'contract release: standalone ticket edited the same second as re-approval stays held (KN13)' 0 check.json 'own_approval(70; 7001; "09:00") | labelled(70; "09:00"; "Synthetic-Owner") | issue(70; .labels = ["held"]) | held_at(70; "10:00") | say(70; 7002; "10:10"; "launch-fleet: held for #23: contract changed, re-approve.") | own_approval(70; 7003; "11:00") | body_edited(70; "11:00"; outsider)' -- check < /dev/null
+expect 'contract release: standalone ticket edited before re-approval releases' 0 check.json 'own_approval(70; 7001; "09:00") | labelled(70; "09:00"; "Synthetic-Owner") | issue(70; .labels = ["held"]) | held_at(70; "10:00") | say(70; 7002; "10:10"; "launch-fleet: held for #23: contract changed, re-approve.") | body_edited(70; "10:30"; "Synthetic-Owner") | own_approval(70; 7003; "11:00")' -- check <<EOF
+release #70: approved again since its hold; restore ready-for-agent and remove held
+EOF
+expect 'contract release: held agent ticket with needs-info does not restore ready-for-agent' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "needs-answer"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check <<EOF
+needs-info #13: a question for the orchestrator
+EOF
+expect 'contract release: held agent ticket with needs-triage stays held' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "needs-triage"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
+expect 'contract release: held agent ticket with wontfix stays held' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "wontfix"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
+expect 'contract release: held agent ticket with ready-for-human stays held' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-human"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
+expect 'contract release: held person ticket with wontfix stays held' 0 check.json 'merge12 | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "wontfix"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "ready-for-human"], 14])' -- check < /dev/null
+expect 'contract release: held person ticket with ready-for-agent stays held' 0 check.json 'merge12 | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-agent"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "ready-for-human"], 14])' -- check < /dev/null
 expect 'merged pull requests read across pages, files cached' 0 check.json 'contract23 | merged_pr(24; 98; "10:30"; [changed("README.md"; "modified")]) | merged_pr(25; 97; "10:40"; [changed("docs/widgets/a.md"; "modified"), changed("docs/widgets/b.md"; "modified"), changed("docs/widgets/c.md"; "added")]) | say(13; 1301; "10:50"; "launch-fleet: start checked, thread thr_syn13, branch room/13-widget-cccc")' FAKE_GH_PAGE=1 -- holds <<EOF
 note #12: contracts/widget.v1.md changed in #23; tell its builder, thread thr_syn12
 note #13: contracts/widget.v1.md changed in #23; tell its builder, thread thr_syn13
@@ -1809,7 +1971,7 @@ person #13: W3: widget page (spec #10) is ready, and only the user can do it
 EOF
 expect 'a held person'"'"'s ticket stays quiet until approved again' 0 check.json 'merge12 | issue(13; .labels = ["held"]) | approve(10; 1002; "09:50"; 2; [11, 12, [13, "ready-for-human"], 14]) | contract23 | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.")' -- check < /dev/null
 expect 'a person'"'"'s ticket approved again since its hold is released before it is announced' 0 check.json 'merge12 | issue(13; .labels = ["held", "ready-for-human"]) | approve(10; 1002; "09:50"; 2; [11, 12, [13, "ready-for-human"], 14]) | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | approve(10; 1003; "11:20"; 3; [11, 12, [13, "ready-for-human"], 14])' -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-human and remove held
 EOF
 
 ### The check: approvals and the spec
@@ -1996,11 +2158,23 @@ look #10: its latest machine plan approval's revision text is not the plan its f
 EOF
 expect 'machine: a revision after a contract hold leaves the hold to the owner (R1)' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-agent"]) | machine(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
 expect 'machine: the owner'"'"'s re-approval releases a contract hold under a machine-current plan (R1)' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-agent"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14]) | machine(10; 1003; "11:30"; 3; [11, 12, 13, 14])' -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 FP=$(fp12 check.json 'merge12 | machine_only @@then@@ issue(14; .blockedBy = [12])' 10)
 expect 'machine: a plan changed since its machine approval starts nothing' 0 check.json 'merge12 | machine_only @@then@@ issue(14; .blockedBy = [12])' -- check <<EOF
 re-approve #10: changed since revision 1 (fingerprint now $FP)
+EOF
+expect 'machine: spec check accepts a valid machine plan approval' 0 check.json 'merge12 | machine_only' -- spec 10 <<EOF
+start #13: W3: widget page (spec #10)
+EOF
+expect 'machine: spec check refuses a stale machine plan approval' 0 check.json 'merge12 | machine_only @@then@@ issue(14; .blockedBy = [12])' -- spec 10 <<EOF
+re-approve #10: changed since revision 1 (fingerprint now $FP)
+EOF
+expect 'machine: claim accepts a valid machine plan approval' 0 check.json 'merge12 | machine_only | say(13; 1301; "11:59"; "launch-fleet: starting")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'machine: claim refuses a stale machine plan approval' 0 check.json 'merge12 | machine_only | say(13; 1301; "11:59"; "launch-fleet: starting") @@then@@ issue(14; .blockedBy = [12])' -- claim 13 1301 <<EOF
+withdraw #13: it is not on the frontier now
 EOF
 # R2 (decision 7030919773): video comment steering is off in every mode until
 # #1402's identity separation is verified, whoever posted the video. The hold,
@@ -4110,7 +4284,7 @@ expect 'OB7a: a newer live hold keeps an approved contract hold held' 0 check.js
 expect 'OB7a: a newer plain hold instruction keeps an approved contract hold held' 0 check.json "$OB7A | edit(13; 1302; \"11:40\"; \"Orchestrator (ops): **held for production/live: wait for the live check too.**\")" -- check < /dev/null
 expect 'OB7a: a manual hold older than the approval stays unresolved' 0 check.json "$OB7A | issue(13; .comments |= map(if .id == 1302 then .at = at(\"11:10\") else . end))" -- check < /dev/null
 expect 'OB7a: a manual hold before the latest held label event does not block this contract release' 0 check.json "$OB7A | issue(13; .comments |= map(if .id == 1302 then .id = 1300 | .at = at(\"10:30\") else . end) | .comments |= sort_by(.id))" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 
 ### #2112 (OB7): a contract release passes only a complete, unchanged cutoff.
@@ -4118,22 +4292,22 @@ OB7=$(cat "$FIX/ops-on1/release-races/world.jq")
 OB7LATE='merged_pr(26; 99; "11:45"; [changed("contracts/widget.v1.md"; "modified")])'
 OB7CLAIM='say(13; 1303; "11:55"; "launch-fleet: release starting 1301")'
 expect 'OB7: an answered contract hold with nothing newer is released' 0 check.json "$OB7" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a later contract merge does not block release' 0 check.json "$OB7 | $OB7LATE" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a wake releases the existing hold after a later merge' 0 check.json "$OB7 | $OB7LATE" -- wake 13 <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a renamed contract does not block release' 0 check.json "$OB7 | merged_pr(26; 99; \"11:45\"; [{filename: \"contracts/widget.v2.md\", status: \"renamed\", previous_filename: \"contracts/widget.v1.md\"}])" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a deleted contract does not block release' 0 check.json "$OB7 | merged_pr(26; 99; \"11:45\"; [changed(\"contracts/widget.v1.md\"; \"removed\")])" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a person'"'"'s ticket releases after a later contract merge' 0 check.json "$OB7 | approve(10; 1003; \"11:35\"; 3; [11, 12, [13, \"ready-for-human\"], 14]) | $OB7LATE" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-human and remove held
 EOF
 expect 'OB7: a plan changed since its approval releases nothing' 0 check.json "$OB7 @@then@@ issue(14; .blockedBy = [12])" -- check <<EOF
 re-approve #10: changed since revision 2 (fingerprint now e9f6f2a713ac)
@@ -4145,10 +4319,10 @@ EOF
 expect 'OB7: a partial relabel under an unresolved claim starts nothing' 0 check.json "$OB7 | issue(13; .labels = [\"ready-for-agent\"]) | $OB7CLAIM" -- check < /dev/null
 expect 'OB7: a newer manual hold keeps the contract hold held' 0 check.json "$OB7 | say(13; 1302; \"11:40\"; \"launch-fleet: held manual: owner decision required\")" -- check < /dev/null
 expect 'OB7: a noted contract merge after approval does not block release' 0 check.json "$OB7 | $OB7LATE | say(13; 1304; \"11:46\"; \"launch-fleet: noted #26\")" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 expect 'OB7: a contract merge at the approval time does not block release' 0 check.json "$OB7 | merged_pr(26; 99; \"11:30\"; [changed(\"contracts/widget.v1.md\"; \"modified\")])" -- check <<EOF
-release #13: approved again since its hold; take the held label off
+release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
 
 # #2112 (OB7): ON1 evidence checks; the release effect stays disabled.
@@ -4589,6 +4763,7 @@ case ${TEST_ONLY:-} in
   'GI2:*') expected=13 ;;
   'CW-G:*') expected=4 ;;
   'cross-repository PR:*') expected=12 ;;
+  'base red:*') expected=29 ;;
   'FR9:*') expected=11 ;;
 esac
 cases=$((cases - support))

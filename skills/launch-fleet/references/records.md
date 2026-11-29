@@ -1,6 +1,6 @@
 # Records and private routing
 
-Read this when changing private routing or running the check's other commands. SKILL.md's "Records" table holds every record form. `scripts/post.py` writes every record and refuses private identities.
+Read this when changing private routing or running the check's other commands. This file's "Records" table holds every record form. `scripts/post.py` writes every record and refuses private identities.
 
 ## Records
 
@@ -41,6 +41,10 @@ The loop's memory: comments on GitHub, each starting `launch-fleet:`. Edit a cla
 | | `launch-fleet: look: live check evidence to verify in comment <id>` | The tick inspected that new evidence comment without establishing the required pass; do not repeat its verification task |
 | A run's commit | `launch-fleet: nightly telling <run> attempt <attempt>` / `nightly told <run> attempt <attempt>` / `nightly uncertain <run> attempt <attempt>` | Notification claimed, delivered, or settled after one uncertainty notice |
 | Any of them | `launch-fleet: look: <the line's reason>` | Someone was asked to look |
+
+### Agent pings
+
+With `GH_REPO` set to the tracker, run `python3 -I scripts/ping.py send <agent name> <message> --sender <name>`. Use `wiz` only for the owner's proxy. The command resolves both names from trusted GitHub records and posts the exact [ping comment](https://github.com/openwizdev/OpenWiz/blob/main/contracts/agent-states.v1.md#ping-comment) to the target's ticket, pull request or spec. Review and fixer lookup checks public repositories of the tracker owner for same-numbered assignments. It refuses incomplete reads and collisions. On an unknown write outcome, read that target record before retrying.
 
 ## Public records and private routing
 

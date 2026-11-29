@@ -1607,6 +1607,51 @@ class Session(unittest.TestCase):
         self.assertIn('needs you: the review of #12 waits: ops-starts: review_of_gemini_built waits', out)
         self.assertEqual(self.starts(), [])
 
+    def test_a_merged_ticket_without_builder_done_note_frees_its_cap_slot(self):
+        self.tickets(1, 2)
+        process = self.session('--max', '1', '--idle', '2')
+        self.until(lambda: self.records(1) == ['launch-fleet: started'], 'first start', process)
+        self.note(1, 'builder', pr=11, state='working')
+        self.green(11, 1)
+        self.until(lambda: any(r.startswith('launch-fleet: review started') for r in self.records(11)),
+                   'review start', process)
+        self.comment(11, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(1, 'reviewer', pr=11, harness='Codex', state='done')
+        self.until(lambda: json.loads(self.world.read_text())['prs']['11']['state'] == 'MERGED', 'merge 11', process)
+        self.until(lambda: self.records(2) == ['launch-fleet: started'], 'second start after merge', process)
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+
+    def test_two_builders_finishing_together_both_free_slots_for_next_tick(self):
+        self.tickets(1, 2, 3, 4)
+        process = self.session('--max', '2', '--idle', '5')
+        self.until(lambda: all(self.records(n) == ['launch-fleet: started'] for n in (1, 2)), 'first two', process)
+        self.assertEqual((self.records(3), self.records(4)), ([], []))
+        self.note(1, 'builder')
+        self.note(2, 'builder')
+        self.until(lambda: all(self.records(n) == ['launch-fleet: started'] for n in (3, 4)), 'next two', process)
+        process.send_signal(signal.SIGINT)
+        out = self.ended(process, 130)
+        self.assertIn('started #3, #4\n', out, out)
+        self.assertNotIn('#4 waits for the cap (2)', out, out)
+
+    def test_restored_session_with_later_start_checked_does_not_leak_finished_builder(self):
+        self.tickets(1, 2, 3, 4)
+        self.comment(1, 'launch-fleet: started')
+        self.note(1, 'builder')
+        self.comment(3, 'launch-fleet: started')
+        self.note(3, 'builder')
+        self.comment(3, 'launch-fleet: old builder archived, start 1')
+        time.sleep(1.1)
+        self.comment(1, 'launch-fleet: start checked, branch room/1-synthetic')
+        self.comment(3, 'launch-fleet: start checked, branch room/3-synthetic')
+        process = self.session('--max', '2', '--idle', '2')
+        self.until(lambda: self.records(2) == ['launch-fleet: started'], 'ticket 2 starts under cap', process)
+        time.sleep(0.5)
+        self.assertEqual(self.records(4), [], 'restarted ticket 3 must still count against the cap')
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+
 
 class OverloadAlarm(unittest.TestCase):
     def setUp(self):

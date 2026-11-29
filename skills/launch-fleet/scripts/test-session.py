@@ -1671,6 +1671,10 @@ import re
 
 args = sys.argv[1:]
 
+if args[:2] == ['api', '-i'] or any('/actions/runs' in arg for arg in args):
+    base_gh = os.path.join(os.environ['HOME'], 'bin/gh-home')
+    os.execv(base_gh, [base_gh, *args])
+
 
 def flag(name):
     for i, a in enumerate(args):
@@ -1800,7 +1804,7 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.comment(14, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
         self.comment(14, 'VERDICT: APPROVE at ' + HEAD)
         self.note(8, 'reviewer', pr=14, harness='Codex')
-        recheck_line = 're-check #12 for #5 at %s: tell its reviewer, thread thr_synrev12' % HEAD
+        recheck_line = 're-check #12 for #5 at %s: tell its reviewer, thread run:synthetic-reviewer' % HEAD
         original = (self.scripts / 'fleet.sh.src').read_text()
         injected = original + (
             "\nif args[0] == 'spec':\n"
@@ -1820,6 +1824,7 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         ])
 
     def test_cross_repo_review_does_not_start_a_run_outside_stop_all(self):
+        self.program(self.home / 'bin/gh-home', FAKE_GH)
         self.program(self.home / 'bin/gh', CROSS_GH)
         due = 'review %s#21 for #6 at %s: first review' % (CROSS_REPO, HEAD)
         merge = 'merge #12 for #5 at %s: APPROVE and CI green' % HEAD

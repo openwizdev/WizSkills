@@ -1576,6 +1576,21 @@ EOF
 expect 'F6 claim: a running ticket with no owned-path bullet withdraws, saying so (#2197 R2)' 0 check.json "$OWN13"' claim13 | issue(70; .body = "## Owned paths\n\n`src/page/`\n") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 withdraw #13: #70's Owned paths section has no bullet, and #70 is running or claimed first
 EOF
+expect 'F6 claim: backticked command inside a shared note does not fail unreadable (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/` (shared: only the `openwiz update --hot` dispatch line)")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: running ticket with backticked command in a shared note does not block unrelated starts (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(70; "`src/other/` (shared: only the `openwiz update --hot` dispatch line)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: backticked path inside a shared note does not fabricate a collision (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(70; "`src/other/` (shared: references `src/page/` only)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: dot-prefixed repository name binds the bullet to that repository (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | own(13; "profile/README.md") | ownb(70; "`profile/README.md` in `synthetic-owner/.github`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: dot-prefixed repository still collides inside that same repository (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`profile/README.md` in `synthetic-owner/.github`") | ownb(70; "`profile/README.md` in `synthetic-owner/.github`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
 expect 'needs-info: a new question after the last one was asked' 0 check.json 'issue(12; .labels += ["needs-answer"]) | say(12; 1202; "11:00"; "Which store?") | say(12; 1203; "11:05"; "launch-fleet: asked the orchestrator") | say(12; 1204; "11:30"; "And one more thing?")' -- check <<EOF
 needs-info #12: a question for the orchestrator
 EOF

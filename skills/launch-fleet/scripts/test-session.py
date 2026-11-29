@@ -1250,8 +1250,8 @@ class Session(unittest.TestCase):
         calls = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
         return [c[2:] for c in calls if c[0] == 'start']
 
-    def roster(self, models=MODELS % ('Codex', 'codex')):
-        text = FLEET_MD.replace(MODELS % ('Codex', 'codex'), models) + ROSTER
+    def roster(self, models=MODELS % ('Codex', 'codex'), entries=ROSTER):
+        text = FLEET_MD.replace(MODELS % ('Codex', 'codex'), models) + entries
         self.change(lambda w: w.update(fleet_md=text))
         writer = self.home / 'writer'
         (writer / 'docs/agents/fleet.md').write_text(text)
@@ -1325,6 +1325,86 @@ class Session(unittest.TestCase):
         self.assertIn("needs you: the review of #12 waits: the builder's recorded model Lead is on no builder, "
                       "fixer or reviewer row of the Models table\n", out)
         self.assertEqual((self.host_starts(), self.starts(), self.records(12)), ([], [], []))
+
+    def test_a_later_boat_entry_does_not_exempt_the_selected_local_reviewer(self):
+        self.install_boat_driver()
+        (self.home / 'bin/codex').unlink()
+        entries = ROSTER + "| Boat | host | boat | reviewer | synthetic-owner's App |\n"
+        self.roster(entries=entries)
+        self.built()
+        _, sent = self.reviewed()
+        self.assertEqual([(start['harness'], start['model']) for start in sent],
+                         [('claude', 'synthetic-table-builder')])
+        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: same-family')
+
+    def gemini_roster(self, builder_entry="| antigravity | harness | boat | builder | synthetic-owner's App |\n",
+                      reviewer_entry="| Codex | harness | boat | reviewer | synthetic-owner's App |\n"):
+        models = (MODELS % ('Codex', 'codex')).replace(
+            '| Builder | Claude Code | Opus 5.5 | High | `--provider claude-code --model synthetic-table-builder',
+            '| Builder | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon')
+        self.install_boat_driver()
+        self.roster(models, entries=ROSTER.split("| Claude Code |")[0] + builder_entry + reviewer_entry)
+
+    def test_the_selected_gemini_builder_label_routes_to_codex(self):
+        self.gemini_roster()
+        self.built(harness='antigravity via synthetic-owner', model='Neon high effort')
+        _, sent = self.reviewed()
+        self.assertEqual([(start['harness'], start['model']) for start in sent],
+                         [('codex', 'synthetic-table-reviewer')])
+        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+
+    def approved_gemini(self, label, model='Table high effort'):
+        self.built(harness='Google Antigravity', model='Neon high effort')
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness=label, model=model)
+
+    def test_the_selected_codex_reviewer_label_lets_a_gemini_pr_merge(self):
+        self.gemini_roster()
+        self.approved_gemini('Codex via synthetic-owner')
+        self.ended(self.session(**self.guard()), 0)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+
+    def test_the_selected_generic_reviewer_label_lets_a_gemini_pr_merge(self):
+        self.gemini_roster(reviewer_entry="| Boat | host | boat | reviewer | synthetic-owner's App |\n")
+        self.approved_gemini('Boat via synthetic-owner')
+        self.ended(self.session(**self.guard()), 0)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+
+    def test_an_unselected_reviewer_label_cannot_merge(self):
+        self.gemini_roster(reviewer_entry="| Boat | host | boat | reviewer | synthetic-owner's App |\n"
+                           "| Codex | harness | boat | reviewer | synthetic-owner's App |\n")
+        self.approved_gemini('Codex via synthetic-owner')
+        out = self.ended(self.session(**self.guard()), 3)
+        self.assertIn('no done note from its selected codex reviewer', out)
+        self.assertEqual(self.merges(), [])
+
+    def test_a_builder_label_and_model_shared_by_two_families_cannot_start_a_review(self):
+        self.roster((MODELS % ('Codex', 'codex')).replace('| Table | High |', '| Opus 5.5 | High |'),
+                    entries=ROSTER.split("| Claude Code |")[0] +
+                    "| Shared | bot | local | builder, reviewer | synthetic-owner's App |\n")
+        self.built(harness='Shared via synthetic-owner', model='Opus 5.5 high effort')
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn("builder family is unknown or conflicting (Shared via synthetic-owner)", out)
+        self.assertEqual(self.starts(), [])
+
+    def test_a_roster_builder_label_works_in_the_local_same_family_fallback(self):
+        self.roster()
+        (self.home / 'bin/codex').unlink()
+        self.built(harness='Claude Code via synthetic-owner', model='Actual medium effort')
+        _, sent = self.reviewed()
+        self.assertEqual([(start['harness'], start['model']) for start in sent],
+                         [('claude', 'synthetic-actual-builder')])
+        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: same-family')
+
+    def test_the_selected_same_family_reviewer_label_lets_a_pr_merge(self):
+        self.roster()
+        self.built(model='Actual Medium')
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: same-family' % HEAD)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='Claude Code via synthetic-owner', model='Actual medium effort')
+        self.ended(self.session(**self.guard()), 0)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
 
     def test_without_a_roster_host_starts_take_the_arguments_they_took_before_rows(self):
         self.logged_host()

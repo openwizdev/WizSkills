@@ -46,6 +46,9 @@ if endpoint == "graphql":
     issue = data["issues"].get(str(args["number"]))
     answer({"data": {"repository": {"isPrivate": False, "issue": issue}}})
 if endpoint.endswith("/contents/docs/agents/fleet.md"):
+    repo_name = endpoint.removeprefix("repos/").removesuffix("/contents/docs/agents/fleet.md")
+    if repo_name in data.get("no_fleet_md", []):
+        answer({"message": "Not Found"}, 404)
     tick = chr(96)
     answer({"encoding": "base64", "content": __import__("base64").b64encode(
         f"## GitHub identity\\n| Record authors | {tick}trusted[bot]{tick} |\\n".encode()).decode()})
@@ -136,6 +139,35 @@ class PingTests(unittest.TestCase):
         self.data["repos"][REPO]["9201"] = other
         self.data["records"][f"{REPO}/issues/9201"] = [comment(4, f"launch-fleet: review started {HEAD}")]
         self.assertNotEqual(self.send("reviewer-9201-1", sender="wiz").returncode, 0)
+        self.assertEqual(len(self.data["writes"]), 1)
+
+    def test_merged_and_multi_ticket_sibling_prs_do_not_block_active_reviewer(self):
+        merged = dict(self.pull, state="MERGED", repository=dict(self.pull["repository"], nameWithOwner=REPO))
+        multi = dict(self.pull, repository=dict(self.pull["repository"], nameWithOwner="example/multi"),
+                     closingIssuesReferences=connection([
+                         {"number": 9101, "repository": {"nameWithOwner": REPO}},
+                         {"number": 9102, "repository": {"nameWithOwner": REPO}},
+                     ]))
+        self.data["repos"][REPO]["9201"] = merged
+        self.data["repos"]["example/multi"] = {"9201": multi}
+        self.data["records"][f"{REPO}/issues/9201"] = [comment(4, f"launch-fleet: review started {HEAD}")]
+        run = self.send("reviewer-9201-1", sender="wiz")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual([write[1] for write in self.data["writes"]], [self.pr + "/comments"])
+        del self.data["repos"]["example/other"]["9201"]
+        refused = self.send("reviewer-9201-1", sender="wiz")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("ambiguous tracker tickets", refused.stderr)
+        self.assertEqual(len(self.data["writes"]), 1)
+
+    def test_sibling_repo_without_fleet_md_falls_back_to_tracker_authors_only_on_404(self):
+        self.data["no_fleet_md"] = ["example/other"]
+        run = self.send("reviewer-9201-1", sender="wiz")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual([write[1] for write in self.data["writes"]], [self.pr + "/comments"])
+        self.data["fail"] = "repos/example/other/contents/docs/agents/fleet.md"
+        failed = self.send("reviewer-9201-1", sender="wiz")
+        self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(len(self.data["writes"]), 1)
 
     def test_orphaned_reviewer_start_does_not_renumber_replacement(self):

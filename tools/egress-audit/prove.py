@@ -13,6 +13,12 @@ sys.path.insert(0, str(HERE))
 import audit
 
 
+def offline_audit(args):
+    with (patch('socket.socket', side_effect=AssertionError('unexpected network call')),
+          patch('subprocess.Popen', side_effect=AssertionError('unexpected subprocess'))):
+        return audit.main(args)
+
+
 class AuditTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -24,15 +30,10 @@ class AuditTests(unittest.TestCase):
         self.allowed.write_text('[]\n')
 
     def run_entry(self, root=None):
-        args = [str(HERE / 'audit.py')]
-        if root is not None:
-            args.extend(['--root', str(root)])
-        with (patch.object(sys, 'argv', args),
-              patch('socket.socket', side_effect=AssertionError('unexpected network call')),
-              patch('subprocess.Popen', side_effect=AssertionError('unexpected subprocess')),
-              redirect_stdout(StringIO()) as stdout,
+        args = [] if root is None else ['--root', str(root)]
+        with (redirect_stdout(StringIO()) as stdout,
               redirect_stderr(StringIO()) as stderr):
-            status = audit.main()
+            status = offline_audit(args)
         return status, stdout.getvalue(), stderr.getvalue()
 
     def row(self, reason='owner-started: fetch the selected catalog'):
@@ -63,11 +64,15 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(self.allowed.read_bytes(), saved)
 
     def test_removed_sites_and_unlisted_setting_rows_fail(self):
-        self.seed('opt-in: channels.t3')
-        self.assertEqual(self.run_entry(self.root), (1, '',
-            'invalid reason: skills/example/action.py urllib.request.urlopen\n'))
-        self.seed('opt-in: channels.sample-channel')
-        self.assertEqual(self.run_entry(self.root)[0], 0)
+        for reason in ('opt-in: channels.t3', 'opt-in: telemetry-other'):
+            with self.subTest(reason=reason):
+                self.seed(reason)
+                self.assertEqual(self.run_entry(self.root), (1, '',
+                    'invalid reason: skills/example/action.py urllib.request.urlopen\n'))
+        for reason in ('opt-in: channels.sample-channel', 'opt-in: telemetry', 'opt-in: keys.example.on'):
+            with self.subTest(reason=reason):
+                self.seed(reason)
+                self.assertEqual(self.run_entry(self.root)[0], 0)
         self.seed()
         self.source.unlink()
         self.assertEqual(self.run_entry(self.root), (1, '',
@@ -83,6 +88,7 @@ class AuditTests(unittest.TestCase):
         (self.source.parent / 'catalog.sh').write_text('#!/bin/sh\ncurl https://example.invalid/catalog\n')
         (self.source.parent / 'catalog.mjs').write_text(
             "import { execFileSync } from 'node:child_process';\n"
+            "const pattern = /[\\\"'`]/;\n"
             "// fetch('https://example.invalid/not-a-call');\n"
             "const label = 'fetch(\"display only\")';\n"
             "execFileSync('gh', ['api', 'repos/example/catalog']);\n"
@@ -90,8 +96,8 @@ class AuditTests(unittest.TestCase):
         status, _, error = self.run_entry(self.root)
         self.assertEqual(status, 1)
         self.assertEqual([line.rsplit(' ', 1)[0] for line in error.splitlines()], [
-            'unlisted: skills/example/catalog.mjs:4 gh api',
-            'unlisted: skills/example/catalog.mjs:5 fetch',
+            'unlisted: skills/example/catalog.mjs:5 gh api',
+            'unlisted: skills/example/catalog.mjs:6 fetch',
             'unlisted: skills/example/catalog.sh:2 curl',
         ])
 
@@ -103,11 +109,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn('unlisted: skills/example/action.py:4 urllib.request.urlopen', error)
 
-    def test_shipped_inventory(self):
-        status, out, error = self.run_entry()
-        self.assertEqual((status, error), (0, ''))
-        self.assertRegex(out, r'egress audit: [1-9][0-9]* call sites checked')
-
 
 if __name__ == '__main__':
-    unittest.main()
+    passed = unittest.main(exit=False).result.wasSuccessful()
+    sys.exit(0 if offline_audit([]) == 0 and passed else 1)

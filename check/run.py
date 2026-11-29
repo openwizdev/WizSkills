@@ -113,7 +113,6 @@ SUITES = {
               ['python3', '-I', 'check/test_packaged_scripts.py'],
               ['python3', '-I', 'check/test_checkpoints_authority.py']],
     'tools': [['python3', '-I', 'tools/review-rounds/test_bench.py'],
-              ['python3', '-I', 'tools/egress-audit/test_audit.py'],
               ['python3', '-I', 'tools/comment-check/test_ci.py'],
               ['python3', '-I', 'tools/comment-check/test_commands.py']],
 }
@@ -824,6 +823,7 @@ def main(argv):
     findings = []
     if 'rules' in selected:
         findings = rules(ROOT)
+        if subprocess.run([sys.executable, '-I', 'tools/egress-audit/prove.py'], cwd=Path(__file__).resolve().parents[1], env=clean_env()).returncode: findings.add('egress', 'tools/egress-audit/allowed.json', 'audit failed')
         for rule, file, line, message in findings:
             print(f'rules: {rule} {file}{f":{line}" if line else ""}: {message}', flush=True)
         print(f'rules: {"pass" if not findings else f"fail ({len(findings)})"}', flush=True)

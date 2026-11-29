@@ -187,13 +187,46 @@ def ticket(repo, n):
     return data
 
 
-def links(data, key):
+LINK_ENDPOINTS = {'blockedBy': 'blocked_by', 'blocking': 'blocking'}
+
+
+def rest_links(repo, n, key):
+    endpoint = LINK_ENDPOINTS.get(key)
+    if not endpoint:
+        return None
+    items = rest_pages(f'repos/{repo}/issues/{n}/dependencies/{endpoint}',
+                       f'ticket links ({key}) on #{n}')
+    out = []
+    for item in items:
+        if type(item.get('number')) is not int or not isinstance(item.get('state'), str):
+            raise Unreadable(f'cannot read ticket links: unexpected shape in {key}')
+        node = {'number': item['number'], 'state': item['state'].upper()}
+        if key == 'blockedBy':
+            if not isinstance(item.get('html_url'), str):
+                raise Unreadable(f'cannot read ticket links: unexpected shape in {key}')
+            node['url'] = item['html_url']
+            node['stateReason'] = rest_state_reason(item.get('state_reason'))
+        out.append(node)
+    return out
+
+
+def links(data, key, repo=None, n=None):
     value = data.get(key)
     nodes = value.get('nodes') if isinstance(value, dict) else None
+    total = value.get('totalCount') if isinstance(value, dict) else None
     if (not isinstance(nodes, list) or not all(isinstance(x, dict) for x in nodes)
-            or value.get('totalCount') != len(nodes)):
+            or type(total) is not int or total < 0):
         raise Unreadable(f'cannot read ticket links: incomplete blocker data in {key}')
-    return nodes
+    if total == len(nodes):
+        return nodes
+    if total > len(nodes) and repo is not None and n is not None:
+        try:
+            fetched = rest_links(repo, n, key)
+        except Unreadable:
+            fetched = None
+        if fetched is not None and len(fetched) >= total:
+            return fetched
+    raise Unreadable(f'cannot read ticket links: incomplete blocker data in {key}')
 
 
 def blocker_reason(node):
@@ -252,7 +285,7 @@ def first_line(comment):
 
 def cmd_read(repo, n, ref):
     t = ticket(repo, n)
-    blockers, blocking = links(t, 'blockedBy'), links(t, 'blocking')
+    blockers, blocking = links(t, 'blockedBy', repo, n), links(t, 'blocking', repo, n)
     labels = sorted(l.get('name', '') for l in t.get('labels', []))
     print(f'ticket #{t["number"]}: {t["title"]}')
     print(f'state: {t["state"]}; labels: {", ".join(labels) or "none"}')

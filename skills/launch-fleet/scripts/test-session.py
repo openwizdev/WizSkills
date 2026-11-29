@@ -1624,14 +1624,24 @@ class Session(unittest.TestCase):
 
     def test_two_builders_finishing_together_both_free_slots_for_next_tick(self):
         self.tickets(1, 2, 3, 4)
-        process = self.session('--max', '2', '--idle', '5')
-        self.until(lambda: all(self.records(n) == ['launch-fleet: started'] for n in (1, 2)), 'first two', process)
+        process = self.session('--max', '2', '--idle', '1.5')
+        fleet_log = self.home / 'fleet.log'
+        self.until(lambda: all(self.records(n) == ['launch-fleet: started'] for n in (1, 2))
+                   and fleet_log.exists() and len(fleet_log.read_text().splitlines()) >= 2, 'first two and wait',
+                   process)
         self.assertEqual((self.records(3), self.records(4)), ([], []))
-        self.note(1, 'builder')
-        self.note(2, 'builder')
+        def finish_both(w):
+            for n in (1, 2):
+                w['next_id'] += 1
+                body = status.body({'agent': 'builder', 'state': 'done', 'harness': 'Claude Code',
+                                    'model': 'Opus 5.5', 'skills': 'build-ticket@0.2.1', 'step': 'handed back',
+                                    'time': stamp()})
+                w['comments'].setdefault(str(n), []).append(
+                    {'id': w['next_id'], 'body': body, 'user': {'login': 'synthetic-owner'},
+                     'created_at': stamp(), 'updated_at': stamp()})
+        self.change(finish_both)
         self.until(lambda: all(self.records(n) == ['launch-fleet: started'] for n in (3, 4)), 'next two', process)
-        process.send_signal(signal.SIGINT)
-        out = self.ended(process, 130)
+        out = self.ended(process, 3)
         self.assertIn('started #3, #4\n', out, out)
         self.assertNotIn('#4 waits for the cap (2)', out, out)
 

@@ -1759,7 +1759,14 @@ if args[0] == 'claim':
     sys.exit(0)
 if args[0] == 'spec':
     for line in w.get('custom_due', []):
-        print(line)
+        started = any(
+            c['body'].startswith('launch-fleet: review started ')
+            for p, items in w.get('other_comments', {}).items()
+            if ('#%s ' % p) in line
+            for c in items
+        )
+        if not started:
+            print(line)
     sys.exit(0)
 print('unexpected fleet call: %s' % ' '.join(args), file=sys.stderr)
 sys.exit(1)
@@ -1848,7 +1855,13 @@ class SessionRoutingAndIsolation(unittest.TestCase):
             },
         ))
         process = self.session('--idle', '10')
-        self.until(lambda: bool(self.starts()), 'cross-repo review start', process)
+        def both_processed():
+            cur = json.loads(self.world.read_text()).get('other_comments', {})
+            c21 = [c['body'] for c in cur.get('21', [])]
+            c22 = [c['body'] for c in cur.get('22', [])]
+            return (any(b.startswith('launch-fleet: review started ' + HEAD) for b in c21)
+                    and any(b == 'launch-fleet: review withdrawn ' + HEAD for b in c22))
+        self.until(both_processed, 'cross-repo review start and collision withdrawal', process)
         process.send_signal(signal.SIGINT)
         out = self.ended(process, 130)
         self.assertIn('review of %s#21 started' % CROSS_REPO, out)

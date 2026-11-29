@@ -25,8 +25,10 @@ NUMBER = re.compile(r'[1-9][0-9]{0,8}')
 WORD = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,119}')
 START = re.compile(r'start #([1-9][0-9]*): ')
 CHECKED = re.compile(r'check start #([1-9][0-9]*): thread run:\1, branch ([^ ,;]+)')
-REVIEW = re.compile(r'review #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): (?:first review|a fresh reviewer)'
-                    r'(?: \(retry after .*\))?')
+REVIEW = re.compile(r'review (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) for #([1-9][0-9]*) at '
+                    r'([0-9a-f]{40}): (?:first review|a fresh reviewer)(?: \(retry after .*\))?')
+RECHECK = re.compile(r're-check (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) for #([1-9][0-9]*) at '
+                     r'([0-9a-f]{40}): .+')
 MERGE = re.compile(r'merge #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): APPROVE and CI green')
 LEFT = re.compile(r'archive #[1-9][0-9]*: ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
@@ -47,7 +49,7 @@ def driver(harness):
 REVIEWS = {'claude': 'review_of_claude_built', 'codex': 'review_of_gpt_built', 'gemini': 'review_of_gemini_built'}
 WORKERS = ('Builder', 'Small builder', 'Fixer', 'Reviewer')
 FLAGS = re.compile(r'--provider (\S+) --model (\S+) --reasoning-level \S+')
-PR = re.compile(r'https://github\.com/[^/]+/[^/]+/pull/([1-9][0-9]*)')
+PR = re.compile(r'https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)')
 STATE = Path.home() / '.local/state/openwiz-heartbeat'
 TIMEOUT = 1000
 VERDICT = re.compile(r'VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})')
@@ -171,15 +173,32 @@ class Session:
         self.reconciled = []
         self.watch = {}
 
-    def thread(self, number):
+    def valid_repo(self, repo):
+        return not repo or (bool(REPO.fullmatch(repo)) and repo.split('/')[1] not in ('.', '..'))
+
+    def pr_key(self, url):
+        found = PR.fullmatch(url or '')
+        if not found or not self.valid_repo(found[1]):
+            return None
+        return found[2] if found[1].lower() == self.repo.lower() else '%s#%s' % (found[1], found[2])
+
+    def pr_parts(self, ref):
+        if '#' in ref:
+            repo, num = ref.split('#', 1)
+            return repo, num
+        return self.repo, ref
+
+    def thread(self, number, repo=None):
         if self.authors is None:
             try:
                 self.authors = post.authors(self.repo)
             except post.Stop as e:
                 raise Unreadable(str(e))
-        items = post.thread(self.repo, number)
+        target_repo = repo or self.repo
+        items = post.thread(target_repo, number)
         if items is None:
-            raise Unreadable('#%s could not be read' % number)
+            ref = '%s#%s' % (target_repo, number) if target_repo.lower() != self.repo.lower() else '#%s' % number
+            raise Unreadable('%s could not be read' % ref)
         return [c for c in items if post.ours(c, self.authors) and isinstance(c.get('body'), str)]
 
     def due(self):
@@ -213,17 +232,17 @@ class Session:
             note = found[0] if found and found[0] and found[0]['agent'] == agent else None
             if not note or note['state'] == 'working':
                 return False
-            found_pr = PR.fullmatch(note.get('pr', ''))
-            if found_pr:
-                self.prs[found_pr[1]] = number
+            key = self.pr_key(note.get('pr', ''))
+            if key:
+                self.prs[key] = number
             self.watch.pop((agent, target), None)
             return True
         notes = self.notes(agent, number, since)
         if not notes or notes[-1]['state'] == 'working':
             return False
-        found = PR.fullmatch(notes[-1].get('pr', ''))
-        if found:
-            self.prs[found[1]] = number
+        key = self.pr_key(notes[-1].get('pr', ''))
+        if key:
+            self.prs[key] = number
         return True
 
     def restore(self):
@@ -234,16 +253,17 @@ class Session:
             comments = self.thread(n)
             starts = [c for c in comments if first(c).startswith(BUILT)]
             for f in (status.parse(c['body']) for c in comments):
-                found = f and f['agent'] == 'builder' and PR.fullmatch(f.get('pr', ''))
-                if found:
-                    self.prs[found[1]] = n
+                key = self.pr_key(f.get('pr', '')) if f and f['agent'] == 'builder' else None
+                if key:
+                    self.prs[key] = n
             if starts:
                 since = stamp(max(starts, key=lambda c: c['id']).get('created_at'))
                 notes = self.notes('builder', n, since)
                 if not notes or notes[-1]['state'] == 'working':
                     self.live[('builder', n)] = (since, n)
         for p, n in sorted(self.prs.items()):
-            comments = self.thread(p)
+            pr_repo, num = self.pr_parts(p)
+            comments = self.thread(num, repo=pr_repo)
             assigned = [c for c in comments if first(c).startswith(ASSIGNED)]
             if assigned:
                 since = stamp(max(assigned, key=lambda c: c['id']).get('created_at'))
@@ -252,13 +272,15 @@ class Session:
                     self.live[('reviewer', p)] = (since, n)
 
     def state(self, p):
-        text = post.gh('pr', 'view', p, '--repo', self.repo, '--json', 'state,statusCheckRollup')
+        target_repo, num = self.pr_parts(p)
+        text = post.gh('pr', 'view', num, '--repo', target_repo, '--json', 'state,statusCheckRollup')
+        ref = '%s#%s' % (target_repo, num) if target_repo.lower() != self.repo.lower() else '#%s' % num
         try:
             pr = json.loads(text or '')
         except ValueError:
-            raise Unreadable('pull request #%s could not be read' % p)
+            raise Unreadable('pull request %s could not be read' % ref)
         if not isinstance(pr, dict):
-            raise Unreadable('pull request #%s could not be read' % p)
+            raise Unreadable('pull request %s could not be read' % ref)
         self.rollup = pr.get('statusCheckRollup') or []
         return pr.get('state')
 
@@ -271,11 +293,11 @@ class Session:
                 return True
         return False
 
-    def detached(self, label, name, *args):
+    def detached(self, label, name, *args, env=None):
         out, err = tempfile.TemporaryFile('w+'), tempfile.TemporaryFile('w+')
         try:
             child = subprocess.Popen([sys.executable, '-I', str(HERE / name), *map(str, args)], stdin=subprocess.DEVNULL,
-                                     stdout=out, stderr=err, text=True, start_new_session=True)
+                                     stdout=out, stderr=err, text=True, start_new_session=True, env=env)
         except OSError as e:
             raise Unreadable('%s did not run (%s)' % (name, type(e).__name__))
         self.pending.append(label)
@@ -295,33 +317,45 @@ class Session:
             self.pending.remove(label)
         return results
 
-    def claim(self, number, body, withdrawn):
+    def claim(self, number, body, withdrawn, repo=None):
+        cross = bool(repo and repo.lower() != self.repo.lower())
+        target_repo = repo if cross else self.repo
+        ref = '%s#%s' % (target_repo, number) if cross else '#%s' % number
         try:
-            made = post.comment(self.repo, int(number), body)
+            made = post.comment(target_repo, int(number), body, authors_repo=self.repo)
         except post.Stop as e:
-            raise NeedsYou('the claim on #%s was not written: %s' % (number, e))
+            raise NeedsYou('the claim on %s was not written: %s' % (ref, e))
         claim = made.split()[-1]
-        r = run(['sh', str(HERE / 'fleet.sh'), 'claim', number, claim])
-        if r.stdout.strip() != 'go #%s' % number:
-            self.edit(claim, withdrawn)
+        r = run(['sh', str(HERE / 'fleet.sh'), 'claim', ref if cross else number, claim])
+        got = r.stdout.strip()
+        won = (got.lower() == ('go %s' % ref).lower()) if cross else (got == 'go #%s' % number)
+        if not won:
+            self.edit(claim, withdrawn, repo=target_repo if cross else None)
             return None
         return claim
 
-    def edit(self, claim, body):
+    def edit(self, claim, body, repo=None):
         try:
-            post.edit(self.repo, int(claim), body)
+            post.edit(repo or self.repo, int(claim), body, authors_repo=self.repo)
         except post.Stop as e:
             raise NeedsYou('comment %s was not edited to "%s": %s' % (claim, body.split('\n')[0], e))
 
-    def refusal(self, claim, kind, number, r):
+    def refusal(self, claim, kind, number, r, repo=None):
+        cross = bool(repo and repo.lower() != self.repo.lower())
+        ref = '%s#%s' % (repo, number) if cross else '#%s' % number
         line = r.stdout.strip().split('\n')[0] or r.stderr.strip() or 'host.py exit %d' % r.returncode
+        def record(body):
+            if cross:
+                self.edit(claim, body, repo=repo)
+            else:
+                self.edit(claim, body)
         if r.returncode == 1 and line.startswith('stopped (driver start failed)'):
-            self.edit(claim, kind % 'driver start failed')
+            record(kind % 'driver start failed')
         elif r.returncode == 1 and line.startswith("stopped (driver can't run)"):
-            self.edit(claim, kind % "driver can't run")
+            record(kind % "driver can't run")
         elif r.returncode == 1 and (line.startswith('refused:') or line.startswith('Roster refused:')):
-            self.edit(claim, kind % 'the host refused it')
-        return line if line.startswith('stopped') else '#%s did not start: %s' % (number, line)
+            record(kind % 'the host refused it')
+        return line if line.startswith('stopped') else '%s did not start: %s' % (ref, line)
 
 
     def builders(self):
@@ -412,12 +446,12 @@ class Session:
             raise NeedsYou(str(e)) from e
         return (text, entries) if entries else None
 
-    def roster_assignment(self, roster, number, skill, harness, model, row):
+    def roster_assignment(self, roster, number, skill, harness, model, row, repo=None):
         if roster is None or row is None:
             return None, None
         text, entries = roster
         try:
-            _, entry, effort = host.roster_start(text, entries, self.repo, number, harness, model, skill, row)
+            _, entry, effort = host.roster_start(text, entries, repo or self.repo, number, harness, model, skill, row)
         except host.Outcome:
             return None, None
         return entry, effort
@@ -453,9 +487,9 @@ class Session:
         except host.Unreadable:
             return False
 
-    def remote_review_host(self, p, row, roster, picked):
+    def remote_review_host(self, p, row, roster, picked, repo=None):
         if roster is not None:
-            entry, _ = self.roster_assignment(roster, p, 'review-ticket', *row, picked) if row else (None, None)
+            entry, _ = self.roster_assignment(roster, p, 'review-ticket', *row, picked, repo=repo) if row else (None, None)
             return self.driver_has_own_sandbox(entry['driver']) if entry else False
         r = script('host.py', 'which')
         out = r.stdout.strip() if r.returncode == 0 else ''
@@ -469,31 +503,33 @@ class Session:
         parts = r.stdout.strip().split(' ', 2)
         return parts[2] if r.returncode == 0 and len(parts) == 3 and tuple(parts[:2]) == choice else None
 
-    def reviewer(self, p, n):
+    def reviewer(self, p, n, repo=None):
+        cross = bool(repo and repo.lower() != self.repo.lower())
+        ref = '%s#%s' % (repo, p) if cross else '#%s' % p
         built = self.built(n)
         row = self.review_choice(built)
         roster = self.roster_settings()
         picked = self.review_row(built, row) if roster is not None else None
-        remote = self.remote_review_host(p, row, roster, picked)
+        remote = self.remote_review_host(p, row, roster, picked, repo=repo)
         local_other = (bool(shutil.which('claude') and shutil.which('codex')) if built in OTHER
                        else bool(row is not None and row[0] in REVIEW_HARNESSES and shutil.which(row[0])))
         if remote or local_other:
             if row is None:
-                raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
-                               % (p, REVIEWS[built]))
+                raise NeedsYou('the review of %s waits: ops-starts: %s waits: no other-family choice'
+                               % (ref, REVIEWS[built]))
             if not self.other_family_ok(built, row[0]):
                 want = OTHER[built] if built in OTHER else 'other-family'
-                raise NeedsYou('the review of #%s waits: the models rule names no %s reviewer' % (p, want))
+                raise NeedsYou('the review of %s waits: the models rule names no %s reviewer' % (ref, want))
             if roster is None:
                 return row[0], row[1], 'other-family', []
             if picked is None:
-                raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
-                               % (p, row[0]))
+                raise NeedsYou('the review of %s waits: the models rule names no Models row for its %s reviewer'
+                               % (ref, row[0]))
             return row[0], row[1], 'other-family', ['--row', picked]
         if built not in OTHER:
             if row is None:
-                raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
-                               % (p, REVIEWS[built]))
+                raise NeedsYou('the review of %s waits: ops-starts: %s waits: no other-family choice'
+                               % (ref, REVIEWS[built]))
             raise NeedsYou("#%s's reviewer harness %s is not installed, so its review waits"
                            % (n, row[0] or 'other-family'))
         if not shutil.which(built):
@@ -560,26 +596,36 @@ class Session:
                 setting[cells[0]] = (cells[1], value[1] if value else None)
         return found
 
-    def review(self, p, n, head):
-        harness, model, family, row = self.reviewer(p, n)
-        claim = self.claim(p, 'launch-fleet: review starting %s' % head, 'launch-fleet: review withdrawn %s' % head)
+    def review(self, pr_repo, p, n, head):
+        cross = bool(pr_repo and pr_repo.lower() != self.repo.lower())
+        target_repo = pr_repo if cross else self.repo
+        ref = '%s#%s' % (target_repo, p) if cross else '#%s' % p
+        harness, model, family, row = self.reviewer(p, n, repo=target_repo if cross else None)
+        claim = self.claim(p, 'launch-fleet: review starting %s' % head,
+                           'launch-fleet: review withdrawn %s' % head, repo=target_repo if cross else None)
         if not claim:
             return False
-        target = '%s#%s' % (self.repo, p)
+        target = '%s#%s' % (target_repo, p)
         brief = script('brief.py', 'reviewer', target, head, *(['same-family'] if family == 'same-family' else []))
         if brief.returncode:
             raise NeedsYou('brief.py made no reviewer brief for %s' % target)
         rest = '\nDriver review: %s\n\n%s' % (family, brief.stdout.strip())
-        self.edit(claim, 'launch-fleet: review starting %s%s' % (head, rest))
+        self.edit(claim, 'launch-fleet: review starting %s%s' % (head, rest), repo=target_repo if cross else None)
         since = int(time.time())
-        r, = self.answers([self.detached("#%s's review start" % p, 'host.py', 'start', self.repo, p, harness, model,
-                                         'review-ticket', *row)])
+        env = None
+        if cross:
+            STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+            key = hashlib.sha256(target_repo.lower().encode()).hexdigest()[:20]
+            env = dict(os.environ, LAUNCH_FLEET_RUNS=str(STATE / ('runs-%s.json' % key)))
+        r, = self.answers([self.detached("%s's review start" % ref, 'host.py', 'start', target_repo, p, harness, model,
+                                         'review-ticket', *row, env=env)])
         if r.returncode:
             raise NeedsYou(self.refusal(claim, 'launch-fleet: review refused %s: %%s%s' % (head, rest.replace('%', '%%')),
-                                        p, r))
-        self.live[('reviewer', p)] = (since, n)
-        self.prs[p] = n
-        self.edit(claim, 'launch-fleet: review started %s%s' % (head, rest))
+                                        p, r, repo=target_repo if cross else None))
+        pr_id = ref if cross else p
+        self.live[('reviewer', pr_id)] = (since, n)
+        self.prs[pr_id] = n
+        self.edit(claim, 'launch-fleet: review started %s%s' % (head, rest), repo=target_repo if cross else None)
         return True
 
     def fleet(self):
@@ -610,7 +656,12 @@ class Session:
         if finished and not todo:
             raise Done(finished[0])
         for line in todo:
-            if not (START.match(line) or CHECKED.fullmatch(line) or REVIEW.fullmatch(line) or MERGE.fullmatch(line)):
+            review = REVIEW.fullmatch(line)
+            recheck = RECHECK.fullmatch(line)
+            if not (START.match(line) or CHECKED.fullmatch(line)
+                    or (review and self.valid_repo(review[1]))
+                    or (recheck and self.valid_repo(recheck[1]))
+                    or MERGE.fullmatch(line)):
                 raise NeedsYou(line)
             if line in self.acted:
                 raise NeedsYou('still due after this session did it: %s' % line)
@@ -635,21 +686,32 @@ class Session:
                                                        's' if len(ready) - room == 1 else '', self.a.max))
         stops = []
         for line in todo:
+            if RECHECK.fullmatch(line) and line not in stops:
+                stops.append(line)
+        for line in todo:
             review = REVIEW.fullmatch(line)
             if not review:
                 continue
+            pr_repo, p, n, head = review.groups()
+            cross = bool(pr_repo and pr_repo.lower() != self.repo.lower())
+            ref = '%s#%s' % (pr_repo, p) if cross else '#%s' % p
             try:
-                if self.review(*review.groups()):
+                if self.review(pr_repo, p, n, head):
                     self.acted.add(line)
-                    did.append('review of #%s started' % review[1])
+                    did.append('review of %s started' % ref)
                     acted = True
             except NeedsYou as e:
                 if str(e) not in stops:
                     stops.append(str(e))
+        merges = [MERGE.fullmatch(line) for line in todo if MERGE.fullmatch(line)]
+        try:
+            acted = self.merge(merges, did) or acted
+        except NeedsYou as e:
+            if str(e) not in stops:
+                stops.append(str(e))
         if stops:
             raise NeedsYou('; '.join(stops))
-        merges = [MERGE.fullmatch(line) for line in todo if MERGE.fullmatch(line)]
-        return self.merge(merges, did) or acted
+        return acted
 
     def checks(self):
         text = self.fleet()

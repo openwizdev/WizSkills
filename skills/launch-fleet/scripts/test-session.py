@@ -1673,6 +1673,48 @@ class Session(unittest.TestCase):
         ]).green('12', ['check']))
 
 
+class QueuedReruns(unittest.TestCase):
+    def test_zero_start_time_keeps_queued_rerun_pending(self):
+        spec = importlib.util.spec_from_file_location('session_queued', HERE / 'session.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        success = {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED',
+                   'conclusion': 'SUCCESS', 'startedAt': '2026-01-01T00:00:00Z',
+                   'detailsUrl': 'https://github.com/example/repo/actions/runs/1/job/101'}
+        queued = {'__typename': 'CheckRun', 'name': 'check', 'status': 'QUEUED',
+                  'conclusion': None, 'startedAt': '0001-01-01T00:00:00Z'}
+        merge_line = mod.MERGE.fullmatch(f'merge #12 for #5 at {HEAD}: APPROVE and CI green')
+        for url in ('https://github.com/example/repo/actions/runs/2/job/102', ''):
+            checks = [dict(queued, detailsUrl=url), success]
+            response = json.dumps({'state': 'OPEN', 'statusCheckRollup': checks})
+            session = mod.Session(SimpleNamespace(repo=REPO, spec=SPEC, idle=10, ci_poll=1), None)
+            session.prs = {'12': '5'}
+            session.moved = 0
+            with mock.patch.object(mod.post, 'gh', return_value=response):
+                with self.subTest(job_url=url, decision='green'):
+                    self.assertFalse(session.green('12', ['check']))
+                with self.subTest(job_url=url, decision='running'):
+                    self.assertTrue(session.checks_running())
+                with self.subTest(job_url=url, decision='ready'):
+                    self.assertFalse(session.ci_moved())
+                with self.subTest(job_url=url, decision='wait'):
+                    with mock.patch.object(session, 'closed', return_value=False), \
+                         mock.patch.object(mod.time, 'monotonic', return_value=0), mock.patch.object(mod.time, 'sleep'):
+                        try:
+                            session.wait()
+                        except mod.NeedsYou as error:
+                            self.fail(str(error))
+                with self.subTest(job_url=url, decision='merge'):
+                    with mock.patch.object(session, 'checks', return_value=['check']), \
+                         mock.patch.object(session, 'approval', return_value=None), \
+                         mock.patch.object(session, 'batch'), mock.patch.object(mod, 'script') as script:
+                        script.side_effect = [SimpleNamespace(stdout='admit: synthetic', returncode=0),
+                                              SimpleNamespace(stdout='merged synthetic', returncode=0)]
+                        session.merge([merge_line], [])
+                        self.assertEqual([call.args[1] for call in script.call_args_list], [])
+                        self.assertEqual(session.held, {'12'})
+
+
 class OverloadAlarm(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='overload alarm ')

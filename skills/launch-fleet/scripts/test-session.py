@@ -118,6 +118,8 @@ with world() as w:
         out(c)
     if rest[0] == 'issues' and rest[2:] == ['comments']:
         page = w['comments'].get(rest[1], []) if 'page=2' not in path else []
+        if rest[1] in w.get('incomplete_threads', []):
+            out([page, None])
         out([page] if '--slurp' in args else page)
     if rest[:2] == ['issues', 'comments']:
         c = next(c for items in w['comments'].values() for c in items if c['id'] == int(rest[2]))
@@ -308,29 +310,31 @@ class Session(unittest.TestCase):
         self.change(lambda w: w['tickets'].update({str(n): {'title': 'synthetic %d' % n, 'state': 'OPEN'}
                                                    for n in numbers}))
 
-    def note(self, n, agent, pr=None, harness='Claude Code', model='Opus 5.5', state='done', edit=None):
+    def note(self, n, agent, pr=None, harness='Claude Code', model='Opus 5.5', state='done', edit=None, at=None):
         fields = {'agent': agent, 'state': state, 'harness': harness, 'model': model,
                   'skills': 'build-ticket@0.2.1', 'step': 'handed back', 'time': stamp()}
         if pr:
             fields['pr'] = 'https://github.com/%s/pull/%d' % (REPO, pr)
         if edit:
-            return self.edit(n, edit, status.body(fields))
-        return self.comment(n, status.body(fields))
+            return self.edit(n, edit, status.body(fields), at=at)
+        return self.comment(n, status.body(fields), at=at)
 
-    def comment(self, n, body):
+    def comment(self, n, body, *, at=None):
+        at = at or stamp()
+
         def add(w):
             w['next_id'] += 1
             w['comments'].setdefault(str(n), []).append(
-                {'id': w['next_id'], 'body': body, 'user': {'login': 'synthetic-owner'}, 'created_at': stamp(),
-                 'updated_at': stamp()})
+                {'id': w['next_id'], 'body': body, 'user': {'login': 'synthetic-owner'}, 'created_at': at,
+                 'updated_at': at})
             made.append(w['next_id'])
         made = []
         self.change(add)
         return made[0]
 
-    def edit(self, n, comment, body):
+    def edit(self, n, comment, body, *, at=None):
         def patch(w):
-            next(c for c in w['comments'][str(n)] if c['id'] == comment).update(body=body, updated_at=stamp())
+            next(c for c in w['comments'][str(n)] if c['id'] == comment).update(body=body, updated_at=at or stamp())
         self.change(patch)
 
     def green(self, p, n):
@@ -1452,6 +1456,129 @@ class Session(unittest.TestCase):
         self.assertIn("needs you: #5's builder family is unknown or conflicting", out)
         self.assertIn('review of #13 started', out)
         self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 13, 'skill': 'review-ticket',
+                                          'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
+
+    def test_a_withdrawn_pre_pr_builder_note_does_not_block_review_admission(self):
+        self.tickets(5)
+        self.note(5, 'builder', harness='Google Antigravity', model='neon-medium', state='asking')
+        self.comment(5, 'launch-fleet: start withdrawn')
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='codex', model='gpt-6.2-sol', state='done')
+        self.green(12, 5)
+        process = self.session()
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the reviewer', process)
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                          'harness': 'claude', 'model': 'synthetic-table-builder'}])
+
+    def test_an_edited_failed_start_does_not_block_replacement_review(self):
+        self.tickets(5)
+        claim = self.comment(5, 'launch-fleet: starting', at='2030-01-01T00:00:00Z')
+        self.note(5, 'builder', harness='Google Antigravity', state='asking', at='2030-01-01T00:00:01Z')
+        self.edit(5, claim, 'launch-fleet: start failed: no branch', at='2030-01-01T00:00:02Z')
+        self.comment(5, 'launch-fleet: start checked, branch room/5-replacement', at='2030-01-01T00:00:03Z')
+        self.note(5, 'builder', pr=12, harness='codex')
+        self.green(12, 5)
+        process = self.session()
+        self.until(lambda: any(r.startswith('launch-fleet: review started ' + HEAD) for r in self.records(12)),
+                   'the replacement reviewer', process)
+        self.change(lambda w: w['tickets']['5'].update(state='CLOSED'))
+        self.ended(process, 0)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                          'harness': 'claude', 'model': 'synthetic-table-builder'}])
+
+    def test_an_ambiguous_reset_keeps_the_builder_model_through_review_start(self):
+        (self.home / 'bin/codex').unlink()
+        self.tickets(5)
+        self.note(5, 'builder', pr=12, model='Opus 5.5')
+        note = self.note(5, 'builder', model='Actual', state='working', at='2030-01-01T00:00:00Z')
+        claim = self.comment(5, 'launch-fleet: starting', at='2030-01-01T00:00:01Z')
+        self.edit(5, claim, 'launch-fleet: start failed: no branch', at='2030-01-01T00:00:02Z')
+        self.note(5, 'builder', model='Actual', state='working', edit=note, at='2030-01-01T00:00:02Z')
+        self.green(12, 5)
+        process = self.session()
+        self.until(lambda: any(r.startswith('launch-fleet: review started ' + HEAD) for r in self.records(12)),
+                   'the review start record', process)
+        self.change(lambda w: w['tickets']['5'].update(state='CLOSED'))
+        self.ended(process, 0)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                          'harness': 'claude', 'model': 'synthetic-actual-builder'}])
+        self.assertEqual(len(self.records(12)), 1)
+        self.assertIn('Driver review: same-family', self.records(12)[0])
+
+    def test_an_edited_reset_preserves_evidence_of_a_branch_created_before_the_edit(self):
+        self.tickets(5)
+        self.note(5, 'builder', harness='Google Antigravity', state='asking', at='2030-01-01T00:00:00Z')
+        claim = self.comment(5, 'launch-fleet: starting', at='2030-01-01T00:00:01Z')
+        self.comment(5, 'launch-fleet: start checked, branch room/5-old', at='2030-01-01T00:00:02Z')
+        self.edit(5, claim, 'launch-fleet: start failed: no branch', at='2030-01-01T00:00:03Z')
+        self.note(5, 'builder', pr=12, harness='codex')
+        self.green(12, 5)
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn("needs you: #5's builder family is unknown or conflicting", out)
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.records(12), [])
+
+    def test_a_reset_without_a_readable_update_time_cannot_remove_builder_evidence(self):
+        self.tickets(5)
+        self.note(5, 'builder', harness='Google Antigravity', state='asking')
+        self.comment(5, 'launch-fleet: start failed: no branch')
+        self.change(lambda w: w['comments']['5'][-1].pop('updated_at'))
+        self.note(5, 'builder', pr=12, harness='codex')
+        self.green(12, 5)
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn("needs you: #5's builder family is unknown or conflicting", out)
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.records(12), [])
+
+    def test_an_incomplete_builder_history_cannot_write_a_review_claim(self):
+        self.tickets(5)
+        self.note(5, 'builder', pr=12)
+        self.green(12, 5)
+        self.change(lambda w: w.update(incomplete_threads=['5']))
+        self.ended(self.session(), 2)
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.records(12), [])
+
+    def test_a_withdrawn_builder_with_pr_or_checked_branch_still_blocks_as_conflicting(self):
+        self.tickets(5, 6)
+        self.note(5, 'builder', pr=12, harness='Google Antigravity', model='neon-medium', state='asking')
+        self.comment(5, 'launch-fleet: start withdrawn')
+        self.note(5, 'builder', pr=12, harness='codex', model='gpt-6.2-sol', state='done')
+        self.green(12, 5)
+        self.comment(6, 'launch-fleet: start checked, branch room/6-old')
+        self.note(6, 'builder', harness='Google Antigravity', model='neon-medium', state='asking')
+        self.comment(6, 'launch-fleet: start withdrawn')
+        self.note(6, 'builder', pr=13, harness='codex', model='gpt-6.2-sol', state='done')
+        self.green(13, 6)
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn("needs you: #5's builder family is unknown or conflicting", out)
+        self.assertIn("#6's builder family is unknown or conflicting", out)
+        self.assertEqual(self.starts(), [])
+
+    def test_a_withdrawn_pre_pr_builder_without_replacement_fails_closed(self):
+        self.tickets(5)
+        self.note(5, 'builder', harness='Google Antigravity', model='neon-medium', state='asking')
+        self.comment(5, 'launch-fleet: start withdrawn')
+        self.green(12, 5)
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn("needs you: #5's builder family is unknown or conflicting (no builder status note)", out)
+        self.assertEqual(self.starts(), [])
+
+    def test_a_contender_start_withdrawn_after_done_builder_keeps_active_builder(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: started')
+        self.note(5, 'builder', pr=12, harness='Claude Code', model='Opus 5.5', state='done')
+        self.comment(5, 'launch-fleet: start withdrawn')
+        self.green(12, 5)
+        process = self.session()
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the reviewer', process)
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+        self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
                                           'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
 
     def test_refusal_records_definite_non_starts_and_leaves_unknown_for_reconciliation(self):

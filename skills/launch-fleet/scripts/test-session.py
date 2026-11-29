@@ -1484,8 +1484,8 @@ class Session(unittest.TestCase):
         process = self.session()
         self.until(lambda: any(r.startswith('launch-fleet: review started ' + HEAD) for r in self.records(12)),
                    'the replacement reviewer', process)
-        process.send_signal(signal.SIGINT)
-        self.ended(process, 130)
+        self.change(lambda w: w['tickets']['5'].update(state='CLOSED'))
+        self.ended(process, 0)
         self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
                                           'harness': 'claude', 'model': 'synthetic-table-builder'}])
 
@@ -1501,8 +1501,8 @@ class Session(unittest.TestCase):
         process = self.session()
         self.until(lambda: any(r.startswith('launch-fleet: review started ' + HEAD) for r in self.records(12)),
                    'the review start record', process)
-        process.send_signal(signal.SIGINT)
-        self.ended(process, 130)
+        self.change(lambda w: w['tickets']['5'].update(state='CLOSED'))
+        self.ended(process, 0)
         self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
                                           'harness': 'claude', 'model': 'synthetic-actual-builder'}])
         self.assertEqual(len(self.records(12)), 1)

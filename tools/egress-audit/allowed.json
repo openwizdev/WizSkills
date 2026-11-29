@@ -7,6 +7,8 @@
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "3449932b9a4cbd5e-1", "reason": "owner-started: read and hand back the assigned ticket and pull request"},
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "e60729ede271e0cc-1", "reason": "owner-started: read and hand back the assigned ticket and pull request"},
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "89e3ea7471fea58e-1", "reason": "owner-started: read and hand back the assigned ticket and pull request"},
+  {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "3439e985327ae17a-1", "reason": "owner-started: find the ticket repository default branch to verify record authors"},
+  {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "2719ed3756692234-1", "reason": "owner-started: read the ticket repository fleet settings to verify record authors"},
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "a9b04c8ed95f76f3-1", "reason": "owner-started: read and hand back the assigned ticket and pull request"},
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "edd1d50b0d919941-1", "reason": "owner-started: read and hand back the assigned ticket and pull request"},
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "c6456785120a4a2d-1", "reason": "owner-started: read and hand back the assigned ticket and pull request"},

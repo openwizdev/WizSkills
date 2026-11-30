@@ -63,13 +63,13 @@ class FetchTests(unittest.TestCase):
                 if duplicate:
                     archive.addfile(member, BytesIO(data))
 
-    def start(self, source=SOURCE, tree=TREE):
+    def start(self, source=SOURCE, tree=TREE, *, extra_args=(), requests=REQUEST):
         args = ['--from', source]
         if tree is not None:
             args += ['--tree', tree]
         return subprocess.run(
-            [sys.executable, '-I', str(HERE / 'server.py'), *args],
-            cwd=self.root, env=self.env, input=REQUEST, capture_output=True, timeout=20,
+            [sys.executable, '-I', str(HERE / 'server.py'), *args, *extra_args],
+            cwd=self.root, env=self.env, input=requests, capture_output=True, timeout=20,
         )
 
     def fetches(self):
@@ -115,6 +115,32 @@ class FetchTests(unittest.TestCase):
         self.assert_serves(self.start())
         self.archive.unlink()
         self.assert_serves(self.start())
+        self.assertEqual(self.fetches(), 1)
+
+    def test_pinned_source_uses_role_scope_for_lists_and_resource_reads(self):
+        self.pack()
+        roles = self.root / 'roles.json'
+        roles.write_text(json.dumps({
+            'contract': 'openwiz.skills-roles.v1',
+            'roles': {'builder': ['syn-alpha'], 'helper': []},
+        }), encoding='utf-8')
+        uri = 'wizskills://syn-alpha/SKILL.md'
+        read = {'jsonrpc': '2.0', 'id': 2, 'method': 'resources/read', 'params': {'uri': uri}}
+        requests = REQUEST + json.dumps(read).encode() + bytes([10])
+
+        builder = self.start(extra_args=['--role', 'builder', '--roles', str(roles)], requests=requests)
+        self.assertEqual(builder.returncode, 0, builder.stderr)
+        self.assertEqual(builder.stderr, b'')
+        listing, resource = map(json.loads, builder.stdout.splitlines())
+        self.assertEqual(listing['result']['prompts'], PROMPTS)
+        self.assertEqual(resource['result']['contents'][0]['text'], FIXTURES['archiveFiles']['skills/syn-alpha/SKILL.md'])
+
+        helper = self.start(extra_args=['--role', 'helper', '--roles', str(roles)], requests=requests)
+        self.assertEqual(helper.returncode, 0, helper.stderr)
+        self.assertEqual(helper.stderr, b'')
+        listing, refused = map(json.loads, helper.stdout.splitlines())
+        self.assertEqual(listing['result']['prompts'], [])
+        self.assertEqual(refused['error']['code'], -32002)
         self.assertEqual(self.fetches(), 1)
 
     def test_failed_download_can_be_retried_without_changing_existing_data(self):

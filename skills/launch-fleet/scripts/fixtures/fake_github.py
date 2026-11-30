@@ -152,8 +152,30 @@ if args[:2] == ['api', 'graphql']:
     node = {k: pr[k] for k in ('state', 'baseRefName', 'headRefOid', 'isMergeQueueEnabled', 'isInMergeQueue',
                                'mergeCommit', 'mergeQueueEntry', 'mergeable')}
     node['timelineItems'] = {'nodes': [pr['left']] if pr.get('left') else []}
-    node['commits'] = {'nodes': [{'commit': {'oid': pr['headRefOid'], 'statusCheckRollup': {'contexts': {
-        'pageInfo': {'hasNextPage': pr.get('more_checks', False)}, 'nodes': pr['checks']}}}}]}
+    pages = pr.get('check_pages')
+    if pages is not None:
+        cursor = field('cursor')
+        if cursor is None:
+            page = pages[0]
+        else:
+            idx = next((i + 1 for i, p in enumerate(pages) if p.get('endCursor') == cursor), None)
+            if idx is None or idx >= len(pages):
+                fail('unexpected cursor: %s' % cursor)
+            page = pages[idx]
+        if 'headRefOid' in page:
+            node['headRefOid'] = page['headRefOid']
+        oid = page.get('oid', node['headRefOid'])
+        contexts = {
+            'pageInfo': {'hasNextPage': page.get('hasNextPage', False), 'endCursor': page.get('endCursor')},
+            'nodes': page['nodes'],
+        }
+    else:
+        oid = pr['headRefOid']
+        contexts = {
+            'pageInfo': {'hasNextPage': pr.get('more_checks', False), 'endCursor': pr.get('checks_cursor')},
+            'nodes': pr['checks'],
+        }
+    node['commits'] = {'nodes': [{'commit': {'oid': oid, 'statusCheckRollup': {'contexts': contexts}}}]}
     out({'data': {'repository': {'defaultBranchRef': {'name': 'main'}, 'pullRequest': node}}})
 
 fail('unexpected gh call: %s' % ' '.join(args))

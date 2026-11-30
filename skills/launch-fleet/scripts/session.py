@@ -25,26 +25,126 @@ NUMBER = re.compile(r'[1-9][0-9]{0,8}')
 WORD = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,119}')
 START = re.compile(r'start #([1-9][0-9]*): ')
 CHECKED = re.compile(r'check start #([1-9][0-9]*): thread run:\1, branch ([^ ,;]+)')
-REVIEW = re.compile(r'review #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): (?:first review|a fresh reviewer)'
-                    r'(?: \(retry after .*\))?')
+REVIEW = re.compile(r'review (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) for #([1-9][0-9]*) at '
+                    r'([0-9a-f]{40}): (?:first review|a fresh reviewer)(?: \(retry after .*\))?')
+RECHECK = re.compile(r're-check (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) for #([1-9][0-9]*) at '
+                     r'([0-9a-f]{40}): .+')
 MERGE = re.compile(r'merge #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): APPROVE and CI green')
 LEFT = re.compile(r'archive #[1-9][0-9]*: ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
 ASSIGNED = ('launch-fleet: review started ', 'launch-fleet: re-check sent ')
 BUILT = ('launch-fleet: starting', 'launch-fleet: started', 'launch-fleet: start checked, branch ')
-DRIVERS = {'Claude Code': 'claude', 'Codex': 'codex'}
+DRIVERS = {
+    'claude code': 'claude', 'claude-code': 'claude', 'claude': 'claude',
+    'codex': 'codex', 'openai codex': 'codex',
+    'google antigravity': 'gemini', 'antigravity': 'gemini', 'gemini': 'gemini',
+}
 OTHER = {'claude': 'codex', 'codex': 'claude'}
-PROVIDERS = {'claude-code': 'claude', 'codex': 'codex'}
-REVIEWS = {'claude': 'review_of_claude_built', 'codex': 'review_of_gpt_built'}
+PROVIDERS = {'claude-code': 'claude', 'codex': 'codex', 'antigravity': 'gemini'}
+REVIEW_HARNESSES = ('claude', 'codex')
+
+
+def driver(harness):
+    return DRIVERS.get(harness.strip().lower()) if isinstance(harness, str) else None
+REVIEWS = {'claude': 'review_of_claude_built', 'codex': 'review_of_gpt_built', 'gemini': 'review_of_gemini_built'}
 WORKERS = ('Builder', 'Small builder', 'Fixer', 'Reviewer')
 FLAGS = re.compile(r'--provider (\S+) --model (\S+) --reasoning-level \S+')
-PR = re.compile(r'https://github\.com/[^/]+/[^/]+/pull/([1-9][0-9]*)')
+PR = re.compile(r'https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)')
 STATE = Path.home() / '.local/state/openwiz-heartbeat'
 TIMEOUT = 1000
 VERDICT = re.compile(r'VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})')
 FAMILY = re.compile(r'Driver review: (other-family|same-family)')
 GREEN = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 RUNS = ('queued', 'in_progress', 'waiting', 'pending', 'requested')
+ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
+GH_CLI_ZERO_TIME = '0001-01-01T00:00:00Z'
+ACTION_JOB = re.compile(r'^https://github\.com/[^/]+/[^/]+/actions/runs/[1-9][0-9]*/job/([1-9][0-9]*)$')
+
+
+def check_kind(item):
+    if not isinstance(item, dict):
+        return None
+    kind = item.get('__typename')
+    if kind in ('CheckRun', 'StatusContext'):
+        return kind
+    if kind is None:
+        if 'name' in item and 'context' not in item:
+            return 'CheckRun'
+        if 'context' in item and 'name' not in item:
+            return 'StatusContext'
+    return None
+
+
+def iso_stamp(value):
+    if not isinstance(value, str) or value == GH_CLI_ZERO_TIME or not ISO_TIME.fullmatch(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+        return parsed.astimezone(timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def action_job_id(item):
+    url = item.get('detailsUrl')
+    if not isinstance(url, str):
+        return None
+    found = ACTION_JOB.fullmatch(url)
+    return int(found.group(1)) if found else None
+
+
+def group_checks(items):
+    groups = {}
+    for c in items:
+        if isinstance(c, dict):
+            name = c.get('name') or c.get('context')
+            if isinstance(name, str) and name:
+                groups.setdefault(name, []).append(c)
+    return groups
+
+
+def latest_check(group):
+    if not group:
+        return None
+    if len(group) == 1:
+        return group[0] if isinstance(group[0], dict) else None
+    kinds = {check_kind(c) for c in group}
+    if len(kinds) != 1 or None in kinds:
+        return None
+    kind = kinds.pop()
+    if kind == 'CheckRun':
+        if all(type(c.get('databaseId')) is int for c in group):
+            keys = [c['databaseId'] for c in group]
+        else:
+            times = [iso_stamp(c.get('startedAt')) for c in group]
+            jobs = [action_job_id(c) for c in group]
+            if all(t is not None for t in times):
+                keys = list(zip(times, jobs)) if all(j is not None for j in jobs) else times
+            elif all(j is not None for j in jobs):
+                keys = jobs
+            else:
+                return None
+        top = max(keys)
+        winners = [c for c, k in zip(group, keys) if k == top]
+        outcomes = {(c.get('status', 'COMPLETED'), c.get('conclusion')) for c in winners}
+        return winners[0] if len(outcomes) == 1 else None
+    times = [iso_stamp(c.get('createdAt') if isinstance(c.get('createdAt'), str) else c.get('startedAt'))
+             for c in group]
+    if any(t is None for t in times):
+        return None
+    top = max(times)
+    winners = [c for c, t in zip(group, times) if t == top]
+    outcomes = {c.get('state') for c in winners}
+    return winners[0] if len(outcomes) == 1 else None
+
+
+def check_running(c):
+    return c.get('status', 'COMPLETED') != 'COMPLETED' or c.get('state') in ('PENDING', 'EXPECTED')
+
+
+def check_green(c):
+    done = c.get('conclusion') if 'conclusion' in c else c.get('state')
+    return c.get('status', 'COMPLETED') == 'COMPLETED' and done in GREEN
 
 
 def sibling(name):
@@ -54,7 +154,7 @@ def sibling(name):
     return module
 
 
-post, status = sibling('post'), sibling('status')
+post, status, host = sibling('post'), sibling('status'), sibling('host')
 
 
 class Refused(Exception):
@@ -138,6 +238,27 @@ def stamp(text):
         raise Unreadable('a record has no readable time')
 
 
+def comment_order(comment):
+    try:
+        created = stamp(comment.get('created_at'))
+        updated = stamp(comment.get('updated_at'))
+    except (TypeError, Unreadable):
+        return None, None
+    if updated < created:
+        return None, None
+    number = comment['id']
+    return (created, number), (updated, number if updated == created else None)
+
+
+def precedes(earlier, later):
+    if earlier is None or later is None:
+        return False
+    first_time, first_id = earlier
+    last_time, last_id = later
+    return first_time < last_time or (
+        first_time == last_time and first_id is not None and last_id is not None and first_id < last_id)
+
+
 def first(comment):
     return comment['body'].split('\n')[0]
 
@@ -161,6 +282,13 @@ class Session:
         self.next_ci = 0
         self.reconciled = []
         self.watch = {}
+
+    def valid_repo(self, repo):
+        return not repo or (bool(REPO.fullmatch(repo)) and repo.split('/')[1] not in ('.', '..'))
+
+    def pr_key(self, url):
+        found = PR.fullmatch(url or '')
+        return found[2] if found and found[1].lower() == self.repo.lower() else None
 
     def thread(self, number):
         if self.authors is None:
@@ -204,17 +332,17 @@ class Session:
             note = found[0] if found and found[0] and found[0]['agent'] == agent else None
             if not note or note['state'] == 'working':
                 return False
-            found_pr = PR.fullmatch(note.get('pr', ''))
-            if found_pr:
-                self.prs[found_pr[1]] = number
+            key = self.pr_key(note.get('pr', ''))
+            if key:
+                self.prs[key] = number
             self.watch.pop((agent, target), None)
             return True
         notes = self.notes(agent, number, since)
         if not notes or notes[-1]['state'] == 'working':
             return False
-        found = PR.fullmatch(notes[-1].get('pr', ''))
-        if found:
-            self.prs[found[1]] = number
+        key = self.pr_key(notes[-1].get('pr', ''))
+        if key:
+            self.prs[key] = number
         return True
 
     def restore(self):
@@ -225,9 +353,9 @@ class Session:
             comments = self.thread(n)
             starts = [c for c in comments if first(c).startswith(BUILT)]
             for f in (status.parse(c['body']) for c in comments):
-                found = f and f['agent'] == 'builder' and PR.fullmatch(f.get('pr', ''))
-                if found:
-                    self.prs[found[1]] = n
+                key = self.pr_key(f.get('pr', '')) if f and f['agent'] == 'builder' else None
+                if key:
+                    self.prs[key] = n
             if starts:
                 since = stamp(max(starts, key=lambda c: c['id']).get('created_at'))
                 notes = self.notes('builder', n, since)
@@ -257,9 +385,15 @@ class Session:
         for p in sorted(self.prs):
             if self.state(p) != 'OPEN':
                 continue
-            if not self.rollup or any(c.get('status', 'COMPLETED') != 'COMPLETED'
-                                      or c.get('state') in ('PENDING', 'EXPECTED') for c in self.rollup):
+            if not self.rollup:
                 return True
+            groups = group_checks(self.rollup)
+            if not groups:
+                return True
+            for group in groups.values():
+                latest = latest_check(group)
+                if check_running(latest) if latest is not None else any(check_running(c) for c in group):
+                    return True
         return False
 
     def detached(self, label, name, *args):
@@ -308,7 +442,9 @@ class Session:
         line = r.stdout.strip().split('\n')[0] or r.stderr.strip() or 'host.py exit %d' % r.returncode
         if r.returncode == 1 and line.startswith('stopped (driver start failed)'):
             self.edit(claim, kind % 'driver start failed')
-        elif r.returncode == 1 and line.startswith('refused:'):
+        elif r.returncode == 1 and line.startswith("stopped (driver can't run)"):
+            self.edit(claim, kind % "driver can't run")
+        elif r.returncode == 1 and (line.startswith('refused:') or line.startswith('Roster refused:')):
             self.edit(claim, kind % 'the host refused it')
         return line if line.startswith('stopped') else '#%s did not start: %s' % (number, line)
 
@@ -347,12 +483,21 @@ class Session:
         self.edit(max(records, key=lambda c: c['id'])['id'], 'launch-fleet: start checked, branch %s' % branch)
 
     def built(self, n):
-        harnesses = {f['harness'] for f in (status.parse(c['body']) for c in self.thread(n))
-                     if f and f['agent'] == 'builder'}
-        if len(harnesses) != 1 or next(iter(harnesses)) not in DRIVERS:
+        notes = self.builder_notes(n)
+        harnesses = {note['harness'] for note in notes}
+        roster = self.roster_settings() if any(driver(h) is None for h in harnesses) else None
+        families = set()
+        for note in notes:
+            family = driver(note['harness'])
+            if family:
+                families.add(family)
+                continue
+            matches = {harness for harness, _, _ in self.roster_builder_models(n, note, roster)}
+            families.add(matches.pop() if len(matches) == 1 else None)
+        if len(families) != 1 or None in families:
             raise NeedsYou("#%s's builder family is unknown or conflicting (%s), so its review waits"
                            % (n, ', '.join(sorted(harnesses)) or 'no builder status note'))
-        return DRIVERS[next(iter(harnesses))]
+        return next(iter(families))
 
     def rule(self):
         r = script('ops-starts.py', 'flags', '--repo', self.repo)
@@ -369,45 +514,173 @@ class Session:
             rows[start] = (PROVIDERS.get(found[1]), found[2]) if found else None
         return rows
 
+    def review_choice(self, built):
+        if built in OTHER:
+            return self.rule().get(REVIEWS[built])
+        r = script('ops-starts.py', 'flags', '--repo', self.repo, REVIEWS[built])
+        if r.returncode == 1:
+            return None
+        if r.returncode != 0:
+            raise NeedsYou('the models rule could not be read: %s'
+                           % ((r.stderr.strip().split('\n') or [''])[-1] or 'ops-starts.py exit %d' % r.returncode))
+        found = FLAGS.fullmatch(r.stdout.strip())
+        return (PROVIDERS.get(found[1]), found[2]) if found else None
+
+    def other_family_ok(self, built, harness):
+        return harness == OTHER[built] if built in OTHER else harness in REVIEW_HARNESSES
+
+    def roster_settings(self):
+        try:
+            text = host.setting_text(host.FLEET_SETTINGS)
+            entries = host.roster(text) if text is not None else None
+        except (host.Unreadable, host.Outcome) as e:
+            raise NeedsYou(str(e)) from e
+        return (text, entries) if entries else None
+
+    def roster_assignment(self, roster, number, skill, harness, model, row):
+        if roster is None or row is None:
+            return None, None
+        text, entries = roster
+        try:
+            _, entry, effort = host.roster_start(text, entries, self.repo, number, harness, model, skill, row)
+        except host.Outcome:
+            return None, None
+        return entry, effort
+
+    def roster_note_matches(self, note, entry, effort):
+        if not entry or note['harness'] != entry['note']['harness']:
+            return False
+        default = entry['note']['model']
+        return note['model'] == default or (
+            effort is not None and note['model'] == default[:-len('default effort')] + effort + ' effort')
+
+    def builder_notes(self, n):
+        comments = sorted(self.thread(n), key=lambda c: c['id'])
+        resets = re.compile(r'launch-fleet: (?:start (?:withdrawn|failed|refused|not tried)|archived)(?:$|[ :,])')
+        checked = [comment_order(c)[0] for c in comments if first(c).startswith('launch-fleet: start checked, branch ')]
+        reset_times = [comment_order(c)[1] for c in comments if resets.match(first(c))]
+        pre_branch_resets = [r for r in reset_times if all(precedes(r, branch) for branch in checked)]
+        notes = []
+        for c in comments:
+            f = status.parse(c['body'])
+            if not (f and f['agent'] == 'builder'):
+                continue
+            if (f['state'] != 'done' and not f.get('pr')
+                    and any(precedes(comment_order(c)[1], reset) for reset in pre_branch_resets)):
+                continue
+            notes.append(f)
+        return notes
+
+    def roster_builder_models(self, n, note, roster):
+        if roster is None:
+            return []
+        matches = []
+        for harness, _, model, row in self.identities(roster[0]):
+            if harness is None or row not in WORKERS:
+                continue
+            cli = 'antigravity' if harness == 'gemini' else harness
+            entry, effort = self.roster_assignment(roster, n, 'build-ticket', cli, model, row)
+            if self.roster_note_matches(note, entry, effort):
+                matches.append((harness, model, row))
+        return matches
+
+    def driver_has_own_sandbox(self, host_name):
+        if not (host_name and len(host_name) <= 40 and host.NAME.fullmatch(host_name)):
+            return False
+        try:
+            return 'own-sandbox' in host.can(host_name)
+        except host.Unreadable:
+            return False
+
+    def remote_review_host(self, p, row, roster, picked):
+        if roster is not None:
+            entry, _ = self.roster_assignment(roster, p, 'review-ticket', *row, picked) if row else (None, None)
+            return self.driver_has_own_sandbox(entry['driver']) if entry else False
+        r = script('host.py', 'which')
+        out = r.stdout.strip() if r.returncode == 0 else ''
+        host_name = out[len('host: '):] if out.startswith('host: ') and out != 'host: none' else ''
+        return self.driver_has_own_sandbox(host_name)
+
+    def review_row(self, built, choice):
+        if choice is None or not self.other_family_ok(built, choice[0]):
+            return None
+        r = script('ops-starts.py', 'host', '--repo', self.repo, REVIEWS[built])
+        parts = r.stdout.strip().split(' ', 2)
+        return parts[2] if r.returncode == 0 and len(parts) == 3 and tuple(parts[:2]) == choice else None
+
     def reviewer(self, p, n):
-        built, rows = self.built(n), self.rule()
-        if shutil.which('claude') and shutil.which('codex'):
-            row = rows.get(REVIEWS[built])
+        built = self.built(n)
+        row = self.review_choice(built)
+        roster = self.roster_settings()
+        picked = self.review_row(built, row) if roster is not None else None
+        remote = self.remote_review_host(p, row, roster, picked)
+        local_other = (bool(shutil.which('claude') and shutil.which('codex')) if built in OTHER
+                       else bool(row is not None and row[0] in REVIEW_HARNESSES and shutil.which(row[0])))
+        if remote or local_other:
             if row is None:
                 raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
                                % (p, REVIEWS[built]))
-            if row[0] != OTHER[built]:
-                raise NeedsYou('the review of #%s waits: the models rule names no %s reviewer' % (p, OTHER[built]))
-            if not self.rostered():
+            if not self.other_family_ok(built, row[0]):
+                want = OTHER[built] if built in OTHER else 'other-family'
+                raise NeedsYou('the review of #%s waits: the models rule names no %s reviewer' % (p, want))
+            if roster is None:
                 return row[0], row[1], 'other-family', []
-            r = script('ops-starts.py', 'host', '--repo', self.repo, REVIEWS[built])
-            picked = r.stdout.strip().split(' ', 2)
-            if r.returncode or len(picked) != 3 or tuple(picked[:2]) != row:
+            if picked is None:
                 raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
                                % (p, row[0]))
-            return row[0], row[1], 'other-family', ['--row', picked[2]]
+            return row[0], row[1], 'other-family', ['--row', picked]
+        if built not in OTHER:
+            if row is None:
+                raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
+                               % (p, REVIEWS[built]))
+            raise NeedsYou("#%s's reviewer harness %s is not installed, so its review waits"
+                           % (n, row[0] or 'other-family'))
         if not shutil.which(built):
             raise NeedsYou("#%s's builder harness %s is not installed, so its review waits" % (n, built))
-        recorded = [f['model'] for f in (status.parse(c['body']) for c in self.thread(n))
-                    if f and f['agent'] == 'builder']
-        matched = [(cli, row) for harness, names, cli, row in self.identities()
-                   if harness == built and recorded[-1:] and recorded[-1] in names]
+        model, picked = self.builder_model(p, n, built, roster)
+        return built, model, 'same-family', ['--row', picked] if picked else []
+
+    def builder_model(self, p, n, built, roster):
+        notes = self.builder_notes(n)
+        note = notes[-1] if notes else {'harness': '', 'model': '(none)'}
+        recorded = note['model']
+        if driver(note['harness']):
+            matched = [(cli, row) for harness, names, cli, row in self.identities()
+                       if harness == built and recorded in names]
+        else:
+            matched = [(cli, row) for harness, cli, row in self.roster_builder_models(n, note, roster)
+                       if harness == built]
         models = {cli for cli, _ in matched}
         if len(models) != 1:
             raise NeedsYou("the review of #%s waits: the builder's recorded model %s is %s a %s model in the "
-                           "models rule" % (p, (recorded or ['(none)'])[-1], 'not' if not models else 'more than',
-                                            built))
-        if not self.rostered():
-            return built, models.pop(), 'same-family', []
+                           "models rule" % (p, recorded, 'not' if not models else 'more than', built))
+        if roster is None:
+            return models.pop(), None
         rows = [row for _, row in matched if row in WORKERS]
         if not rows:
             raise NeedsYou("the review of #%s waits: the builder's recorded model %s is on no builder, fixer or "
-                           "reviewer row of the Models table" % (p, recorded[-1]))
-        return built, models.pop(), 'same-family', ['--row', rows[0]]
+                           "reviewer row of the Models table" % (p, recorded))
+        return models.pop(), rows[0]
 
-    def identities(self):
+    def reviewer_note_matches(self, p, n, note, built, selected, same):
+        if driver(note['harness']) is not None:
+            return driver(note['harness']) == selected
+        roster = self.roster_settings()
+        if roster is None:
+            return False
+        if same:
+            model, row = self.builder_model(p, n, built, roster)
+        else:
+            choice = self.review_choice(built)
+            if not choice or choice[0] != selected:
+                return False
+            model, row = choice[1], self.review_row(built, choice)
+        entry, effort = self.roster_assignment(roster, p, 'review-ticket', selected, model, row)
+        return self.roster_note_matches(note, entry, effort)
+
+    def identities(self, text=None):
         found, section, setting = [], None, {}
-        for row in self.fleet().splitlines() + ['## end']:
+        for row in (self.fleet() if text is None else text).splitlines() + ['## end']:
             if row.startswith('## '):
                 if {'Harness', 'Model', 'Effort'} <= set(setting):
                     harness, model, effort = (setting[k] for k in ('Harness', 'Model', 'Effort'))
@@ -476,7 +749,12 @@ class Session:
         if finished and not todo:
             raise Done(finished[0])
         for line in todo:
-            if not (START.match(line) or CHECKED.fullmatch(line) or REVIEW.fullmatch(line) or MERGE.fullmatch(line)):
+            review = REVIEW.fullmatch(line)
+            recheck = RECHECK.fullmatch(line)
+            if not (START.match(line) or CHECKED.fullmatch(line)
+                    or (review and self.valid_repo(review[1]))
+                    or (recheck and self.valid_repo(recheck[1]))
+                    or MERGE.fullmatch(line)):
                 raise NeedsYou(line)
             if line in self.acted:
                 raise NeedsYou('still due after this session did it: %s' % line)
@@ -499,14 +777,36 @@ class Session:
         if ready[room:]:
             did.append('%s wait%s for the cap (%d)' % (', '.join('#' + n for n in ready[room:]),
                                                        's' if len(ready) - room == 1 else '', self.a.max))
+        stops = []
+        for line in todo:
+            if RECHECK.fullmatch(line) and line not in stops:
+                stops.append(line)
         for line in todo:
             review = REVIEW.fullmatch(line)
-            if review and self.review(*review.groups()):
-                self.acted.add(line)
-                did.append('review of #%s started' % review[1])
-                acted = True
+            if not review:
+                continue
+            pr_repo, p, n, head = review.groups()
+            cross = bool(pr_repo and pr_repo.lower() != self.repo.lower())
+            try:
+                if cross:
+                    raise NeedsYou('the review of %s#%s waits: the fleet run map only supports %s'
+                                   % (pr_repo, p, self.repo))
+                if self.review(p, n, head):
+                    self.acted.add(line)
+                    did.append('review of #%s started' % p)
+                    acted = True
+            except NeedsYou as e:
+                if str(e) not in stops:
+                    stops.append(str(e))
         merges = [MERGE.fullmatch(line) for line in todo if MERGE.fullmatch(line)]
-        return self.merge(merges, did) or acted
+        try:
+            acted = self.merge(merges, did) or acted
+        except NeedsYou as e:
+            if str(e) not in stops:
+                stops.append(str(e))
+        if stops:
+            raise NeedsYou('; '.join(stops))
+        return acted
 
     def checks(self):
         text = self.fleet()
@@ -525,15 +825,12 @@ class Session:
     def green(self, p, checks):
         if self.state(p) != 'OPEN':
             return False
-        seen = {}
-        for c in self.rollup:
-            name = c.get('name') or c.get('context')
-            done = c.get('conclusion') if 'conclusion' in c else c.get('state')
-            if c.get('status', 'COMPLETED') == 'COMPLETED' and done in GREEN:
-                seen.setdefault(name, True)
-            else:
-                seen[name] = False
-        return all(seen.get(name) for name in checks)
+        groups = group_checks(self.rollup)
+        for name in checks:
+            latest = latest_check(groups.get(name, []))
+            if latest is None or not check_green(latest):
+                return False
+        return True
 
     def approval(self, p, n, head):
         comments = sorted(self.thread(p), key=lambda c: c['id'])
@@ -565,7 +862,17 @@ class Session:
         else:
             same = False
         built = self.built(n)
-        selected = built if same else OTHER[built]
+        if same:
+            if built not in OTHER:
+                return 'block', 'same-family review is not supported for %s-built pull requests' % built
+            selected = built
+        elif built in OTHER:
+            selected = OTHER[built]
+        else:
+            row = self.review_choice(built)
+            if not (row and row[0] in REVIEW_HARNESSES):
+                return 'block', 'the models rule names no other-family reviewer for %s-built pull requests' % built
+            selected = row[0]
         url = 'https://github.com/%s/pull/%s' % (self.repo, p)
         reviewers = [(c, f) for c in self.thread(n) for f in [status.parse(c['body'])]
                      if f and f['agent'] == 'reviewer']
@@ -580,7 +887,7 @@ class Session:
             return 'block', ("%d reviewer notes were posted on #%s since its reviewer started, so its selected "
                              "reviewer can't be told apart" % (len(notes), n))
         pr_url = notes[0][1].get('pr', '').lower() if notes else ''
-        harness_ok = bool(notes) and DRIVERS.get(notes[0][1]['harness']) == selected
+        harness_ok = bool(notes) and self.reviewer_note_matches(p, n, notes[0][1], built, selected, same)
         if harness_ok and (not pr_url or pr_url == url.lower()):
             if notes[0][1]['state'] == 'working':
                 return 'wait', stamp(started[-1].get('created_at')), notes[0][0]['id']
@@ -778,10 +1085,16 @@ class Session:
 
     def ready(self, p):
         state, rollup = self.ci[p]
-        return state == 'OPEN' and bool(rollup) and all(
-            c.get('status', 'COMPLETED') == 'COMPLETED' and
-            (c.get('conclusion') if 'conclusion' in c else c.get('state')) in GREEN
-            for c in map(json.loads, rollup))
+        if state != 'OPEN' or not rollup:
+            return False
+        groups = group_checks([json.loads(c) for c in rollup])
+        if not groups:
+            return False
+        for group in groups.values():
+            latest = latest_check(group)
+            if latest is None or not check_green(latest):
+                return False
+        return True
 
     def wait(self):
         while time.monotonic() - self.moved < self.a.idle:

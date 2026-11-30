@@ -167,7 +167,7 @@ def parse(text):
 
 def open_blockers(report):
     return [f["id"] for f in report["findings"] if f["grade"] == "blocking" and not f["logged"]
-            and (f["new"] or (f["status"] or "").startswith(OPEN))]
+            and (f["new"] or f["status"] is None or (f["status"] or "").startswith(OPEN))]
 
 
 def rulings_lines(text):
@@ -343,13 +343,33 @@ def pull_snapshot(repo, number, assigned, ticket):
     return pr, ticket
 
 
+def check_runs(repo, head):
+    url = f"repos/{repo}/commits/{head}/check-runs?per_page=100"
+    code, value = gh("--paginate", "--slurp", url)
+    if code or not isinstance(value, list) or not value or not all(
+        isinstance(page, dict) and isinstance(page.get("check_runs"), list) for page in value
+    ):
+        raise Refusal(f"cannot read {url.split('?')[0]}")
+    return [run for page in value for run in page["check_runs"]]
+
+
 def require_green(repo, head, names):
-    runs = get(f"repos/{repo}/commits/{head}/check-runs?per_page=100").get("check_runs", [])
+    runs = check_runs(repo, head)
+    statuses = None
     bad = []
     for name in names:
         mine = [x for x in runs if x.get("name") == name]
         latest = max(mine, key=lambda x: (x.get("started_at") or "", x.get("id") or 0), default=None)
-        if not latest or (latest.get("status"), latest.get("conclusion")) != ("completed", "success"):
+        if latest:
+            if (latest.get("status"), latest.get("conclusion")) != ("completed", "success"):
+                bad.append(name)
+            continue
+        if statuses is None:
+            statuses = pages(f"repos/{repo}/commits/{head}/statuses?per_page=100")
+        mine_s = [x for x in statuses if x.get("context") == name]
+        latest_s = max(mine_s, key=lambda x: (x.get("updated_at") or x.get("created_at") or "", x.get("id") or 0),
+                       default=None)
+        if not latest_s or latest_s.get("state") != "success":
             bad.append(name)
     if bad:
         raise Stop(f"stop: {', '.join(bad)} is not green at {head}")
@@ -636,25 +656,77 @@ def follow_up(a):
         body = head + f"{finding} Found in pull request {a.pr} at {a.head}; it is polish and did not block the merge.\n"
     if PRIVATE.search(title + body):
         raise Refusal("private material: a token or thread id")
-    url = f"repos/{repo}/issues?state=all&per_page=100&labels={quote(found[0], safe='')}"
+    url = f"repos/{repo}/issues?state=all&per_page=100"
+    labeled_url = f"{url}&labels={quote(found[0], safe='')}"
+    recent_url = f"{url}&sort=created&direction=desc"
+    labeled_recent_url = f"{labeled_url}&sort=created&direction=desc"
+    needles = ([title, f"(follow-up for #{a.ticket}, {a.id})"]
+               if a.logged else [f"(polish for #{a.ticket}, {a.id})"])
 
-    def existing():
-        for issue in pages(url):
-            issue_title = issue.get("title")
-            if issue_title == title and (not a.logged or same(issue, body)):
-                return issue
-            if legacy_title and issue_title == legacy_title:
+    def matches(issue):
+        if (not isinstance(issue, dict) or "pull_request" in issue
+                or type(issue.get("number")) is not int or issue["number"] <= 0):
+            return False
+        issue_title = issue.get("title")
+        if issue_title == title and (not a.logged or same(issue, body)):
+            return True
+        return bool(legacy_title and issue_title == legacy_title)
+
+    def search_existing():
+        for needle in needles:
+            q = f'repo:{repo} is:issue "{needle}" in:title'
+            code, res = gh(f"search/issues?q={quote(q, safe='')}&per_page=100")
+            if (code != 0 or not isinstance(res, dict) or res.get("incomplete_results") is not False
+                    or not isinstance(res.get("items"), list)
+                    or not isinstance(res.get("total_count"), int)
+                    or res["total_count"] > len(res["items"])):
+                return None, False
+            for issue in res["items"]:
+                if matches(issue):
+                    return issue, True
+        return None, True
+
+    def existing(*, recovering=False):
+        first_url = labeled_recent_url if recovering else recent_url
+        page_url = labeled_url if recovering else url
+        code, recent = gh(first_url)
+        if code == 0 and isinstance(recent, list):
+            for issue in recent:
+                if matches(issue):
+                    return issue
+            found_issue, complete = search_existing()
+            if found_issue is not None or (complete and not recovering):
+                return found_issue
+        for issue in pages(page_url):
+            if matches(issue):
                 return issue
         return None
+
     if issue := existing():
         return f"already filed #{issue['number']}"
-    paced(f"{repo}'s issues", "--method", "POST", f"repos/{repo}/issues", "-f", f"title={title}", "-f", f"body={body}",
-          "-f", f"labels[]={found[0]}")
+    raw = paced(f"{repo}'s issues", "--method", "POST", f"repos/{repo}/issues", "-f", f"title={title}",
+                "-f", f"body={body}", "-f", f"labels[]={found[0]}")
+    try:
+        made = json.loads(raw) if isinstance(raw, str) and raw.strip() else None
+    except ValueError:
+        made = None
+    created = made.get("number") if isinstance(made, dict) else None
     for delay in (0, 1, 2):
         if delay:
             time.sleep(delay)
-        if issue := existing():
-            return f"filed #{issue['number']}"
+        if type(created) is int and created > 0:
+            code, back = gh(f"repos/{repo}/issues/{created}")
+            if (code == 0 and isinstance(back, dict) and type(back.get("number")) is int
+                    and back["number"] == created and back.get("title") == title
+                    and isinstance(back.get("body"), str) and same(back, body)):
+                return f"filed #{created}"
+        else:
+            try:
+                issue = existing(recovering=True)
+            except Refusal:
+                continue
+            if issue is not None:
+                return f"filed #{issue['number']}"
     raise Stop("unknown: not found on read-back; list the issues before filing again")
 
 

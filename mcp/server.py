@@ -21,6 +21,8 @@ KNOWN_METHODS = frozenset({
     "resources/read",
 })
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "mcp"))
+from fetch import FetchError, fetch_checkout
 
 
 class StartupError(Exception):
@@ -199,11 +201,15 @@ def apply_filter(inventory, skill_filter):
     return Inventory(skills_root=inventory.skills_root, skills=skills, resources=resources)
 
 
-def resolve_source(from_arg):
-    if from_arg is None:
+def resolve_source(from_arg, tree=None):
+    if isinstance(from_arg, str) and from_arg.startswith("github:"):
+        root = fetch_checkout(from_arg, tree)
+    elif tree is not None:
+        raise StartupError("invalid-source")
+    elif from_arg is None:
         root = REPO_ROOT
     else:
-        if not isinstance(from_arg, str) or not from_arg or from_arg.startswith("github:"):
+        if not isinstance(from_arg, str) or not from_arg:
             raise StartupError("invalid-source", "expected a local checkout folder")
         root = Path(from_arg)
     if not root.exists() or not root.is_dir():
@@ -440,32 +446,28 @@ def serve(inventory, stdin, stdout):
 
 
 def parse_args(argv):
-    from_arg = None
+    options = {}
     idx = 0
     while idx < len(argv):
-        token = argv[idx]
-        if token == "--from":
-            if idx + 1 >= len(argv) or from_arg is not None:
-                raise StartupError("invalid-source", "usage: server.py [--from <folder>]")
-            from_arg = argv[idx + 1]
-            idx += 2
-        elif token.startswith("--from="):
-            if from_arg is not None:
-                raise StartupError("invalid-source", "usage: server.py [--from <folder>]")
-            from_arg = token.split("=", 1)[1]
+        name, equals, value = argv[idx].partition("=")
+        if name not in ("--from", "--tree") or name in options:
+            raise StartupError("invalid-source", "unknown or duplicate argument")
+        if not equals:
             idx += 1
-        else:
-            raise StartupError("invalid-source", "unknown argument")
-    return from_arg
+            if idx == len(argv):
+                raise StartupError("invalid-source", "missing argument value")
+            value = argv[idx]
+        options[name] = value
+        idx += 1
+    return options.get("--from"), options.get("--tree")
 
 
 def main(argv=None, skill_filter=None):
     args = sys.argv[1:] if argv is None else list(argv)
     try:
-        from_arg = parse_args(args)
-        checkout_root = resolve_source(from_arg)
+        checkout_root = resolve_source(*parse_args(args))
         inventory = load_inventory(checkout_root, skill_filter=skill_filter)
-    except StartupError as exc:
+    except (StartupError, FetchError) as exc:
         sys.stderr.write(f"wizskills-mcp: {exc.reason}\n")
         sys.stderr.flush()
         return 2

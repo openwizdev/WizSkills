@@ -316,7 +316,7 @@ class SkillsMcpServerTest(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertEqual(res.stdout, "")
-            self.assertIn("invalid-source", res.stderr)
+            self.assertIn("missing-tree", res.stderr)
 
             checkout = Path(tmp) / "checkout"
             fixture = json.loads(PROTOCOL_FIXTURE.read_text(encoding="utf-8"))

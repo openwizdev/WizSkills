@@ -16,7 +16,12 @@ python3 -I mcp/server.py [--from <folder>]
 
 - `--from <folder>`: local WizSkills checkout to serve (defaults to the checkout containing `mcp/server.py`).
 - **Role scopes (`--role <role>`, `--roles <file>`):** `--role builder` serves only the builder's prompts and resources. Without `--role`, the whole inventory is served. With a role, the server uses the file passed to `--roles`, otherwise `.openwiz/skills-roles.json` in the working directory if present, otherwise [the default role scopes](roles.v1.json). Run the server from the project root to use the project file, even if `--from` points to a separate WizSkills checkout. The [roles schema](../contracts/skills-mcp.v1.schema.json) defines the file. An unavailable or invalid chosen file refuses startup instead of falling back.
-- **Pinned GitHub source (`--from github:<owner>/<repo>@<commit> --tree <tree>`):** planned in [openwizdev/OpenWiz#3777](https://github.com/openwizdev/OpenWiz/issues/3777) (MP4) to load and verify a pinned commit through `gh`.
+
+### Pinned GitHub source
+
+Copy the full lowercase commit and tree IDs from the `commit` and `tree` fields of the OpenWiz release's `wizskills.lock`. Use the pins with `python3 -I mcp/server.py --from github:openwizdev/WizSkills@<commit> --tree <tree>`. The server fetches the commit through your signed-in `gh` and verifies the entire unpacked Git tree before serving skills. A branch, tag, short SHA or tree mismatch refuses startup.
+
+The server stores a verified checkout at `$XDG_CACHE_HOME/openwiz/skills-mcp/<commit>/`, using `~/.cache` when `XDG_CACHE_HOME` is unset. A restart verifies the cache again without fetching. It refuses a cached tree mismatch and preserves that directory.
 
 ## Add to an MCP client
 

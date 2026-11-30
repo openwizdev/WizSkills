@@ -24,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(REPO_ROOT / "mcp"))
+from fetch import FetchError, fetch_checkout
 from roles import RolesError, role_filter
 
 
@@ -203,11 +204,15 @@ def apply_filter(inventory, skill_filter):
     return Inventory(skills_root=inventory.skills_root, skills=skills, resources=resources)
 
 
-def resolve_source(from_arg):
-    if from_arg is None:
+def resolve_source(from_arg, tree=None):
+    if isinstance(from_arg, str) and from_arg.startswith("github:"):
+        root = fetch_checkout(from_arg, tree)
+    elif tree is not None:
+        raise StartupError("invalid-source")
+    elif from_arg is None:
         root = REPO_ROOT
     else:
-        if not isinstance(from_arg, str) or not from_arg or from_arg.startswith("github:"):
+        if not isinstance(from_arg, str) or not from_arg:
             raise StartupError("invalid-source", "expected a local checkout folder")
         root = Path(from_arg)
     if not root.exists() or not root.is_dir():
@@ -445,6 +450,7 @@ def serve(inventory, stdin, stdout):
 
 def parse_args(argv):
     from_arg = None
+    tree = None
     role_args = {}
     idx = 0
     while idx < len(argv):
@@ -459,6 +465,16 @@ def parse_args(argv):
                 raise StartupError("invalid-source", "usage: server.py [--from <folder>]")
             from_arg = token.split("=", 1)[1]
             idx += 1
+        elif token == "--tree" or token.startswith("--tree="):
+            if tree is not None:
+                raise StartupError("invalid-tree")
+            _, inline, tree = token.partition("=")
+            if not inline:
+                idx += 1
+                if idx >= len(argv) or argv[idx].startswith("--"):
+                    raise StartupError("invalid-tree")
+                tree = argv[idx]
+            idx += 1
         else:
             option, inline, value = token.partition("=")
             if option not in ("--role", "--roles"):
@@ -471,18 +487,18 @@ def parse_args(argv):
                 value = argv[idx]
             role_args[option] = value
             idx += 1
-    return from_arg, role_args.get("--role"), role_args.get("--roles")
+    return from_arg, tree, role_args.get("--role"), role_args.get("--roles")
 
 
 def main(argv=None, skill_filter=None):
     args = sys.argv[1:] if argv is None else list(argv)
     try:
-        from_arg, role, roles_file = parse_args(args)
-        checkout_root = resolve_source(from_arg)
+        from_arg, tree, role, roles_file = parse_args(args)
+        checkout_root = resolve_source(from_arg, tree)
         scope = role_filter(role, roles_file) if role is not None else None
         inventory = load_inventory(checkout_root, skill_filter=scope)
         inventory = apply_filter(inventory, skill_filter)
-    except (StartupError, RolesError) as exc:
+    except (StartupError, FetchError, RolesError) as exc:
         reason = exc.reason if isinstance(exc, StartupError) else str(exc)
         sys.stderr.write(f"wizskills-mcp: {reason}\n")
         sys.stderr.flush()

@@ -82,6 +82,12 @@ class SkillsMcpRolesTest(unittest.TestCase):
                         self.assertEqual(replies["prompts/get"]["error"]["code"], hidden["promptCode"])
                         self.assertEqual(replies["resources/read"]["error"]["code"], hidden["resourceCode"])
 
+    def test_orchestrator_and_reviewer_list_their_scoped_inventory(self):
+        self.roles.write_text(json.dumps(FIXTURE["files"]["all-roles"]), encoding="utf-8")
+        for role, skills in (("orchestrator", ["syn-alpha", "syn-beta"]), ("reviewer", ["syn-beta"])):
+            with self.subTest(role=role):
+                self.assert_scope(self.run_server(["--role", role, "--roles", str(self.roles)]), skills)
+
     def test_default_builder_lists_only_its_skills(self):
         replies = self.replies(self.run_server(["--role", "builder"], checkout=ROOT))
         self.assertEqual([row["name"] for row in replies["prompts/list"]["result"]["prompts"]],

@@ -15,7 +15,7 @@ python3 -I mcp/server.py [--from <folder>]
 ```
 
 - `--from <folder>`: local WizSkills checkout to serve (defaults to the checkout containing `mcp/server.py`).
-- **Role scopes (`--role <role>`, `--roles <file>`):** planned in [openwizdev/OpenWiz#3776](https://github.com/openwizdev/OpenWiz/issues/3776) (MP3) to serve only one role's skills from `openwiz.skills-roles.v1`.
+- **Role scopes (`--role <role>`, `--roles <file>`):** `--role builder` serves only the builder's prompts and resources. Without `--role`, the whole inventory is served. With a role, the server uses the file passed to `--roles`, otherwise `.openwiz/skills-roles.json` in the working directory if present, otherwise [the default role scopes](roles.v1.json). Run the server from the project root to use the project file, even if `--from` points to a separate WizSkills checkout. The [roles schema](../contracts/skills-mcp.v1.schema.json) defines the file. An unavailable or invalid chosen file refuses startup instead of falling back.
 - **Pinned GitHub source (`--from github:<owner>/<repo>@<commit> --tree <tree>`):** planned in [openwizdev/OpenWiz#3777](https://github.com/openwizdev/OpenWiz/issues/3777) (MP4) to load and verify a pinned commit through `gh`.
 
 ## Add to an MCP client

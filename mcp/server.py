@@ -22,6 +22,10 @@ KNOWN_METHODS = frozenset({
 })
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(REPO_ROOT / "mcp"))
+from roles import RolesError, role_filter
+
 
 class StartupError(Exception):
     def __init__(self, reason, detail=""):
@@ -441,6 +445,7 @@ def serve(inventory, stdin, stdout):
 
 def parse_args(argv):
     from_arg = None
+    role_args = {}
     idx = 0
     while idx < len(argv):
         token = argv[idx]
@@ -455,18 +460,31 @@ def parse_args(argv):
             from_arg = token.split("=", 1)[1]
             idx += 1
         else:
-            raise StartupError("invalid-source", "unknown argument")
-    return from_arg
+            option, inline, value = token.partition("=")
+            if option not in ("--role", "--roles"):
+                raise StartupError("invalid-source", "unknown argument")
+            reason = "unknown-role" if option == "--role" else "invalid-roles"
+            if option in role_args or (not inline and (idx + 1 >= len(argv) or argv[idx + 1].startswith("--"))):
+                raise StartupError(reason)
+            if not inline:
+                idx += 1
+                value = argv[idx]
+            role_args[option] = value
+            idx += 1
+    return from_arg, role_args.get("--role"), role_args.get("--roles")
 
 
 def main(argv=None, skill_filter=None):
     args = sys.argv[1:] if argv is None else list(argv)
     try:
-        from_arg = parse_args(args)
+        from_arg, role, roles_file = parse_args(args)
         checkout_root = resolve_source(from_arg)
-        inventory = load_inventory(checkout_root, skill_filter=skill_filter)
-    except StartupError as exc:
-        sys.stderr.write(f"wizskills-mcp: {exc.reason}\n")
+        scope = role_filter(role, roles_file) if role is not None else None
+        inventory = load_inventory(checkout_root, skill_filter=scope)
+        inventory = apply_filter(inventory, skill_filter)
+    except (StartupError, RolesError) as exc:
+        reason = exc.reason if isinstance(exc, StartupError) else str(exc)
+        sys.stderr.write(f"wizskills-mcp: {reason}\n")
         sys.stderr.flush()
         return 2
     return serve(inventory, sys.stdin.buffer, sys.stdout.buffer)

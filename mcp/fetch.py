@@ -16,9 +16,7 @@ OID = re.compile(r'[0-9a-f]{40}')
 
 
 class FetchError(Exception):
-    @property
-    def reason(self):
-        return str(self)
+    pass
 
 
 def tree_object(kind, size):

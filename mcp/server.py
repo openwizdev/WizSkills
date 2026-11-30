@@ -21,8 +21,11 @@ KNOWN_METHODS = frozenset({
     "resources/read",
 })
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(REPO_ROOT / "mcp"))
 from fetch import FetchError, fetch_checkout
+from roles import RolesError, role_filter
 
 
 class StartupError(Exception):
@@ -446,29 +449,58 @@ def serve(inventory, stdin, stdout):
 
 
 def parse_args(argv):
-    options = {}
+    from_arg = None
+    tree = None
+    role_args = {}
     idx = 0
     while idx < len(argv):
-        name, equals, value = argv[idx].partition("=")
-        if name not in ("--from", "--tree") or name in options:
-            raise StartupError("invalid-source", "unknown or duplicate argument")
-        if not equals:
+        token = argv[idx]
+        if token == "--from":
+            if idx + 1 >= len(argv) or from_arg is not None:
+                raise StartupError("invalid-source", "usage: server.py [--from <folder>]")
+            from_arg = argv[idx + 1]
+            idx += 2
+        elif token.startswith("--from="):
+            if from_arg is not None:
+                raise StartupError("invalid-source", "usage: server.py [--from <folder>]")
+            from_arg = token.split("=", 1)[1]
             idx += 1
-            if idx == len(argv):
-                raise StartupError("invalid-source", "missing argument value")
-            value = argv[idx]
-        options[name] = value
-        idx += 1
-    return options.get("--from"), options.get("--tree")
+        elif token == "--tree" or token.startswith("--tree="):
+            if tree is not None:
+                raise StartupError("invalid-tree")
+            _, inline, tree = token.partition("=")
+            if not inline:
+                idx += 1
+                if idx >= len(argv) or argv[idx].startswith("--"):
+                    raise StartupError("invalid-tree")
+                tree = argv[idx]
+            idx += 1
+        else:
+            option, inline, value = token.partition("=")
+            if option not in ("--role", "--roles"):
+                raise StartupError("invalid-source", "unknown argument")
+            reason = "unknown-role" if option == "--role" else "invalid-roles"
+            if option in role_args or (not inline and (idx + 1 >= len(argv) or argv[idx + 1].startswith("--"))):
+                raise StartupError(reason)
+            if not inline:
+                idx += 1
+                value = argv[idx]
+            role_args[option] = value
+            idx += 1
+    return from_arg, tree, role_args.get("--role"), role_args.get("--roles")
 
 
 def main(argv=None, skill_filter=None):
     args = sys.argv[1:] if argv is None else list(argv)
     try:
-        checkout_root = resolve_source(*parse_args(args))
-        inventory = load_inventory(checkout_root, skill_filter=skill_filter)
-    except (StartupError, FetchError) as exc:
-        sys.stderr.write(f"wizskills-mcp: {exc.reason}\n")
+        from_arg, tree, role, roles_file = parse_args(args)
+        checkout_root = resolve_source(from_arg, tree)
+        scope = role_filter(role, roles_file) if role is not None else None
+        inventory = load_inventory(checkout_root, skill_filter=scope)
+        inventory = apply_filter(inventory, skill_filter)
+    except (StartupError, FetchError, RolesError) as exc:
+        reason = exc.reason if isinstance(exc, StartupError) else str(exc)
+        sys.stderr.write(f"wizskills-mcp: {reason}\n")
         sys.stderr.flush()
         return 2
     return serve(inventory, sys.stdin.buffer, sys.stdout.buffer)

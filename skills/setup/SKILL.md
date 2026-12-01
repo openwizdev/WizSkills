@@ -1,7 +1,7 @@
 ---
 name: setup
 description: Configure a project for fleets, including its tracker, labels, glossary and defaults. Use when project settings are missing or need updating.
-version: 0.4.0
+version: 0.5.0
 ---
 
 # Setup

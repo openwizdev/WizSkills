@@ -44,6 +44,24 @@ class Channel(unittest.TestCase):
         result = self.run_py("role-call")
         self.assertEqual((result.returncode, bool(result.stdout), result.stderr), (0, False, ""))
 
+    def test_disabled_project_config_emits_no_slack_request(self):
+        self.config.write_bytes(CHANNEL.read_bytes())
+        result = self.run_py("role-call")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def test_duplicate_destination_refuses_the_whole_config(self):
+        ambiguous = json.dumps(CONFIG).replace("{", '{"channel_id":"C0000000003",', 1)
+        self.config.write_text(ambiguous, encoding="utf-8")
+        result = self.run_py("role-call")
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (1, "", "channel: config has repeated keys\n"))
+        self.assertEqual(self.config.read_text(encoding="utf-8"), ambiguous)
+
+    def test_missing_explicit_settings_cannot_fall_back_to_project_settings(self):
+        result = self.run_py("role-call", config=self.root / "missing.json")
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (1, "", "channel: config is unreadable\n"))
+
     def test_existing_settings_survive_an_incomplete_read_and_retry(self):
         before = self.config.read_bytes()
         first = self.run_py("role-call")

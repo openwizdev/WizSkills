@@ -1,5 +1,5 @@
 ---
-"triage": patch
+"triage": major
 ---
 
-Triage's verify accepts the earlier six-field brief again, and still checks that the ready label is newer than the last edit when those times are sent.
+Triage's `feedback.py verify` input now requires `last_edited_at` and `ready_labelled` to verify who added the ready label and whether it followed the brief's last edit.

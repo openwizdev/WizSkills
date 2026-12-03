@@ -63,10 +63,13 @@ class HomeTest(unittest.TestCase):
             SETTINGS: [0, self.settings],
         }
 
-    def run_home(self, action="boot", *, now="2030-01-02T02:30:01Z", tasks=None):
+    def run_home(self, action="boot", *, now="2030-01-02T02:30:01Z", tasks=None, current="same"):
         args = [sys.executable, "-I", str(SCRIPT), action, "--handoff", str(self.handoff)]
         if action == "boot":
             args.extend(["--now", now])
+            current = self.role if current == "same" else current
+            if current is not None:
+                args.extend(f"--current-{key}={value}" for key, value in current.items())
         if tasks is not None:
             args.append("--tasks-stdin")
         return subprocess.run(
@@ -112,6 +115,17 @@ class HomeTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["loops.json"])
         before = self.snapshot()
         self.assert_ok(self.run_home(), "Handoff read; 0 loops.")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_model_mismatch_warns_on_the_boot_line_and_keeps_state(self):
+        self.assert_ok(self.run_home(), "Handoff read; 0 loops.")
+        before = self.snapshot()
+        self.assert_ok(
+            self.run_home(current=dict(self.role, model="synthetic/model", effort="high")),
+            "Handoff read; 0 loops. Current model and effort differ; next session uses OpenWiz Settings.",
+        )
+        self.assert_ok(self.run_home(current=None),
+                       "Handoff read; 0 loops. Current session selection unverified.")
         self.assertEqual(self.snapshot(), before)
 
     def test_machine_guards_stop_before_writing(self):

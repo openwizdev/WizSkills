@@ -2,9 +2,12 @@ import argparse
 import binascii
 from contextlib import redirect_stdout
 from datetime import datetime
+import fcntl
 from io import StringIO
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -40,8 +43,10 @@ def validate(card, context, payload, question):
                 and isinstance(option["text"], str) and option["text"]
                 and option["recommended"] is (index == 0), "invalid picker option")
         ids.append(option["id"])
-    require(payload.isascii() and not any(byte < 32 or byte == 127 for byte in payload),
+    require(payload.isascii() and not any(byte < 32 for byte in payload),
             "picker answer must fit on one ASCII line")
+    require(not any(found[1] for found in re.finditer(rb'"(?:[^"\\]|\\.)*"|( )', payload)),
+            "picker answer must be compact JSON")
     answer = records.decode(payload)
     require(isinstance(answer, dict) and ANSWER <= answer.keys() <= ANSWER | {"notes", "other"}
             and answer["schema"] == SCHEMA and answer["kind"] == "answer"
@@ -72,9 +77,58 @@ def match(grill, card, message):
     require(context["request_kind"] == records.ROUND, "expected a grill round")
     current, wording = grill.proposal(context["request_id"])
     require(current["risk"] == "ordinary", "use the manual confirmation flow for this round")
+    require(f'**Picker answer {context["question_id"]}:**' not in wording,
+            "reconcile the existing picker reply before retrying")
     question = next(item for item in current["questions"] if item["id"] == context["question_id"])
     validate(card, context, payload, question)
     return context, current, wording, payload
+
+
+def replacement(grill, context, record, wording, payload):
+    question = context["question_id"]
+    settled = set(records.saved_answers(wording, record["questions"])) | {question}
+    ids = [item["id"] for item in record["questions"]]
+    closed = ", ".join(item for item in ids if item in settled)
+    pending = ", ".join(item for item in ids if item not in settled) or "none"
+    reply = f"**Picker answer {question}:**\n> {payload.decode('ascii')}\n\nSettled: {closed}. Open: {pending}.\n"
+    start = re.search(rf"^## Round {context['round']}$", grill.source, re.M).end()
+    following = re.search(r"^## ", grill.source[start:], re.M)
+    end = start + following.start() if following else len(grill.source)
+    prefix = grill.source[:end]
+    padding = "" if prefix.endswith("\n\n") else "\n" if prefix.endswith("\n") else "\n\n"
+    return (prefix + padding + reply + ("\n" if following else "") + grill.source[end:]).encode()
+
+
+def save(grill, context, record, wording, payload):
+    root = Path(records.run(["git", "rev-parse", "--show-toplevel"]).decode().rstrip("\n")).resolve()
+    target = root / grill.file
+    git_dir = Path(records.run(["git", "rev-parse", "--absolute-git-dir"]).decode().rstrip("\n"))
+    original, updated = grill.source.encode(), replacement(grill, context, record, wording, payload)
+    with (git_dir / "grill-picker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        require(target.resolve(strict=True) == target and stat.S_ISREG(target.lstat().st_mode),
+                "expected a regular grill file in the private checkout")
+        before = target.read_bytes()
+        require(before in (original, updated), "local grill differs from the verified saved source")
+        saved = grill.comment(context["comment_id"])[3]
+        require(saved["fingerprint"] == record["fingerprint"] and saved["status"] == "open"
+                and context["question_id"] not in saved["answered"], "request changed before saving")
+        grill.verify_current(saved, context["comment_id"])
+        grill.check_head()
+        if before != updated:
+            fd, temp = tempfile.mkstemp(dir=target.parent, prefix=".grill-picker-")
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(updated)
+                    stream.flush()
+                    os.fchmod(stream.fileno(), stat.S_IMODE(target.stat().st_mode))
+                    os.fsync(stream.fileno())
+                require(target.read_bytes() == original, "local grill changed before saving")
+                os.replace(temp, target)
+            finally:
+                Path(temp).unlink(missing_ok=True)
+        require(target.read_bytes() == updated, "saved reply could not be read back")
+    print(f"verified saved reply {context['question_id']}")
 
 
 def main():
@@ -87,7 +141,8 @@ def main():
     args = parser.parse_args()
     try:
         grill = records.Grill(args.private_repo, args.pr, args.grill_file)
-        match(grill, records.decode(args.card.read_bytes()), args.message.read_bytes())
+        matched = match(grill, records.decode(args.card.read_bytes()), args.message.read_bytes())
+        save(grill, *matched)
     except records.Refusal as error:
         print(f"refused: {error}", file=sys.stderr)
         return 2

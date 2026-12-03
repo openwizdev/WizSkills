@@ -37,6 +37,7 @@ SUITES = {
                 ['python3', '-I', 'skills/install/scripts/test-demo.py']],
     'huntr': [['sh', 'skills/huntr/scripts/test.sh']],
     'grill': [['sh', 'skills/grill/scripts/test.sh'],
+              ['python3', '-I', 'skills/grill/scripts/test_answer.py'],
               ['python3', '-I', 'skills/grill/scripts/test_records.py']],
     'role-call': [['python3', '-I', 'skills/role-call/scripts/test_channel.py']],
     'diagnose': [['node', '--test', 'skills/diagnose/tests/hitl-loop.test.mjs'],

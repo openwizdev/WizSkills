@@ -928,6 +928,24 @@ class Launch(unittest.TestCase):
             self.assertIn(line, watch)
         self.assertEqual(stat.S_IMODE(j.state.stat().st_mode), 0o600, 'owner-only state')
 
+    def test_progress_links_to_verified_tasks_and_refuses_duplicate_task_rows(self):
+        j = Journey(self)
+        j.replay(until='watch')
+        before = j.state.read_bytes()
+        view = j.fleet_view(['building', 'in_review', 'ready', 'blocked', 'blocked'])
+        j.queue({'fleet': [{'exit': 0, 'stdout': view}]})
+        good = j.helper(['progress', '--spec', '900'])
+        self.assertEqual(good.returncode, 0, good.stdout)
+        self.assertIn('https://github.com/%s/issues/900' % REPO, good.stdout)
+        self.assertIn('https://github.com/%s/issues/902' % REPO, good.stdout)
+
+        view['data']['tickets'].append(view['data']['tickets'][0])
+        j.queue({'fleet': [{'exit': 0, 'stdout': view}]})
+        failed = j.helper(['progress', '--spec', '900'])
+        self.assertEqual(failed.returncode, 1, failed.stdout)
+        self.assertNotIn('/issues/902', failed.stdout)
+        self.assertEqual(j.state.read_bytes(), before)
+
     def test_local_progress_reads_github_only_and_never_cloudroom(self):
         j = Journey(self)
         j.replay(until='watch')
@@ -2301,6 +2319,28 @@ class Resume(unittest.TestCase):
             elif 'tool' in turn:
                 j.tool(turn)
         self.assertIn('progress --spec 900', self.next(j))
+
+    def test_the_detail_choice_resumes_without_changing_existing_fleet_state(self):
+        j = Journey(self)
+        j.replay(until='watch')
+        saved = json.loads(j.state.read_text())
+        before = j.state.read_bytes()
+        unset = j.helper(['detail'])
+        self.assertEqual(unset.returncode, 0, unset.stdout)
+        self.assertIn('Detail: not chosen.', unset.stdout)
+        self.assertEqual(j.state.read_bytes(), before)
+        writes = j.gh_creates()
+        for level in ('under-the-hood', 'results-first'):
+            changed = j.helper(['detail', '--level', level])
+            self.assertEqual(changed.returncode, 0, changed.stdout)
+            self.assertEqual(json.loads(j.state.read_text()), dict(saved, detail=level))
+            resumed = self.next(j)
+            self.assertIn('Next: watch.', resumed)
+            self.assertIn('Detail: %s.' % level, resumed)
+        invalid = j.helper(['detail', '--level', 'everything'])
+        self.assertEqual(invalid.returncode, 2, invalid.stdout)
+        self.assertEqual(json.loads(j.state.read_text()), dict(saved, detail='results-first'))
+        self.assertEqual(j.gh_creates(), writes)
 
     def test_an_interrupted_or_withdrawn_step_is_resumed_not_skipped(self):
         j = Journey(self)

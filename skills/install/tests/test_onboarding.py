@@ -247,6 +247,14 @@ class Conversation(unittest.TestCase):
             self.assertIn(words, text)
         self.assertNotRegex(text, r'(?i)exact-plan approval|approve the plan|demo repository \(recommended\)')
 
+    def test_setup_preferences_do_not_authorize_the_next_effect(self):
+        skill = (SKILL_DIR / 'SKILL.md').read_text()
+        connect = skill.split('### 3. Connect\n', 1)[1].split('\n### ', 1)[0]
+        self.assertNotRegex(connect, r"(?i)one yes accepts all|without asking again|on the block's yes")
+        self.assertIn('fresh yes for each effect', connect)
+        self.assertIn('Only the user', connect)
+        self.assertNotRegex(TEACH, r'(?i)helpers start planning and building')
+
     def test_the_owner_steers_through_the_orchestrator_never_by_video_comment(self):
         text = (SKILL_DIR / 'SKILL.md').read_text()
         plan = text.split('### 7. Plan\n', 1)[1].split('\n### ', 1)[0]
@@ -1130,6 +1138,39 @@ class FirstMerge(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertTrue(says(result.stdout.splitlines()[-2], 'merged'), result.stdout)
         self.assertTrue(says(result.stdout.splitlines()[-1], 'offer'), result.stdout)
+
+
+    def test_the_first_verified_merge_survives_a_failed_read_and_a_second_candidate(self):
+        road = Road(self, next(j for j in ROAD['journeys'] if j['name'] == 'fresh-project'))
+        road.replay_road(stop=lambda t: t.get('tool', [''])[0] == 'launch')
+        saved = road.saved()
+        saved['launch'] = {'spec': 900, 'state': 'started', 'tickets': [901, 902, 903]}
+        road.state.write_text(json.dumps(saved))
+        pulls = [{'number': n, 'url': 'https://github.com/%s/pull/%d' % (road.repo, n),
+                  'title': 'Add a task', 'state': 'MERGED', 'mergedAt': '2026-11-01T12:41:00Z',
+                  'closingIssuesReferences': [closing(road.repo, 901)]} for n in (911, 912)]
+        road.world['onboard_pulls'] = pulls
+        road.save_world()
+        self.assertEqual(road.helper(['first-merge', '--pr', '911']).returncode, 0)
+        before = road.state.read_bytes()
+        self.assertEqual(road.saved()['merge'], pulls[0]['url'])
+
+        road.world['onboard_pulls'] = pulls[1:]
+        road.save_world()
+        failed = road.helper(['first-merge', '--pr', '911'])
+        self.assertEqual(failed.returncode, 1, failed.stdout)
+        self.assertNotIn(teach_lines()['The closing offer'][0][:20], failed.stdout)
+        self.assertEqual(road.state.read_bytes(), before)
+        other = road.helper(['first-merge', '--pr', '912'])
+        self.assertEqual(other.returncode, 5, other.stdout)
+        self.assertEqual(road.state.read_bytes(), before)
+
+        road.world['onboard_pulls'] = pulls
+        road.save_world()
+        retried = road.helper(['first-merge', '--pr', '911'])
+        self.assertEqual(retried.returncode, 0, retried.stdout)
+        self.assertIn(pulls[0]['url'], retried.stdout)
+        self.assertEqual(road.state.read_bytes(), before)
 
 
 def step_block(heading, end, keep, listed=False):

@@ -188,6 +188,17 @@ class HomeTest(unittest.TestCase):
         self.assert_refused(self.run_home(), "Make the OpenWiz home state readable, then boot again.")
         self.assertEqual(self.snapshot(), before)
 
+    def test_outside_loop_path_is_refused_and_left_intact(self):
+        self.installed_home()
+        path = self.home / "loops.json"
+        manifest = json.loads(path.read_text())
+        manifest["loops"]["synthetic-sweep"]["path"] = "loops/../notes.md"
+        path.write_text(json.dumps(manifest))
+        before = self.snapshot()
+        self.assert_refused(self.run_home(tasks={"tasks": []}),
+                            "Make the OpenWiz home state readable, then boot again.")
+        self.assertEqual(self.snapshot(), before)
+
     def test_skill_limits_tools_and_obeys_owner(self):
         skill = SKILL / "SKILL.md"
         self.assertTrue(skill.is_file(), "the home skill must be present")

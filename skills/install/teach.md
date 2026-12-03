@@ -43,8 +43,8 @@ Everything you say between these lines follows the same rules:
   | harness | the app that runs the AI helper |
   | driver | the part that starts a helper where you chose |
   | settings | the choices saved for your project |
-  | terminal | the window where you type commands |
-  | sign in | prove it’s you on the website’s own page |
+  | terminal | the window where you type commands (you won't need it: I do that part) |
+  | sign in | type your own password on the website's own page; I never see it |
 
 - **One question at a time, with your recommendation first.** Ask a single, simple question, say which answer you recommend and why in a few words, and make the recommendation the easy answer ("I recommend X, because Y. Shall I go with that?"). Where a step says to recommend none (the permission mode), explain each choice plainly instead.
 - **Do it for them.** Anything you can safely do yourself, do: install a missing tool, start a sign-in, make the project, suggest the defaults. Before anything that changes their computer, accounts or money, say in one plain sentence what you'll do and wait for their clear yes. Their password and their payment are only ever typed by them, on the real website.

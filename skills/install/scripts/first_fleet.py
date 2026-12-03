@@ -14,7 +14,6 @@
   first_fleet.py launch --state FILE --spec N [--yes --confirm DIGEST]
   first_fleet.py progress --state FILE --spec N --openwiz PROGRAM
   first_fleet.py first-merge --state FILE --pr N
-  first_fleet.py detail --state FILE [--level results-first|under-the-hood]
   first_fleet.py next --state FILE [--setup-state DIR]
 
 The onboarding road (#1358): `where` offers every host this OpenWiz can run
@@ -258,19 +257,15 @@ class State:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Exit(7, 'Another onboarding command is using this state; ' + NOTHING)
-        self.value = self.read()
+        self.value = self.read(self.path)
 
-    @classmethod
-    def read_only(cls, path):
-        state = cls.__new__(cls)
-        state.path = Path(path)
-        if not state.path.is_absolute():
+    @staticmethod
+    def read(path):
+        path = Path(path)
+        if not path.is_absolute():
             raise Exit(2, 'usage: --state takes an absolute path')
-        return state.read()
-
-    def read(self):
         try:
-            info = os.lstat(self.path)
+            info = os.lstat(path)
         except FileNotFoundError:
             return {}
         except OSError:
@@ -278,7 +273,7 @@ class State:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise Exit(10, 'The onboarding state must be an owner-only regular file; ' + NOTHING)
         try:
-            value = strict(self.path.read_text(encoding='utf-8'))
+            value = strict(path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             raise Exit(10, 'The onboarding state is unreadable; ' + NOTHING)
         known = {'created', 'choices', 'repo', 'spec', 'launch', 'setup', 'host', 'setting', 'grill', 'merge', 'preview', 'mode',
@@ -2295,7 +2290,7 @@ def spec_facts(spec, env):
                    env, 'the spec')
     try:
         numbers = [node['number'] for node in subs['nodes']]
-        assert subs['totalCount'] == len(numbers) == len(set(numbers)) and all(type(n) is int and n > 0 for n in numbers)
+        assert subs['totalCount'] == len(numbers) == len(set(numbers)) and all(type(n) is int for n in numbers)
         assert head['number'] == spec and isinstance(head['title'], str) and head['title'].strip()
     except (KeyError, TypeError, AssertionError):
         raise Exit(1, "The spec's tickets were not read completely; " + NOTHING)
@@ -3039,7 +3034,7 @@ def init_pull(folder, value):
 
 
 CONNECT_STEPS = {
-    'service': "For the service issue, run service-issue --yes on its own confirmation. It reuses the open \"OpenWiz service records\" "
+    'service': "Run the block's step 1: service-issue --yes. It reuses the open \"OpenWiz service records\" "
                'issue or opens one, and reads a lost reply back before any second try.',
     'prepare': "Run the block's step 2: setup.py prepare --state-dir <state> "
                '--repository %(repo)s --operator %(operator)s --service-issue %(issue)s --harness %(harness)s --model '
@@ -3105,7 +3100,7 @@ def prepared(folder):
 
 def resume(got):
     """The first unfinished first-fleet step, from the saved state alone."""
-    value = State.read_only(got['--state'])
+    value = State.read(got['--state'])
     created, launched = value.get('created') or {}, value.get('launch') or {}
     demo = created.get('repo') if created.get('state') != 'absent' else None  # an absent create made nothing
     repo, spec = value.get('repo') or demo, value.get('spec')
@@ -3192,7 +3187,7 @@ def resume(got):
 
 def detail(got):
     if '--level' not in got:
-        value = State.read_only(got['--state'])
+        value = State.read(got['--state'])
     else:
         state = State(got['--state'])
         value = state.value

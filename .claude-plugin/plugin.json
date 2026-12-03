@@ -23,6 +23,7 @@
     "./skills/install",
     "./skills/jev",
     "./skills/launch-fleet",
+    "./skills/persona",
     "./skills/research",
     "./skills/review-ticket",
     "./skills/role-call",

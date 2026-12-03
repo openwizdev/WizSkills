@@ -53,6 +53,7 @@ Done when the user has one named recommendation with its start words, and nothin
 | `install` | Install OpenWiz from its one install line and get to the first fleet |
 | `setup` | Configure a project's issue tracker, labels and fleet settings |
 | `handoff` | Give a fresh orchestrator the project's durable state |
+| `home` | Boot Wiz in its T3 home and read the handoff and loop status |
 | `write-driver` | Write and prove an OpenWiz driver for your own host, from one pasted line |
 | `dream-cycle` | Run an organization-wide read-only review into a private report and confirmed tickets |
 | `ghost` | Set up ghost text and keep a phrase change only when the bench does not drop |

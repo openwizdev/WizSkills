@@ -1,5 +1,3 @@
-"""Boot proof using only the contract fixtures and fake commands on PATH."""
-
 import json
 import os
 from pathlib import Path
@@ -104,7 +102,9 @@ class HomeTest(unittest.TestCase):
     def test_preflight_uses_settings_envelope_and_writes_nothing(self):
         result = self.run_home("check")
         self.assertEqual(result.returncode, 0, "the preflight must succeed")
-        self.assertEqual(json.loads(result.stdout), {"orchestrator": self.role, "has_loops": False})
+        self.assertEqual(json.loads(result.stdout), {
+            "orchestrator": self.role, "tools": ["t3_thread_organize", "t3_thread_update"],
+        })
         self.assertEqual((self.root / "calls").read_text().splitlines(),
                          [STATUS, CONNECT, GIT, SETTINGS])
         self.assertFalse(self.home.parent.exists())
@@ -175,6 +175,10 @@ class HomeTest(unittest.TestCase):
     def test_task_read_must_succeed_before_boot_and_retry_keeps_existing_state(self):
         self.installed_home()
         before = self.snapshot()
+        result = self.run_home("check")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)["tools"],
+                         ["t3_thread_organize", "t3_thread_update", "list_scheduled_tasks"])
         self.assert_refused(self.run_home(),
                             "Read the current project's T3 scheduled tasks, then boot again.")
         task = {"scheduledTaskId": "synthetic-task-a", "lastRunStatus": "succeeded"}

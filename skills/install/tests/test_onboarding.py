@@ -236,6 +236,77 @@ def until(step):
 
 class Conversation(unittest.TestCase):
 
+    def test_the_first_reply_explains_where_work_and_logins_stay(self):
+        skill = (SKILL_DIR / 'SKILL.md').read_text()
+        start = skill.split('## Where your agents run\n', 1)[1]
+        self.assertRegex(start.split('For a new install', 1)[0], r'opening.*before offering a host')
+        opening = ' '.join(teach_lines()['Up front'])
+        with self.subTest('opening'):
+            self.assertTrue(opening.startswith("OpenWiz isn't another app"))
+            for fact in ('open-source', 'your computer', 'logins', 'your own GitHub', 'no OpenWiz server'):
+                self.assertIn(fact, opening)
+        up_front = TEACH.split('## Up front\n', 1)[1].split('\n## ', 1)[0]
+        with self.subTest('picture'):
+            self.assertRegex(up_front, r'(?i)you → your AI tools → your project.*conductor')
+
+    def test_the_comparison_is_for_under_the_hood_and_results_first_uses_plain_words(self):
+        pacing = TEACH.split('## One step at a time\n', 1)[1].split('\n## ', 1)[0]
+        with self.subTest('optional comparison'):
+            self.assertRegex(pacing, r'(?m)^For under-the-hood, .*show \*\*Under the hood\*\*')
+            self.assertIn('## Under the hood\n', TEACH)
+            table = TEACH.split('## Under the hood\n', 1)[1].split('\n## ', 1)[0]
+            rows = [tuple(cell.strip() for cell in line.split('|')[1:-1])
+                    for line in table.splitlines() if line.startswith('|')]
+            self.assertEqual(rows[0], ('', 'Agent platforms', 'OpenWiz'))
+            self.assertEqual([row[0] for row in rows[2:]],
+                             ['Where it runs', 'Your logins', 'Your work', 'Server', 'Who owns it'])
+            self.assertIn('Apache-2.0', rows[-1][2])
+        with self.subTest('default vocabulary'):
+            self.assertRegex(pacing, r'(?m)^For results-first, .*Never use `kernel` or `ADE`')
+            for journey in ROAD['journeys']:
+                for turn in journey['turns']:
+                    self.assertNotRegex(turn.get('agent', ''), r'(?i)\b(kernel|ade)\b')
+
+    def test_terms_are_taught_at_the_choices_where_they_matter(self):
+        skill = (SKILL_DIR / 'SKILL.md').read_text()
+        plain = TEACH.split('## Plain words\n', 1)[1].split('\n## ', 1)[0]
+        for term in ('orchestrator', 'config', 'issue', 'branch', 'CI', 'commit'):
+            with self.subTest(term=term):
+                self.assertRegex(plain, rf'(?m)^  \| {term} \| [^|]+\|$')
+        connect = skill.split('### 3. Connect\n', 1)[1].split('\n### ', 1)[0]
+        with self.subTest('project settings'):
+            self.assertIn('**Project settings**', connect)
+            self.assertRegex(TEACH, r'(?m)^Show .*agents.*in use')
+        grill = skill.split('### 4. Grill\n', 1)[1].split('\n### ', 1)[0]
+        with self.subTest('business vocabulary'):
+            self.assertIn('**Your business**', grill)
+            self.assertRegex(teach_lines().get('Your business', [''])[0], r'(?i)your business.*\(ontologies\).*\?')
+        watch = skill.split('### 9. Watch\n', 1)[1].split('\n## ', 1)[0]
+        with self.subTest('second tool on a cloud host'):
+            self.assertRegex(watch, r'(?m)^After the first verified merge, .*\*\*Another AI tool\*\*')
+            self.assertRegex(teach_lines().get('Another AI tool', [''])[0], r'(?i)one AI tool.*\(driver\)')
+
+    def test_a_restart_recovers_detail_before_asking_and_saves_it_on_entering_the_road(self):
+        skill = (SKILL_DIR / 'SKILL.md').read_text()
+        resume = skill.split('## Resume\n', 1)[1].split('\n## 1. ', 1)[0]
+        teach = skill.split('## 5. Teach\n', 1)[1].split('\n## 6. ', 1)[0]
+        road = skill.split('## 6. The onboarding road\n', 1)[1].split('\n### 1. ', 1)[0]
+        with self.subTest('continuation before state exists'):
+            self.assertIn('`with detail <results-first|under-the-hood>`', resume)
+            self.assertIn('recovered detail choice before asking', teach)
+        with self.subTest('saved choice and failed read'):
+            self.assertRegex(resume, r'`Detail:`[^\n]*takes precedence')
+            self.assertRegex(resume, r'read fails[^\n]*before (?:asking|saving)')
+        with self.subTest('handoff to first-fleet state'):
+            self.assertRegex(road, r'On entering this step[^\n]*save[^\n]*`first_fleet.py detail --level')
+
+    def test_cli_usage_documents_the_detail_query_and_setter(self):
+        result = subprocess.run([sys.executable, '-I', str(SKILL_DIR / 'scripts/first_fleet.py')],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('first_fleet.py detail --state FILE [--level LEVEL]',
+                      [line.strip() for line in result.stdout.splitlines()])
+
     def test_the_skill_says_each_moment_in_order_and_asks_no_plan_approval(self):
         text = (SKILL_DIR / 'SKILL.md').read_text()
         headings = ['Up front', 'Install done', 'Where agents run', 'The grill', 'The spec and its video',

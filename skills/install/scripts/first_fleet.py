@@ -257,10 +257,13 @@ class State:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Exit(7, 'Another onboarding command is using this state; ' + NOTHING)
-        self.value = self.read(self.path)
+        self.value = self.read()
+
+    def read(self):
+        return self.read_at(self.path)
 
     @staticmethod
-    def read(path):
+    def read_at(path):
         path = Path(path)
         if not path.is_absolute():
             raise Exit(2, 'usage: --state takes an absolute path')
@@ -3100,7 +3103,7 @@ def prepared(folder):
 
 def resume(got):
     """The first unfinished first-fleet step, from the saved state alone."""
-    value = State.read(got['--state'])
+    value = State.read_at(got['--state'])
     created, launched = value.get('created') or {}, value.get('launch') or {}
     demo = created.get('repo') if created.get('state') != 'absent' else None  # an absent create made nothing
     repo, spec = value.get('repo') or demo, value.get('spec')
@@ -3187,7 +3190,7 @@ def resume(got):
 
 def detail(got):
     if '--level' not in got:
-        value = State.read(got['--state'])
+        value = State.read_at(got['--state'])
     else:
         state = State(got['--state'])
         value = state.value

@@ -21,6 +21,10 @@ VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 LINK_LINE = re.compile(r"^Report: #", re.M)
 DESTINATION = "openwizdev/OpenWiz"
 CLOSING = re.compile(r"^Closes openwizdev/OpenWiz#", re.M)
+FROM_USER = "from-a-user"
+RELEASE_LINE = "Open until release:"
+CLOSING_REF = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?::)?\s+(?:\S*#[0-9]|https?://\S+/issues/[0-9])",
+                         re.I)
 DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 POINTER = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[1-9][0-9]*#issuecomment-[1-9][0-9]*$")
@@ -48,12 +52,20 @@ class Unreadable(Exception):
     pass
 
 
-def is_report(report):
+def report_label(report, authors):
     if report.get("pull_request"):
-        return False
+        return None
+    if FROM_USER in report["labels"]:
+        author = report.get("author")
+        if not authors or not isinstance(author, str) or not author:
+            raise Unreadable("from-a-user needs the issue author's login and the record authors")
+        if author.lower() in {a.lower() for a in authors}:
+            return FROM_USER
     lines = report["body"].split("\n")
     marked = len(lines) >= 3 and lines[-2] == "" and bool(MARKER.match(lines[-1]))
-    return "feedback" in report["labels"] or marked
+    if "feedback" in report["labels"] or marked:
+        return "feedback"
+    return None
 
 
 def valid_fact(key, value):
@@ -162,8 +174,9 @@ def copied(report, text):
 
 def plan(case):
     report, criteria = case["report"], case["criteria"]
-    if not is_report(report):
-        raise Refused(f"#{report['number']} is not a report: no feedback label and no marker line last")
+    label = report_label(report, case.get("record_authors"))
+    if label is None:
+        raise Refused(f"#{report['number']} is not a report: no feedback label, marker or trusted from-a-user label")
     if report["milestone"] is not None or "needs-triage" in report["labels"]:
         raise Refused(f"#{report['number']} is already triaged: it has a milestone or needs-triage")
     facts = read_facts(report["body"])
@@ -178,7 +191,7 @@ def plan(case):
     if not failed and not case.get("owned_paths"):
         failed.append("scoped (no owned paths)")
     if failed:
-        return {"outcome": "held", "report": report["number"], "report_labels": ["feedback", "needs-triage"],
+        return {"outcome": "held", "report": report["number"], "report_labels": [label, "needs-triage"],
                 "report_milestone": None, "report_comments": [], "facts": facts, "brief": None,
                 "note": f"#{report['number']} held for the owner: not " + ", ".join(failed)}
     version, brief = case.get("version"), case.get("brief")
@@ -197,6 +210,8 @@ def plan(case):
         raise Refused("triage's words carry a section heading; the helper writes the owned paths and closing sections")
     if CLOSING.search(words_) or re.search(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+\S*#[0-9]", words_, re.I):
         raise Refused("triage's words carry a closing line; the helper writes both")
+    if label == FROM_USER and (RELEASE_LINE in words_ or CLOSING_REF.search(words_)):
+        raise Refused("triage's words carry a closing or release line; the helper writes these")
     if URL.search(words_) or "```" in words_:
         raise Refused("the brief carries a link or a code block; a brief copies no link, command or code")
     if copied(report, words_):
@@ -205,13 +220,18 @@ def plan(case):
     relies = relied(case.get("relies_on", []))
     approval = approval_record(case.get("approval"), paths, relies)
     n = report["number"]
+    report_reference = f"{DESTINATION}#{n}"
+    if label == FROM_USER:
+        report_line = f"{RELEASE_LINE} {report_reference}"
+    else:
+        report_line = f"Closes {report_reference}"
     intro = f"{words_}\n\n{format_facts(facts)}" if facts is not None else words_
     body = (f"{intro}\n\n## Owned paths\n\n" + "\n".join(f"- {p}" for p in paths) + "\n\n"
             f"**Relies on:** {relies}\n\n"
             "## Closing\n\nThe fix's pull request description carries both of these lines, each on its own line, "
             f"with this brief's number in the first:\n\nCloses {DESTINATION}#<this brief>\n"
-            f"Closes {DESTINATION}#{n}\n\nReport: #{n}")
-    return {"outcome": "fleet", "report": n, "report_labels": ["feedback"],
+            f"{report_line}\n\nReport: #{n}")
+    return {"outcome": "fleet", "report": n, "report_labels": [label],
             "report_milestone": version, "report_comments": [], "note": None, "facts": facts,
             "brief": {"title": title, "body": body, "labels": ["ready-for-agent"], "milestone": version,
                       "approval": approval}}
@@ -284,8 +304,15 @@ def verify(case):
         missing.append(f"the report link, Report: #{report}, as its only and last line")
     if owned_section(brief["body"]) is None:
         missing.append("owned paths launch-fleet can read")
-    closing = CLOSING.findall(brief["body"])
-    if f"\nCloses {DESTINATION}#{report}\n" not in brief["body"] or f"\nCloses {DESTINATION}#<this brief>\n" not in brief["body"] or len(closing) != 2:
+    body = brief["body"]
+    brief_close = f"Closes {DESTINATION}#<this brief>"
+    if case.get("report_label") == FROM_USER:
+        release = f"{RELEASE_LINE} {DESTINATION}#{report}"
+        if (not body.endswith(f"\n{brief_close}\n{release}\n\nReport: #{report}")
+                or body.count(brief_close) != 1 or body.count(RELEASE_LINE) != 1
+                or CLOSING_REF.search(body)):
+            missing.append("the brief's closing line and the report's single non-closing release line")
+    elif f"\nCloses {DESTINATION}#{report}\n" not in body or f"\n{brief_close}\n" not in body or len(CLOSING.findall(body)) != 2:
         missing.append("both closing lines in full")
     if "ready-for-agent" not in brief["labels"]:
         missing.append("the ready-for-agent label")
@@ -304,7 +331,7 @@ def verify(case):
     return {"verified": brief["number"], "report": report}
 
 
-CASE_KEYS = {"report", "criteria", "version", "brief", "owned_paths", "relies_on", "approval"}
+CASE_KEYS = {"report", "criteria", "version", "brief", "owned_paths", "relies_on", "approval", "record_authors"}
 REPORT_KEYS = {"number", "author", "pull_request", "title", "body", "labels", "milestone", "comments"}
 
 
@@ -315,6 +342,10 @@ def unique(pairs):
     return dict(pairs)
 
 
+def valid_authors(authors):
+    return isinstance(authors, list) and bool(authors) and all(isinstance(a, str) and a for a in authors)
+
+
 def read(path):
     try:
         raw = sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
@@ -323,6 +354,8 @@ def read(path):
         raise Unreadable(f"cannot read the case: {err.__class__.__name__}")
     if not isinstance(case, dict) or not CASE_KEYS >= set(case) or not {"report", "criteria"} <= set(case):
         raise Unreadable("the case holds a report, criteria and, for a fleet, version and brief, nothing else")
+    if "record_authors" in case and not valid_authors(case["record_authors"]):
+        raise Unreadable("record_authors needs a nonempty list of logins")
     report, criteria, brief = case["report"], case["criteria"], case.get("brief")
     if not isinstance(report, dict) or not REPORT_KEYS >= set(report):
         raise Unreadable("the report holds only " + ", ".join(sorted(REPORT_KEYS)))
@@ -361,12 +394,14 @@ def read_brief(path):
         case = json.loads(raw, object_pairs_hook=unique)
     except (OSError, UnicodeDecodeError, ValueError) as err:
         raise Unreadable(f"cannot read the brief: {err.__class__.__name__}")
-    if not isinstance(case, dict) or set(case) != {"report", "version", "record_authors", "brief"}:
-        raise Unreadable("verify reads exactly report, version, record_authors and brief")
+    required = {"report", "version", "record_authors", "brief"}
+    if not isinstance(case, dict) or not required <= set(case) <= required | {"report_label"}:
+        raise Unreadable("verify needs report, version, record_authors and brief, with optional report_label")
     brief, authors = case["brief"], case["record_authors"]
-    if type(case["report"]) is not int or not isinstance(case["version"], str) or not isinstance(authors, list) \
-            or not authors or not all(isinstance(a, str) and a for a in authors):
+    if type(case["report"]) is not int or not isinstance(case["version"], str) or not valid_authors(authors):
         raise Unreadable("verify needs a report number, a version and the record authors")
+    if case.get("report_label", "feedback") not in ("feedback", FROM_USER):
+        raise Unreadable("verify needs a known report label")
     if not isinstance(brief, dict) or set(brief) != BRIEF_KEYS:
         raise Unreadable("the brief holds exactly " + ", ".join(sorted(BRIEF_KEYS)))
     if type(brief["number"]) is not int or not isinstance(brief["author"], str) or not isinstance(brief["body"], str) \

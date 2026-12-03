@@ -246,7 +246,7 @@ Give the user their host's continuation message all the same, for a later sessio
 - boat.dev: `continue the OpenWiz install with host boat and release <tag>`
 - CloudRoom: `continue the OpenWiz install with host cloud and release <tag>`
 
-Keep the full message. If the user chose a detail level, append `with detail <results-first|under-the-hood>` and save it in step 6.
+Keep the full message. "continue the OpenWiz install" names this skill. If the user chose a detail level, append `with detail <results-first|under-the-hood>` and save it in step 6.
 
 **The restart is the fallback,** only when this agent cannot read that file and follow it in this session: its tools can't open a file outside the project, or it can follow only the skills it loaded at start. Then the user restarts the agent and pastes that message into the new session, which starts at Resume. Any installed copy whose `version:` line is older than this file's is older than this one; if you are told to install again, follow this skill (https://github.com/openwizdev/WizSkills/blob/v<version of this skill>/skills/install/SKILL.md) and resume at the first unfinished step, as Resume says.
 

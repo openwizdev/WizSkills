@@ -634,6 +634,50 @@ ASKS_FOR_A_REPLY = {"author": "synthetic-user", "body": "Please reply here when 
 
 
 class FeedbackWrites(unittest.TestCase):
+    def test_customer_reports_follow_the_contract_through_triage(self):
+        for name in ("triage-from-a-user-to-a-fleet", "triage-from-a-user-held"):
+            with self.subTest(fixture=name):
+                fixture = json.loads((Path(__file__).parent / "fixtures" / (name + ".json")).read_text())
+                inputs, expected = fixture["input"], fixture["expect"]
+                brief = expected["brief"]
+                data = case(inputs["report"], inputs["criteria"], expected["report_milestone"],
+                            brief["body"].split("\n\n")[0] if brief else WORDS)
+                data["record_authors"] = inputs["record_authors"]
+                if brief:
+                    data["brief"]["title"] = brief["title"]
+                out, calls, issues = workflow(data)
+                rep = inputs["report"]
+                saved = issues[str(rep["number"])]
+                for key in ("outcome", "report_labels", "report_milestone", "report_comments"):
+                    self.assertEqual(out[key], expected[key])
+                self.assertEqual(saved["body"], rep["body"])
+                self.assertEqual(saved["labels"], [{"name": label} for label in expected["report_labels"]])
+                self.assertEqual(saved["milestone"], {"title": expected["report_milestone"]} if brief else None)
+                self.assertEqual(report_comments(calls, rep["number"]), [])
+                if brief:
+                    body = issues["9200"]["body"]
+                    self.assertTrue(body.endswith(brief["body"].split("\n\n", 1)[1]))
+                    self.assertEqual([line for line in body.splitlines() if line.startswith("Closes ")],
+                                     ["Closes openwizdev/OpenWiz#<this brief>"])
+                    self.assertEqual([c[:3] for c in writes(calls)], [
+                        ["issue", "create", "--repo"], ["issue", "comment", "9200"],
+                        ["issue", "edit", "9200"], ["issue", "edit", str(rep["number"])]])
+                else:
+                    self.assertIsNone(out["brief"])
+                    self.assertEqual([c[:3] for c in writes(calls)], [["issue", "edit", str(rep["number"])]])
+
+    def test_customer_report_admission_requires_a_record_author(self):
+        for name in ("from-a-user-report", "from-a-user-forged"):
+            with self.subTest(fixture=name):
+                fixture = json.loads((Path(__file__).parent / "fixtures" / (name + ".json")).read_text())
+                inputs = fixture["input"]
+                data = case(inputs["issue"], dict(ALL_CLEAR, small=False))
+                data["record_authors"] = inputs["record_authors"]
+                rc, out, message = plan(data)
+                self.assertEqual(rc, 0 if fixture["expect"]["is_report"] else 1, message)
+                if out:
+                    self.assertEqual(out["report_labels"], ["from-a-user", "needs-triage"])
+
     def test_fleet_run_comments_only_on_the_brief(self):
         out, calls, issues = workflow(case())
         self.assertEqual(out["outcome"], "fleet")

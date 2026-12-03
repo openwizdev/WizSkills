@@ -295,7 +295,7 @@ class Conversation(unittest.TestCase):
         plain = TEACH.split('\n## Plain words\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn("Stuck? I'll set it up with you, free 15 min: https://openwiz.dev/help/", plain)
 
-    def test_after_the_grills_yes_only_the_gates_and_the_mode_ask_until_the_closing_offer(self):
+    def test_the_idea_yes_is_separate_from_planning_and_launch(self):
         for journey in ROAD['journeys']:
             with self.subTest(journey['name']):
                 turns = journey['turns']
@@ -304,8 +304,12 @@ class Conversation(unittest.TestCase):
                 offer = next(i for i, t in enumerate(turns) if t.get('say') == 'offer')
                 asked = [t for t in turns[yes + 1:offer] if '?' in t.get('agent', '')]
                 local = journey['host'] == 'local'
-                self.assertEqual([t.get('gate') or t.get('asks') for t in asked],
-                                 ['permission_mode', 'write', 'start_fleet'] if local else ['start_fleet'])
+                self.assertEqual([t.get('gate') or t.get('asks') for t in asked if 'gate' in t or 'asks' in t],
+                                 ['permission_mode', 'write', 'write_plan', 'start_fleet'] if local
+                                 else ['write_plan', 'start_fleet'])
+                plan = next(i for i, t in enumerate(turns) if 'plan' in t)
+                self.assertEqual(turns[plan - 1].get('permits'), ['write_plan'])
+                self.assertEqual(turns[plan - 2].get('gate'), 'write_plan')
                 where = 'on this machine' if local else 'in Cloudroom'
                 self.assertTrue(asked[-1]['agent'].startswith('Start the fleet %s now? It can cost money: ' % where))
                 self.assertFalse([t for t in turns if re.search(r'(?i)\bapprove\b', t.get('agent', ''))])
@@ -318,6 +322,8 @@ class Conversation(unittest.TestCase):
         for journey in ROAD['journeys']:
             with self.subTest(journey['name']):
                 turns, granted = journey['turns'], set()
+                connects = [t['gate'] for t in turns if t['step'] == 'connect' and 'gate' in t]
+                self.assertEqual(connects, ['service_issue', 'prepare', 'identity', 'setup'])
                 for i, turn in enumerate(turns):
                     granted.update(turn.get('permits', []))
                     args = turn.get('tool', [])
@@ -380,6 +386,11 @@ class Replay(unittest.TestCase):
                     self.assertIn('#%d merged' % road.tickets[0]['number'], watched[-1].splitlines())
                 adapters = 'OPENWIZ_ADAPTERS=%s' % (road.dir / 'adapters')
                 self.assertNotIn(adapters, yes, 'the session gets the local driver itself; no loop to give it to')
+                update = next(t['agent'] for t in journey['turns'] if t.get('agent', '').startswith(
+                    'The helpers are working.'))
+                plan_link = update.rsplit(' ', 1)[1].removesuffix('.')
+                first_progress = next(r for args, r in road.calls if args[0] == 'progress')
+                self.assertIn('Plan: ' + plan_link, first_progress.stdout.splitlines())
                 merged = outputs[('first-merge', '--pr', '911')].splitlines()
                 for moment in ('merged', 'offer'):
                     said = next(t['agent'] for t in journey['turns'] if t.get('say') == moment)
@@ -1139,7 +1150,6 @@ class FirstMerge(unittest.TestCase):
         self.assertTrue(says(result.stdout.splitlines()[-2], 'merged'), result.stdout)
         self.assertTrue(says(result.stdout.splitlines()[-1], 'offer'), result.stdout)
 
-
     def test_the_first_verified_merge_survives_a_failed_read_and_a_second_candidate(self):
         road = Road(self, next(j for j in ROAD['journeys'] if j['name'] == 'fresh-project'))
         road.replay_road(stop=lambda t: t.get('tool', [''])[0] == 'launch')
@@ -1300,7 +1310,8 @@ class ExpressFirstFleet(unittest.TestCase):
             self.assertRegex(start, r'\bfirst version is small enough to build quickly\b')
         with self.subTest('6.7 Plan'):
             plan = self.section(skill, '### 7. Plan')
-            self.assertRegex(plan, r"install's first fleet[^.]*straight to the launch with no video")
+            self.assertIn('Ask before writing the plan.', plan)
+            self.assertRegex(plan, r"install's first fleet[^.]*stop before launch with no video")
             self.assertRegex(plan, r'for this fleet only; a later spec[^.]*gets its video')
             self.assertRegex(plan, r'reset or change of this spec or plan[^.]*no video')
             self.assertNotIn('video link', plan)

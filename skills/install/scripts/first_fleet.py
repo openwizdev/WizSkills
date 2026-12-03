@@ -180,7 +180,8 @@ def parse(argv):
     if not argv or argv[0] not in OPTIONS:
         raise Exit(2, 'usage: first_fleet.py where|continue|decisions|create-repo|select|defaults|service-issue|mode|setting|grill|'
                       'choose|spec|launch|'
-                      'progress|first-merge|detail|next ... (see its header)')
+                      'progress|first-merge|detail|next ... (see its header for other commands)\n'
+                      '       first_fleet.py detail --state FILE [--level LEVEL]')
     values, switches, optional = OPTIONS[argv[0]]
     got, rest = {}, argv[1:]
     while rest:

@@ -77,6 +77,8 @@ If the continuation message has no `release <tag>`, read Latest in **Where your 
 
 Read the host from the continuation message: `local` means this computer, `boat` means boat.dev, and `cloud` means CloudRoom. Use that choice for the setup checks below and carry it to step 6.1. If the message has no host, reuse the answer from this chat or `host.agents` if it is already recorded in the owner-only first-fleet state. Ask the host question only if you have none of those.
 
+Read `with detail <results-first|under-the-hood>` from the continuation and carry that choice to steps 5 and 6. Once the first-fleet state is available, a saved `Detail:` from `first_fleet.py next` takes precedence over the continuation. If the read fails, resolve it before asking again or saving. With no saved or recovered choice, ask once as teach.md says.
+
 No `<root>/current`, or `--build-identity` does not read the `<version>` of the release you install: resume at step 1. For a matching installed build, run the setup checks:
 
 ```sh
@@ -254,13 +256,13 @@ Done when the reader printed `installed` or `partial` for the running agent with
 
 ## 5. Teach
 
-From here the agent is a teacher. At each moment named in **bold** below, say that moment's line from [teach.md](teach.md), filling each `<...>` from what just happened and keeping the rest of its words. If the opening was missed, say **Up front** now. Say **Install done** after verifying the install. On resume, reuse the saved detail choice before asking.
+At each moment in **bold**, follow [teach.md](teach.md) and fill each `<...>` from what just happened. If the opening was missed, say **Up front** now. Say **Install done** after verifying the install. Reuse the saved or recovered detail choice before asking.
 
 Done when the user has heard both.
 
 ## 6. The onboarding road
 
-Continue only if the user wants their first build; otherwise finish with the install and any outstanding setup steps. Pass one owner-only `--state <file>` in a private folder outside the project to every `first_fleet.py` command (`python3 <this skill's folder>/scripts/first_fleet.py`), from the project's clone once there is one. To resume, run `first_fleet.py next --state <file> --setup-state <state>`: it reads the saved step and detail choice. Save or change an explicit detail choice with `first_fleet.py detail --level <results-first|under-the-hood>`. Exits: 0 done, 1 read failure, 2 usage, 5 refused, 6 uncertain, 7 busy, 10 state unavailable, 12 preview awaiting `--yes`.
+Continue only if the user wants their first build; otherwise finish with outstanding install steps. Pass one owner-only `--state <file>` outside the project to every `first_fleet.py` command (`python3 <this skill's folder>/scripts/first_fleet.py`), from the project's clone once there is one. Read the saved step and choice with `first_fleet.py next --state <file> --setup-state <state>`. On entering this step, if a successful read has no `Detail:` line, save the explicit choice from chat or Resume with `first_fleet.py detail --level <results-first|under-the-hood>`. Use the same command for a change the user asks for. Exits: 0 done, 1 read failure, 2 usage, 5 refused, 6 uncertain, 7 busy, 10 state unavailable, 12 preview awaiting `--yes`.
 
 ### 1. Where agents run
 
@@ -286,6 +288,8 @@ Done when the idea and one repository are chosen and read back.
 
 The choices preview commits to preferences only. Get a fresh yes for each effect in order, using that preview's `--yes` or `--yes --operation <id>`.
 
+Use **Project settings** when showing the proposed assignments and again after reading them back in Agents.
+
 1. **Sign-in:** run the read-only `github_login.py status --repository <owner>/<name> --state-dir <state>`. Only its account and push-access read-back count. Signed out, or without push access, follow Guards' sign-in rule as in step 2 (after their clear yes, run `github_login.py sign-in --repository <owner>/<name> --state-dir <state> --yes` in the background and give them the code and `https://github.com/login/device`, or without their yes they run it in their own terminal); then run `status` again.
 2. **Setup choices:** save `<root>/current/openwiz models --json --host <its name>` privately (`cloud` for CloudRoom). Run `first_fleet.py defaults --options <saved file>`. Show the proposed operator, service issue, models and acting identity. Explain the five effects in preview order as a roadmap. Ask about one choice at a time, with a recommendation. Use the flags the preview prints to revise the choices. A yes to those choices lets you run `--yes --confirm <digest>` to save them. An existing repository missing `docs/agents/fleet.md` needs a passing test and a CI check: give the fix `defaults` prints, without adding a test or workflow yourself.
 
@@ -308,7 +312,7 @@ Done when `continue` prints the carried setup and the acting identity. Nothing e
 
 ### 4. Grill
 
-Say **The grill**'s first line, then run `grill` in one short round: at most three questions, each with a recommendation, steered to about three small tickets, each one a single builder finishes fast, with no blockers between them and no shared owned paths, so all three build in parallel. Anything bigger waits for the closing offer's keep building, after the first merge. When its summary is ready, show it and say **The grill**'s second line. Only the user's yes here confirms it; anything else is a change to make. Save the yes as `grill` says, then run `first_fleet.py grill --confirmed <its private comment URL>`.
+Say **The grill**'s first line, then run `grill` in one short round: at most three questions, each with a recommendation. Use **Your business** as one of them when their business and its terms haven't come up. Steer to about three small tickets, each one a single builder finishes fast, with no blockers between them and no shared owned paths, so all three build in parallel. Anything bigger waits for the closing offer's keep building, after the first merge. When its summary is ready, show it and say **The grill**'s second line. Only the user's yes here confirms it; anything else is a change to make. Save the yes as `grill` says, then run `first_fleet.py grill --confirmed <its private comment URL>`.
 
 Done when `grill` recorded the confirmation.
 
@@ -356,6 +360,8 @@ Next, before the closing offer, when the project's default branch has an `index.
 3. A private repository on a free GitHub plan can't use Pages: say that in one plain sentence, offer nothing that costs money, and end with the help line from [teach.md](teach.md).
 
 No yes, nothing changes. This is not a gate for the merge or the closing offer.
+
+After the first verified merge, when rented cloud machines run their helpers and a second tool would help, offer **Another AI tool** once before the closing offer. Wait for their answer before helping them connect one.
 
 Then say **The closing offer**. On the answer: stay as the project's orchestrator (launch-fleet), start a new project (this road again, with a new state file), or keep building (the grill again, for the next idea).
 

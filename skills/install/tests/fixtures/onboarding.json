@@ -12,7 +12,7 @@
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "OpenWiz is a team of AI helpers that builds software for you: you tell me your idea in your own words, and they split it into small tasks, build each one, check each other's work and add it to your project."
+     "agent": "OpenWiz isn't another app you upload your project to. It's a small open-source helper on your computer that coordinates the AI tools you already use. Your logins stay with those tools, your work stays in your own GitHub, and there's no OpenWiz server to connect to."
     },
     {
      "step": "teach",
@@ -524,7 +524,7 @@
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "OpenWiz is a team of AI helpers that builds software for you: you tell me your idea in your own words, and they split it into small tasks, build each one, check each other's work and add it to your project."
+     "agent": "OpenWiz isn't another app you upload your project to. It's a small open-source helper on your computer that coordinates the AI tools you already use. Your logins stay with those tools, your work stays in your own GitHub, and there's no OpenWiz server to connect to."
     },
     {
      "step": "teach",
@@ -1036,7 +1036,7 @@
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "OpenWiz is a team of AI helpers that builds software for you: you tell me your idea in your own words, and they split it into small tasks, build each one, check each other's work and add it to your project."
+     "agent": "OpenWiz isn't another app you upload your project to. It's a small open-source helper on your computer that coordinates the AI tools you already use. Your logins stay with those tools, your work stays in your own GitHub, and there's no OpenWiz server to connect to."
     },
     {
      "step": "teach",

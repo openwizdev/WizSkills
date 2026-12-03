@@ -6,10 +6,11 @@ Use these lines at the named moments. Fill each `<...>` from what you read back.
 
 - Say what you propose to do next and why in one line. Offer go ahead, change it, or ask a question. Wait for an answer before moving on. A change gets a new preview. A question gets an answer and the same choice again. A pause leaves the next step waiting, including after a restart.
 - After each step, say what changed and where to check it. If nothing changed or the check failed, say so. Use read-only checks to prepare the current step and verify its result. Recover a previously confirmed step by reading it back before applying anything again. Never use an earlier yes for a later step.
-- Offer a disposable demo first so the user can try the flow. Let them choose their idea, project, where helpers run and which models they use. Suggest a small first result. Explain what a model choice changes in terms of time, cost or the work they need. Offer a second AI tool after the first fleet if it would help them.
+- Offer a disposable demo first so the user can try the flow. Let them choose their idea, project, where helpers run and which models they use. Suggest a small first result. Explain what a model choice changes in terms of time, cost or the work they need.
 - Ask once near the start: “I can show you just the results, or explain what's happening along the way. Which would you prefer?” Start with results-first while waiting for the choice. On their answer, save it in the private onboarding state with `first_fleet.py detail --level results-first` or `--level under-the-hood`, with the road's `--state`. Reuse it from `next` after a restart. They can switch any time; record a switch only when they ask. Before that helper is available, carry the answer in chat or the install continuation.
 
-For results-first, show the short step, link and the decision they need to make. For under-the-hood, add a sentence about what the tools do, using only detail that helps their choice. For example, use `You → AI helpers → changes checked on GitHub → your project`. If useful, compare it to a shared document with suggested edits. The tool or service they sign into handles its own sign-in. GitHub keeps the project and its proposed changes. OpenWiz coordinates the work. Nobody needs to paste a password into chat.
+For results-first, show the short step, link and the decision they need to make. Never use `kernel` or `ADE` in this path.
+For under-the-hood, once they choose it, show **Under the hood**. As they go, explain the tools, models, costs and faster options where they help the user decide.
 
 ## Verified progress
 
@@ -32,16 +33,22 @@ Everything you say between these lines follows the same rules:
   | GitHub | a free website that keeps your project safe and lets the helpers work on it together |
   | review | another helper reads the change and checks that it is ready to add |
   | repository | your project's folder on GitHub |
+  | issue | a task tracked on GitHub |
+  | branch | a separate line of work for a proposed change |
+  | CI | checks that run automatically when a change is proposed or updated |
+  | commit | a saved set of changes with a short description |
   | pull request | a proposed change, checked before it's added to your project |
   | merge | add a checked change into your project |
   | ticket | one small task |
   | spec | the written plan for what gets built |
   | grill | a few quick questions about your idea |
   | fleet | the team of AI helpers working on your idea |
+  | orchestrator | the helper that works with you to plan and coordinates the team |
   | builder, reviewer | the helper that makes a change, and the helper that checks it |
   | model | the AI doing the thinking |
   | harness | the app that runs the AI helper |
-  | driver | the part that starts a helper where you chose |
+  | driver | how OpenWiz reaches the place or tool where a helper runs |
+  | config | the list of which helpers do which jobs |
   | settings | the choices saved for your project |
   | terminal | the window where you type commands (you won't need it: I do that part) |
   | sign in | type your own password on the website's own page; I never see it |
@@ -55,11 +62,23 @@ Everything you say between these lines follows the same rules:
 
 Say all three before the first choice:
 
-> OpenWiz is a team of AI helpers that builds software for you: you tell me your idea in your own words, and they split it into small tasks, build each one, check each other's work and add it to your project.
+> OpenWiz isn't another app you upload your project to. It's a small open-source helper on your computer that coordinates the AI tools you already use. Your logins stay with those tools, your work stays in your own GitHub, and there's no OpenWiz server to connect to.
 >
 > We’ll set up one step at a time. I’ll explain the next step and wait for you to go ahead, ask a question or change it.
 >
 > Once your project is connected, you can follow the work at openwiz.dev/app. I’ll check with you before anything is created, changed, paid for or made public.
+
+Show this picture with the opening: **You → your AI tools → your project**. OpenWiz is the conductor in the middle, coordinating the tools that build and check your changes.
+
+## Under the hood
+
+| | Agent platforms | OpenWiz |
+|---|---|---|
+| Where it runs | In the provider's app or cloud | On your computer or a machine you control |
+| Your logins | Managed by the platform | Stay with the tools you already use |
+| Your work | Stored in the platform | Kept in your own GitHub |
+| Server | Run by the provider | No OpenWiz server |
+| Who owns it | The platform provider | Apache-2.0 open source that you can copy and adapt |
 
 ## Install done
 
@@ -72,6 +91,14 @@ Say all three before the first choice:
 When something is missing, such as a GitHub account, a sign-in, or an AI helper app:
 
 > You need `<what's missing, in plain words>` first: open `<link>` and follow the steps there; it takes a few minutes. Type your own email and password only on that website's page: I never see or touch your login. Say done here when it's finished, and I'll carry on from there.
+
+## Project settings
+
+Show which agents the project settings assign to each job. After setup reads those settings back, show the agents in use for each job and link to where the assignments are saved. Say which assignments are still proposed or unverified. Introduce the coordinating helper (orchestrator), the helper that makes a change (builder) and the separate helper that checks it (reviewer) as each first appears. Use the plain meanings first.
+
+## Your business
+
+> What does your business do, and are there things or words specific to it (ontologies) that you'd like the helpers to know?
 
 ## The grill
 
@@ -104,6 +131,10 @@ When its summary is ready:
 ## Merged
 
 > Done: the change at `<pull request link>` is added to your project: `<what shipped, in one line>`. That's your first build in `<repository>`. You can see it at openwiz.dev/app.
+
+## Another AI tool
+
+> You started with one AI tool. On a rented machine, connecting another tool, such as Codex alongside Claude Code, can give you a separate helper to check the work or let you choose a tool that better fits a task. OpenWiz uses a connector (driver) to reach the machine or tool where a helper runs. Would you like to see which other tools you can connect here?
 
 ## The closing offer
 

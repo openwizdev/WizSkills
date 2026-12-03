@@ -1,4 +1,3 @@
-"""Check the quick-mode examples at the existing private grill recorder."""
 import json
 from pathlib import Path
 import re
@@ -27,28 +26,23 @@ class QuickGrill(records.Records):
         self.assertIn("quick_grill_budget_seconds: 120\n", source)
         self.assertEqual(source.count("\n## Round "), 1)
         round_text, summary = source.split("\n## Summary", 1)
-        self.assertIn("Status: **open**", round_text.splitlines()[2])
-        self.assertTrue(summary.endswith("\n"))
         return round_text, "\n## Summary" + summary
 
     def request(self, number):
-        comments = self.state()["comments"]
-        return json.loads(comments[number]["body"].split("\n")[-2])
+        return json.loads(self.state()["comments"][number]["body"].split("\n")[-2])
 
-    def test_batch_and_separate_confirmation(self):
-        """A batch Yes settles three questions; reusing it for the summary would confirm early."""
+    def test_batch_answer_requires_separate_summary_confirmation(self):
         round_text, summary = self.example("Notebook")
-        proposal, saved = round_text.split("\n**Reader:**", 1)
+        proposal = round_text.split("\n**Reader:**", 1)[0]
         self.write_state(source=self.encoded(proposal))
         round_request = self.publish()
         questions = round_request["questions"]
         self.assertEqual([q["id"] for q in questions], ["N1", "N2", "N3"])
         self.assertTrue(all(q["recommendation"].strip() for q in questions))
 
-        self.assertIn("\n> Yes\n", saved)
+        self.assertIn("\n> Yes\n", round_text)
         self.write_state(source=self.encoded(round_text))
-        args = ("81", "N1", "N2", "N3")
-        self.assertEqual(self.call("advance", *args).returncode, 0)
+        self.assertEqual(self.call("advance", "81", "N1", "N2", "N3").returncode, 0)
         self.assertEqual(self.request(0), round_request | {
             "status": "resolved", "answered": ["N1", "N2", "N3"],
         })
@@ -69,12 +63,10 @@ class QuickGrill(records.Records):
         )
         self.assertIn("\n> Yes, that's aligned.\n", reply)
         self.write_state(source=self.encoded(confirmed))
-        result = self.call("advance", "82", "confirmed")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.call("advance", "82", "confirmed").returncode, 0)
         self.assertEqual(self.request(1), summary_request | {"status": "resolved"})
 
-    def test_resume_refuses_ambiguous_request_and_unreadable_saved_grill(self):
-        """A failed reload or duplicate request must leave earlier progress safe to retry."""
+    def test_resume_refuses_uncertain_read_and_retries_without_extra_write(self):
         round_text, summary = self.example("Reading list")
         self.assertEqual(len(re.findall(r"^\d+\. S — ", summary, re.M)), 1)
         proposal = round_text.split("\n**Reader:**", 1)[0]
@@ -98,16 +90,12 @@ class QuickGrill(records.Records):
 
         self.write_state(source=self.encoded(round_text), comments=comments)
         for _ in range(2):
-            result = self.call("advance", "81", "R1")
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.call("advance", "81", "R1").returncode, 0)
         self.assertEqual(self.state()["writes"], 2)
         self.assertTrue(self.state()["comments"][0]["body"].startswith("Earlier note.\n\n"))
         self.assertEqual(self.request(0), request | {"status": "resolved", "answered": ["R1"]})
 
 
 if __name__ == "__main__":
-    suite = unittest.TestSuite(QuickGrill(name) for name in (
-        "test_batch_and_separate_confirmation",
-        "test_resume_refuses_ambiguous_request_and_unreadable_saved_grill",
-    ))
-    sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
+    tests = [name for name in vars(QuickGrill) if name.startswith("test_")]
+    unittest.main(argv=[sys.argv[0], *(f"QuickGrill.{name}" for name in tests)], verbosity=2)

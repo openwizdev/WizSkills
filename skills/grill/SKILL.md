@@ -72,6 +72,11 @@ Read [coordination](references/coordination.md) before several grills in one
 message, new IDs beside another grill, or parking and resuming. A parked grill
 is the user stopping. The Parked list is prototype questions.
 
+## Quick mode
+
+For the install's first-fleet short grill, follow [quick mode](references/quick.md)
+for the one recommended round and tiny-fleet summary.
+
 ## Fleet mode
 
 With no person in the chat, and an orchestrator, ticket or spec as the

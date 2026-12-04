@@ -49,6 +49,7 @@ Done when the user has one named recommendation with its start words, and nothin
 | `wayfind` | Map an effort too big or unclear for one grill, then hand it to `to-spec` |
 | `hill-climb` | Improve an outcome through judged candidates and human checkpoints |
 | `image` | Make a picture, a UI target or evidence from a real page |
+| `persona` | Preview and save a custom Wiz persona and theme locally |
 | `research` | Answer a factual question from primary sources before deciding |
 | `install` | Install OpenWiz from its one install line and get to the first fleet |
 | `setup` | Configure a project's issue tracker, labels and fleet settings |

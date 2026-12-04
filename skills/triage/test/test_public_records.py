@@ -130,14 +130,16 @@ def plan(data, command="plan"):
 
 
 def verification_case(**change):
-    b = {"number": 9200, "author": "synthetic-owner", "body": BRIEF_BODY, "labels": ["ready-for-agent"],
-         "milestone": "9.4.2", "comments": [{"author": "synthetic-owner", "body": APPROVAL}],
-         "last_edited_at": "2026-11-01T09:00:00Z",
-         "ready_labelled": [{"at": "2026-11-01T08:00:00Z", "by": "synthetic-user"},
-                            {"at": "2026-11-01T09:00:01Z", "by": "Synthetic-Owner"}]}
-    b.update(change)
+    brief = {
+        "number": 9200, "author": "synthetic-owner", "body": BRIEF_BODY, "labels": ["ready-for-agent"],
+        "milestone": "9.4.2", "comments": [{"author": "synthetic-owner", "body": APPROVAL}],
+        "last_edited_at": "2026-11-01T09:00:00Z",
+        "ready_labelled": [{"at": "2026-11-01T08:00:00Z", "by": "synthetic-user"},
+                           {"at": "2026-11-01T09:00:01Z", "by": "Synthetic-Owner"}],
+    }
+    brief.update(change)
     return {"report": 9101, "version": "9.4.2", "record_authors": ["openwiz[bot]", "Synthetic-Owner"],
-            "brief": b}
+            "brief": brief}
 
 
 class FeedbackPath(unittest.TestCase):
@@ -295,8 +297,9 @@ class FeedbackPath(unittest.TestCase):
         self.assertEqual((rc, out), (0, {"verified": 9200, "report": 9101}), text)
         rc, out, text = plan(verification_case(last_edited_at=None), "verify")
         self.assertEqual((rc, out), (0, {"verified": 9200, "report": 9101}), text)
-        rc, out, text = plan(verification_case(ready_labelled=[{"at": "2026-11-01T09:00:01Z", "by": "synthetic-user"},
-                                                   {"at": "2026-11-01T09:00:01Z", "by": "synthetic-owner"}]), "verify")
+        tied_events = [{"at": "2026-11-01T09:00:01Z", "by": "synthetic-user"},
+                       {"at": "2026-11-01T09:00:01Z", "by": "synthetic-owner"}]
+        rc, out, text = plan(verification_case(ready_labelled=tied_events), "verify")
         self.assertEqual((rc, out), (0, {"verified": 9200, "report": 9101}), text)
         for change, why in [
             ({"comments": []}, "approval"),
@@ -715,7 +718,8 @@ class FeedbackWrites(unittest.TestCase):
                 self.assertEqual(report_comments(calls, rep["number"]), [])
                 if brief:
                     body = issues["9201"]["body"]
-                    self.assertTrue(body.endswith(brief["body"][brief["body"].index("\n\n"):]))
+                    _, gap, release_tail = brief["body"].partition("\n\n")
+                    self.assertTrue(body.endswith(gap + release_tail))
                     self.assertEqual([line for line in body.splitlines() if line.startswith("Closes ")],
                                      ["Closes openwizdev/OpenWiz#<this brief>"])
                     self.assertEqual(admit(brief["title"], body, [out["brief"]["approval"]]),

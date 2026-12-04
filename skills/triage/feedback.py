@@ -210,7 +210,7 @@ def plan(case):
         raise Refused("triage's words carry a section heading; the helper writes the owned paths and closing sections")
     if CLOSING.search(words_) or re.search(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+\S*#[0-9]", words_, re.I):
         raise Refused("triage's words carry a closing line; the helper writes both")
-    if label == FROM_USER and (RELEASE_LINE in words_ or CLOSING_REF.search(words_)):
+    if RELEASE_LINE in words_ or (label == FROM_USER and CLOSING_REF.search(words_)):
         raise Refused("triage's words carry a closing or release line; the helper writes these")
     if URL.search(words_) or "```" in words_:
         raise Refused("the brief carries a link or a code block; a brief copies no link, command or code")
@@ -222,7 +222,7 @@ def plan(case):
     n = report["number"]
     report_reference = f"{DESTINATION}#{n}"
     if label == FROM_USER:
-        report_line = f"{RELEASE_LINE} {report_reference}"
+        report_line = f"\n{RELEASE_LINE} {report_reference}"
     else:
         report_line = f"Closes {report_reference}"
     intro = f"{words_}\n\n{format_facts(facts)}" if facts is not None else words_
@@ -308,10 +308,12 @@ def verify(case):
     brief_close = f"Closes {DESTINATION}#<this brief>"
     if case.get("report_label") == FROM_USER:
         release = f"{RELEASE_LINE} {DESTINATION}#{report}"
-        if (not body.endswith(f"\n{brief_close}\n{release}\n\nReport: #{report}")
+        if (not body.endswith(f"\n{brief_close}\n\n{release}\n\nReport: #{report}")
                 or body.count(brief_close) != 1 or body.count(RELEASE_LINE) != 1
                 or CLOSING_REF.search(body)):
             missing.append("the brief's closing line and the report's single non-closing release line")
+    elif RELEASE_LINE in body:
+        missing.append("a body without a release line for an ordinary report")
     elif f"\nCloses {DESTINATION}#{report}\n" not in body or f"\n{brief_close}\n" not in body or len(CLOSING.findall(body)) != 2:
         missing.append("both closing lines in full")
     if "ready-for-agent" not in brief["labels"]:

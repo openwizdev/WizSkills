@@ -129,6 +129,17 @@ def plan(data, command="plan"):
     return run.returncode, out, run.stdout + run.stderr
 
 
+def verification_case(**change):
+    b = {"number": 9200, "author": "synthetic-owner", "body": BRIEF_BODY, "labels": ["ready-for-agent"],
+         "milestone": "9.4.2", "comments": [{"author": "synthetic-owner", "body": APPROVAL}],
+         "last_edited_at": "2026-11-01T09:00:00Z",
+         "ready_labelled": [{"at": "2026-11-01T08:00:00Z", "by": "synthetic-user"},
+                            {"at": "2026-11-01T09:00:01Z", "by": "Synthetic-Owner"}]}
+    b.update(change)
+    return {"report": 9101, "version": "9.4.2", "record_authors": ["openwiz[bot]", "Synthetic-Owner"],
+            "brief": b}
+
+
 class FeedbackPath(unittest.TestCase):
     def assert_held(self, data, code):
         rc, out, text = plan(data)
@@ -280,20 +291,11 @@ class FeedbackPath(unittest.TestCase):
         self.assertEqual(admit(brief["title"], brief["body"], []), "", "a brief alone must not start")
 
     def test_verify_admits_only_a_complete_brief(self):
-        def brief(**change):
-            b = {"number": 9200, "author": "synthetic-owner", "body": BRIEF_BODY, "labels": ["ready-for-agent"],
-                 "milestone": "9.4.2", "comments": [{"author": "synthetic-owner", "body": APPROVAL}],
-                 "last_edited_at": "2026-11-01T09:00:00Z",
-                 "ready_labelled": [{"at": "2026-11-01T08:00:00Z", "by": "synthetic-user"},
-                                    {"at": "2026-11-01T09:00:01Z", "by": "Synthetic-Owner"}]}
-            b.update(change)
-            return {"report": 9101, "version": "9.4.2", "record_authors": ["openwiz[bot]", "Synthetic-Owner"],
-                    "brief": b}
-        rc, out, text = plan(brief(), "verify")
+        rc, out, text = plan(verification_case(), "verify")
         self.assertEqual((rc, out), (0, {"verified": 9200, "report": 9101}), text)
-        rc, out, text = plan(brief(last_edited_at=None), "verify")
+        rc, out, text = plan(verification_case(last_edited_at=None), "verify")
         self.assertEqual((rc, out), (0, {"verified": 9200, "report": 9101}), text)
-        rc, out, text = plan(brief(ready_labelled=[{"at": "2026-11-01T09:00:01Z", "by": "synthetic-user"},
+        rc, out, text = plan(verification_case(ready_labelled=[{"at": "2026-11-01T09:00:01Z", "by": "synthetic-user"},
                                                    {"at": "2026-11-01T09:00:01Z", "by": "synthetic-owner"}]), "verify")
         self.assertEqual((rc, out), (0, {"verified": 9200, "report": 9101}), text)
         for change, why in [
@@ -316,9 +318,40 @@ class FeedbackPath(unittest.TestCase):
                                  {"at": "2026-11-01T09:00:01Z", "by": "synthetic-user"}]}, "added by a record author"),
         ]:
             with self.subTest(change=str(change)[:60]):
-                rc, _, text = plan(brief(**change), "verify")
+                rc, _, text = plan(verification_case(**change), "verify")
                 self.assertEqual(rc, 1, text)
                 self.assertIn(why, text.strip().splitlines()[-1])
+
+    def test_verify_requires_a_blank_line_before_the_customer_release_line(self):
+        release = "Open until release: openwizdev/OpenWiz#9101"
+        for separator, expected in (("\n\n", 0), ("\n", 1)):
+            with self.subTest(separator=repr(separator)):
+                body = BRIEF_BODY.replace("\nCloses openwizdev/OpenWiz#9101", separator + release)
+                data = dict(verification_case(body=body), report_label="from-a-user")
+                rc, out, text = plan(data, "verify")
+                self.assertEqual(rc, expected, text)
+                if expected == 0:
+                    self.assertEqual(out, {"verified": 9200, "report": 9101})
+                else:
+                    self.assertIn("single non-closing release line", text)
+
+    def test_plan_refuses_release_line_in_ordinary_drafts(self):
+        words = WORDS + "\n\nOpen until release: openwizdev/OpenWiz#9101"
+        for route, rep in (("feedback label", report(body="Export makes no file.", labels=["feedback"])),
+                           ("marker only", report())):
+            with self.subTest(route=route):
+                self.assert_refused(case(rep, brief_body=words), "release line")
+
+    def test_verify_refuses_release_line_even_with_both_ordinary_closing_lines(self):
+        body = "Open until release: openwizdev/OpenWiz#9101\n\n" + BRIEF_BODY
+        for label in (None, "feedback"):
+            with self.subTest(label=label):
+                data = verification_case(body=body)
+                if label is not None:
+                    data["report_label"] = label
+                rc, _, text = plan(data, "verify")
+                self.assertEqual(rc, 1, text)
+                self.assertIn("release line", text)
 
     def test_only_an_untriaged_report_is_triaged(self):
         for rep, why in [
@@ -682,7 +715,7 @@ class FeedbackWrites(unittest.TestCase):
                 self.assertEqual(report_comments(calls, rep["number"]), [])
                 if brief:
                     body = issues["9201"]["body"]
-                    self.assertTrue(body.endswith(brief["body"].split("\n\n", 1)[1]))
+                    self.assertTrue(body.endswith(brief["body"][brief["body"].index("\n\n"):]))
                     self.assertEqual([line for line in body.splitlines() if line.startswith("Closes ")],
                                      ["Closes openwizdev/OpenWiz#<this brief>"])
                     self.assertEqual(admit(brief["title"], body, [out["brief"]["approval"]]),

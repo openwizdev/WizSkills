@@ -18,6 +18,7 @@
     "./skills/grill",
     "./skills/handoff",
     "./skills/hill-climb",
+    "./skills/home",
     "./skills/huntr",
     "./skills/image",
     "./skills/install",

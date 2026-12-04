@@ -41,8 +41,8 @@ large gap. Builder limits and approval gates still apply.
 
 ## Map, then ask
 
-Run [role-call](../role-call/SKILL.md) before the first question, fleet mode
-included, and record who is present before any question.
+Use [posting](references/posting.md) before the first question, including
+in fleet mode.
 
 Before any question, read the code, docs, tickets, glossary and ADRs the
 feature touches. Write the decision tree in the private file: every decision,

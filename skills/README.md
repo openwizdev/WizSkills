@@ -15,6 +15,7 @@ One folder for each skill: `skills/<name>/SKILL.md`, its `agents/openai.yaml`, a
 | [`grill`](grill/SKILL.md) |
 | [`handoff`](handoff/SKILL.md) |
 | [`hill-climb`](hill-climb/SKILL.md) |
+| [`home`](home/SKILL.md) |
 | [`huntr`](huntr/SKILL.md) |
 | [`image`](image/SKILL.md) |
 | [`install`](install/SKILL.md) |

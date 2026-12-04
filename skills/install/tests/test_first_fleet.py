@@ -928,6 +928,30 @@ class Launch(unittest.TestCase):
             self.assertIn(line, watch)
         self.assertEqual(stat.S_IMODE(j.state.stat().st_mode), 0o600, 'owner-only state')
 
+    def test_progress_links_to_verified_tasks_and_refuses_duplicate_task_rows(self):
+        j = Journey(self)
+        j.replay(until='watch')
+        before = j.state.read_bytes()
+        view = j.fleet_view(['building', 'in_review', 'ready', 'blocked', 'blocked'])
+        j.queue({'fleet': [{'exit': 0, 'stdout': view}]})
+        good = j.helper(['progress', '--spec', '900'])
+        self.assertEqual(good.returncode, 0, good.stdout)
+        self.assertIn('https://github.com/%s/issues/900' % REPO, good.stdout)
+        self.assertIn('https://github.com/%s/issues/902' % REPO, good.stdout)
+
+        view['data']['tickets'].append(view['data']['tickets'][0])
+        j.queue({'fleet': [{'exit': 0, 'stdout': view}]})
+        failed = j.helper(['progress', '--spec', '900'])
+        self.assertEqual(failed.returncode, 1, failed.stdout)
+        self.assertNotIn('/issues/902', failed.stdout)
+        self.assertEqual(j.state.read_bytes(), before)
+        view['data']['tickets'].pop()
+        j.queue({'fleet': [{'exit': 0, 'stdout': view}]})
+        retried = j.helper(['progress', '--spec', '900'])
+        self.assertEqual(retried.returncode, 0, retried.stdout)
+        self.assertIn('Activity: https://github.com/%s/issues/902' % REPO, retried.stdout)
+        self.assertEqual(j.state.read_bytes(), before)
+
     def test_local_progress_reads_github_only_and_never_cloudroom(self):
         j = Journey(self)
         j.replay(until='watch')
@@ -1380,11 +1404,10 @@ class LocalSession(unittest.TestCase):
         lines = yes.stdout.splitlines()
         for line in NEEDS_YOU.splitlines():
             self.assertIn(line, lines, "the session's own ticks and stop are shown in the chat")
-        self.assertLess(lines.index('The plan passed its checks, so the helpers started right here in this chat: 3 AI helpers, '
-                                    'each building one small task, and each next step starts as soon as one finishes. Watch '
-                                    'them here and at openwiz.dev/app, and keep this chat open: it stops here when it '
-                                    'needs you, for example to add a checked change to your project.'),
-                        lines.index(NEEDS_YOU.splitlines()[0]))
+        opening = next(line for line in lines if line.startswith('The plan passed its checks'))
+        self.assertIn('Keep this chat open', opening)
+        self.assertIn('when they need a decision', opening)
+        self.assertLess(lines.index(opening), lines.index(NEEDS_YOU.splitlines()[0]))
         self.assertNotIn("launch-fleet's Launch section", yes.stdout, 'no handoff for the orchestrator to follow')
         self.assertIn('launch --spec 900 --heartbeat', yes.stdout, 'the opt-in is offered after the session')
         self.assertEqual(road.spawns(), [])
@@ -2302,6 +2325,28 @@ class Resume(unittest.TestCase):
                 j.tool(turn)
         self.assertIn('progress --spec 900', self.next(j))
 
+    def test_the_detail_choice_resumes_without_changing_existing_fleet_state(self):
+        j = Journey(self)
+        j.replay(until='watch')
+        saved = json.loads(j.state.read_text())
+        before = j.state.read_bytes()
+        unset = j.helper(['detail'])
+        self.assertEqual(unset.returncode, 0, unset.stdout)
+        self.assertIn('Detail: not chosen.', unset.stdout)
+        self.assertEqual(j.state.read_bytes(), before)
+        writes = j.gh_creates()
+        for level in ('under-the-hood', 'results-first'):
+            changed = j.helper(['detail', '--level', level])
+            self.assertEqual(changed.returncode, 0, changed.stdout)
+            self.assertEqual(json.loads(j.state.read_text()), dict(saved, detail=level))
+            resumed = self.next(j)
+            self.assertIn('Next: watch.', resumed)
+            self.assertIn('Detail: %s.' % level, resumed)
+        invalid = j.helper(['detail', '--level', 'everything'])
+        self.assertEqual(invalid.returncode, 2, invalid.stdout)
+        self.assertEqual(json.loads(j.state.read_text()), dict(saved, detail='results-first'))
+        self.assertEqual(j.gh_creates(), writes)
+
     def test_an_interrupted_or_withdrawn_step_is_resumed_not_skipped(self):
         j = Journey(self)
         self.assertEqual(j.helper(['where', '--agents', 'cloud', '--yes']).returncode, 0)
@@ -2548,7 +2593,7 @@ class OneSetupPullRequest(unittest.TestCase):
     def setting(self, j, *more):
         return j.helper(['setting', '--setup-state', str(j.setup_dir), '--build', str(j.build), *more])
 
-    def test_the_defaults_are_one_block_and_one_yes_records_all_of_them(self):
+    def test_the_defaults_confirmation_saves_choices_without_applying_effects(self):
         j = self.road()
         shown = j.helper(['defaults', '--options', str(j.options)])
         self.assertEqual(shown.returncode, 12, shown.stdout + shown.stderr)
@@ -2564,7 +2609,12 @@ class OneSetupPullRequest(unittest.TestCase):
         self.assertEqual(sum('?' in line for line in lines), 1, 'one question for the whole block')
         self.assertNotIn('defaults', self.saved(j), 'the preview records nothing')
         self.assertNotRegex(shown.stdout, r'(?i)permission mode', 'the mode is never in the block')
-        self.yes(j)
+        self.issues(j)
+        existing_service = self.saved(j)['service']
+        picked = self.yes(j)
+        self.assertIn('ask before applying it', picked.stdout)
+        self.assertEqual(self.saved(j)['service'], existing_service)
+        self.assertEqual(self.opened(j), [])
         self.assertEqual(self.saved(j)['defaults'], {
             'operator': 'synthetic-owner', 'service_issue': 'new', 'harness': OPUS[0], 'model': OPUS[1],
             'effort': OPUS[2], 'reviewer': list(CODEX), 'identity': 'personal_login'},
@@ -2798,6 +2848,7 @@ class OneSetupPullRequest(unittest.TestCase):
         first = j.helper(['next', '--setup-state', str(j.setup_dir)])
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertEqual(first.stdout.splitlines()[0], 'Next: connect.', first.stdout)
+        self.assertIn('ask for a fresh yes', first.stdout)
         self.assertIn('service-issue --yes', first.stdout)
         refused = self.setting(j, '--yes')
         self.assertEqual(refused.returncode, 5, refused.stdout + refused.stderr)

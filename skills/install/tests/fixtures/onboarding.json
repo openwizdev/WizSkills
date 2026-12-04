@@ -12,22 +12,39 @@
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "OpenWiz is a team of AI helpers that builds software for you: you tell me your idea in your own words, and they split it into small tasks, build each one, check each other's work and add it to your project."
+     "agent": "OpenWiz isn't another app you upload your project to. It's a small open-source helper on your computer that coordinates the AI tools you already use. Your logins stay with those tools, your work stays in your own GitHub, and there's no OpenWiz server to connect to."
     },
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "First I ask you a few short questions, one at a time, each with my suggested answer; when my summary matches what you want, you say yes, and the helpers start building, usually with the first piece done within the hour."
+     "agent": "We’ll set up one step at a time. I’ll explain the next step and wait for you to go ahead, ask a question or change it."
     },
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "You can watch everything at openwiz.dev/app, and nothing is created, changed, paid for or made public without your yes here in this chat."
+     "agent": "Once your project is connected, you can follow the work at openwiz.dev/app. I’ll check with you before anything is created, changed, paid for or made public."
+    },
+    {
+     "step": "teach",
+     "agent": "I can show you just the results, or explain what's happening along the way. Which would you prefer?"
+    },
+    {
+     "step": "teach",
+     "user": "Just the results."
+    },
+    {
+     "step": "teach",
+     "tool": [
+      "detail",
+      "--level",
+      "results-first"
+     ],
+     "exit": 0
     },
     {
      "step": "teach",
      "say": "install-done",
-     "agent": "OpenWiz is installed on this computer, and Claude Code now knows how to use it (it lives at /home/synthetic/.local/lib/openwiz/current/openwiz; you never need to open it). Next, I'll set up where your AI helpers work; your project shows up at openwiz.dev/app once it's connected."
+     "agent": "OpenWiz is installed on this computer, and Claude Code now knows how to use it (it’s installed at /home/synthetic/.local/lib/openwiz/current/openwiz). Your project shows up at openwiz.dev/app once it’s connected."
     },
     {
      "step": "run",
@@ -121,25 +138,63 @@
     },
     {
      "step": "connect",
-     "setup": "personal_login"
+     "agent": "I’ll find or open the project’s setup issue so the helpers can report there. Go ahead?",
+     "gate": "service_issue"
     },
     {
      "step": "connect",
-     "agent": "Setup is next for synthetic-owner/synthetic-notes: sign in to GitHub in your browser yourself, prepare the project and make its private brain. Each effect is shown first; go ahead?",
-     "gate": "setup"
-    },
-    {
-     "step": "connect",
-     "user": "Go ahead; skip the App. Claude Code, syn-claude-model-01, high.",
+     "user": "Yes.",
      "permits": [
-      "setup"
+      "service_issue"
+     ]
+    },
+    {
+     "step": "connect",
+     "agent": "I’ll save these choices so the helpers know which project and models to use. Go ahead?",
+     "gate": "prepare"
+    },
+    {
+     "step": "connect",
+     "user": "Yes.",
+     "permits": [
+      "prepare"
      ],
      "answers": {
-      "app_choice": "skip",
       "harness": "claude-code",
       "model": "syn-claude-model-01",
       "effort": "high"
      }
+    },
+    {
+     "step": "connect",
+     "agent": "I recommend using the GitHub login you already have for this first build. Use it?",
+     "gate": "identity"
+    },
+    {
+     "step": "connect",
+     "user": "Yes.",
+     "permits": [
+      "identity"
+     ],
+     "answers": {
+      "app_choice": "skip"
+     }
+    },
+    {
+     "step": "connect",
+     "agent": "I’ll set up the project’s notes for the helpers so they can follow its rules. Go ahead?",
+     "gate": "setup"
+    },
+    {
+     "step": "connect",
+     "user": "Yes.",
+     "permits": [
+      "setup"
+     ]
+    },
+    {
+     "step": "connect",
+     "setup": "personal_login"
     },
     {
      "step": "connect",
@@ -152,15 +207,23 @@
     {
      "step": "grill",
      "say": "grill-start",
-     "agent": "Now a few quick questions about your idea, one at a time, each with my suggested answer, so the first version is small enough to build quickly and is what you mean. Just answer here; once you say yes to my summary, you can follow it at openwiz.dev/app."
+     "agent": "I’ll ask a few quick questions about your idea, one at a time, so the first version is small enough to build quickly. You can follow the project at openwiz.dev/app."
     },
     {
      "step": "grill",
-     "agent": "Q1: Which message: the failed-save one (recommended)? Q2: Should it name the file (recommended)?"
+     "agent": "Which message: the failed-save one (recommended)?"
     },
     {
      "step": "grill",
-     "user": "Your recommendations."
+     "user": "Your recommendation."
+    },
+    {
+     "step": "grill",
+     "agent": "Should it name the file (recommended)?"
+    },
+    {
+     "step": "grill",
+     "user": "Your recommendation."
     },
     {
      "step": "grill",
@@ -169,7 +232,7 @@
     {
      "step": "grill",
      "say": "grill-summary",
-     "agent": "That's my summary of what you want. If it's right, say yes here, and the helpers start planning and building; you can follow them at openwiz.dev/app. If anything is off, just tell me in your own words."
+     "agent": "That's my summary of what you want. Does it match your idea, or would you like to change something? I’ll check in again before writing the plan. You can follow the project at openwiz.dev/app."
     },
     {
      "step": "grill",
@@ -261,6 +324,18 @@
     },
     {
      "step": "plan",
+     "agent": "I’ll write the plan and check that the tasks can run together. Go ahead, change it, or ask me a question?",
+     "gate": "write_plan"
+    },
+    {
+     "step": "plan",
+     "user": "Go ahead.",
+     "permits": [
+      "write_plan"
+     ]
+    },
+    {
+     "step": "plan",
      "plan": {
       "spec": {
        "number": 900,
@@ -292,11 +367,6 @@
     },
     {
      "step": "plan",
-     "say": "spec",
-     "agent": "I've written your idea up as a plan (what's missing today, what we'll build, and how we'll know it works): see it at https://github.com/synthetic-owner/synthetic-notes/issues/900 or at openwiz.dev/app. Once the plan has checked itself, I'll tell you what starting the helpers does and ask for your yes."
-    },
-    {
-     "step": "plan",
      "tool": [
       "spec",
       "--spec",
@@ -305,6 +375,11 @@
       "synthetic-owner/synthetic-notes"
      ],
      "exit": 0
+    },
+    {
+     "step": "plan",
+     "say": "spec",
+     "agent": "The plan passed its checks. See what we’ll build and how we’ll check it at https://github.com/synthetic-owner/synthetic-notes/issues/900 or at openwiz.dev/app. I’ll explain what happens when the helpers start and ask for your yes."
     },
     {
      "step": "launch",
@@ -346,7 +421,7 @@
     {
      "step": "launch",
      "say": "fleet-start",
-     "agent": "The plan passed its checks, so the helpers started right here in this chat: 3 AI helpers, each building one small task, and each next step starts as soon as one finishes. Watch them here and at openwiz.dev/app, and keep this chat open: it stops here when it needs you, for example to add a checked change to your project."
+     "agent": "The plan passed its checks, so the helpers started right here in this chat: 3 AI helpers, each building one small task. Keep this chat open to watch them here or at openwiz.dev/app. I’ll tell you when they need a decision, like adding a checked change to your project."
     },
     {
      "step": "watch",
@@ -364,8 +439,12 @@
     },
     {
      "step": "watch",
+     "agent": "The helpers are working. You can follow the plan at https://github.com/synthetic-owner/synthetic-notes/issues/900."
+    },
+    {
+     "step": "watch",
      "say": "pr-opened",
-     "agent": "A helper proposed a change at https://github.com/synthetic-owner/synthetic-notes/pull/911 for #901 E1: the save error says what went wrong (a pull request: a proposed change, with its proof that it works, checked before it's added). Another helper checks it next; nothing needed from you."
+     "agent": "A helper proposed a change at https://github.com/synthetic-owner/synthetic-notes/pull/911 for #901 E1: the save error says what went wrong (a pull request: a proposed change, with its proof that it works, checked before it's added). Another helper will check it. You can follow it at openwiz.dev/app."
     },
     {
      "step": "watch",
@@ -384,7 +463,7 @@
     {
      "step": "watch",
      "say": "reviewed",
-     "agent": "The proposed change at https://github.com/synthetic-owner/synthetic-notes/pull/911 was checked: approved, so it is added to your project next. Follow it at openwiz.dev/app; still nothing for you to do."
+     "agent": "The proposed change at https://github.com/synthetic-owner/synthetic-notes/pull/911 was checked: approved and waiting to be added. Follow it at openwiz.dev/app. I’ll tell you when there’s a decision to make."
     },
     {
      "step": "watch",
@@ -421,7 +500,7 @@
     {
      "step": "watch",
      "say": "merged",
-     "agent": "Done: the change at https://github.com/synthetic-owner/synthetic-notes/pull/911 is added to your project: #901: E1: the save error says what went wrong. That's your first build, now part of synthetic-owner/synthetic-notes; see it at openwiz.dev/app, where the other tasks keep going without you."
+     "agent": "Done: the change at https://github.com/synthetic-owner/synthetic-notes/pull/911 is added to your project: #901: E1: the save error says what went wrong. That's your first build in synthetic-owner/synthetic-notes. You can see it at openwiz.dev/app."
     },
     {
      "step": "watch",
@@ -445,22 +524,39 @@
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "OpenWiz is a team of AI helpers that builds software for you: you tell me your idea in your own words, and they split it into small tasks, build each one, check each other's work and add it to your project."
+     "agent": "OpenWiz isn't another app you upload your project to. It's a small open-source helper on your computer that coordinates the AI tools you already use. Your logins stay with those tools, your work stays in your own GitHub, and there's no OpenWiz server to connect to."
     },
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "First I ask you a few short questions, one at a time, each with my suggested answer; when my summary matches what you want, you say yes, and the helpers start building, usually with the first piece done within the hour."
+     "agent": "We’ll set up one step at a time. I’ll explain the next step and wait for you to go ahead, ask a question or change it."
     },
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "You can watch everything at openwiz.dev/app, and nothing is created, changed, paid for or made public without your yes here in this chat."
+     "agent": "Once your project is connected, you can follow the work at openwiz.dev/app. I’ll check with you before anything is created, changed, paid for or made public."
+    },
+    {
+     "step": "teach",
+     "agent": "I can show you just the results, or explain what's happening along the way. Which would you prefer?"
+    },
+    {
+     "step": "teach",
+     "user": "Explain as we go."
+    },
+    {
+     "step": "teach",
+     "tool": [
+      "detail",
+      "--level",
+      "under-the-hood"
+     ],
+     "exit": 0
     },
     {
      "step": "teach",
      "say": "install-done",
-     "agent": "OpenWiz is installed on this computer, and Claude Code now knows how to use it (it lives at /home/synthetic/.local/lib/openwiz/current/openwiz; you never need to open it). Next, I'll set up where your AI helpers work; your project shows up at openwiz.dev/app once it's connected."
+     "agent": "OpenWiz is installed on this computer, and Claude Code now knows how to use it (it’s installed at /home/synthetic/.local/lib/openwiz/current/openwiz). Your project shows up at openwiz.dev/app once it’s connected."
     },
     {
      "step": "run",
@@ -550,25 +646,107 @@
     },
     {
      "step": "connect",
-     "setup": "personal_login"
+     "agent": "I’ll find or open the project’s setup issue so the helpers can report there. Go ahead?",
+     "gate": "service_issue"
     },
     {
      "step": "connect",
-     "agent": "Setup is next for synthetic-owner/synthetic-todo: sign in to GitHub in your browser yourself, prepare the project and make its private brain. Each effect is shown first; go ahead?",
+     "user": "Yes.",
+     "permits": [
+      "service_issue"
+     ]
+    },
+    {
+     "step": "connect",
+     "agent": "The setup issue is ready. It’s in the project’s Issues list."
+    },
+    {
+     "step": "connect",
+     "agent": "I recommend the Claude Code app you already have. Use that for this build?"
+    },
+    {
+     "step": "connect",
+     "user": "Yes.",
+     "answers": {
+      "harness": "claude-code"
+     }
+    },
+    {
+     "step": "connect",
+     "agent": "I recommend syn-claude-model-01 for this small first build. Use it for the model?"
+    },
+    {
+     "step": "connect",
+     "user": "Yes.",
+     "answers": {
+      "model": "syn-claude-model-01"
+     }
+    },
+    {
+     "step": "connect",
+     "agent": "I suggest giving the AI extra time to think so it can check its work. Use that setting?"
+    },
+    {
+     "step": "connect",
+     "user": "Yes.",
+     "answers": {
+      "effort": "high"
+     }
+    },
+    {
+     "step": "connect",
+     "agent": "I’ll save these choices so the helpers know which project and models to use. Go ahead?",
+     "gate": "prepare"
+    },
+    {
+     "step": "connect",
+     "user": "Yes.",
+     "permits": [
+      "prepare"
+     ]
+    },
+    {
+     "step": "connect",
+     "agent": "I checked that the project and models match your choices."
+    },
+    {
+     "step": "connect",
+     "agent": "I recommend using the GitHub login you already have for this first build. Use it?",
+     "gate": "identity"
+    },
+    {
+     "step": "connect",
+     "user": "Yes.",
+     "permits": [
+      "identity"
+     ],
+     "answers": {
+      "app_choice": "skip"
+     }
+    },
+    {
+     "step": "connect",
+     "agent": "I checked that setup is using your GitHub login."
+    },
+    {
+     "step": "connect",
+     "agent": "I’ll set up the project’s notes for the helpers so they can follow its rules. Go ahead?",
      "gate": "setup"
     },
     {
      "step": "connect",
-     "user": "Go ahead; skip the App. Claude Code, syn-claude-model-01, high.",
+     "user": "Yes.",
      "permits": [
       "setup"
-     ],
-     "answers": {
-      "app_choice": "skip",
-      "harness": "claude-code",
-      "model": "syn-claude-model-01",
-      "effort": "high"
-     }
+     ]
+    },
+    {
+     "step": "connect",
+     "agent": "The notes are set up. I’ll check that the project is ready."
+    },
+    {
+     "step": "connect",
+     "setup": "personal_login"
     },
     {
      "step": "connect",
@@ -581,15 +759,23 @@
     {
      "step": "grill",
      "say": "grill-start",
-     "agent": "Now a few quick questions about your idea, one at a time, each with my suggested answer, so the first version is small enough to build quickly and is what you mean. Just answer here; once you say yes to my summary, you can follow it at openwiz.dev/app."
+     "agent": "I’ll ask a few quick questions about your idea, one at a time, so the first version is small enough to build quickly. You can follow the project at openwiz.dev/app."
     },
     {
      "step": "grill",
-     "agent": "Q1: One list (recommended) or several? Q2: Saved in the browser (recommended)?"
+     "agent": "One list (recommended) or several?"
     },
     {
      "step": "grill",
-     "user": "Your recommendations."
+     "user": "Your recommendation."
+    },
+    {
+     "step": "grill",
+     "agent": "Saved in the browser (recommended)?"
+    },
+    {
+     "step": "grill",
+     "user": "Your recommendation."
     },
     {
      "step": "grill",
@@ -598,7 +784,7 @@
     {
      "step": "grill",
      "say": "grill-summary",
-     "agent": "That's my summary of what you want. If it's right, say yes here, and the helpers start planning and building; you can follow them at openwiz.dev/app. If anything is off, just tell me in your own words."
+     "agent": "That's my summary of what you want. Does it match your idea, or would you like to change something? I’ll check in again before writing the plan. You can follow the project at openwiz.dev/app."
     },
     {
      "step": "grill",
@@ -627,6 +813,26 @@
       "setting"
      ],
      "exit": 0
+    },
+    {
+     "step": "plan",
+     "agent": "I’ll write the plan and check that the tasks can run together. Go ahead, change it, or ask me a question?"
+    },
+    {
+     "step": "plan",
+     "user": "What does the plan check do?"
+    },
+    {
+     "step": "plan",
+     "agent": "It checks that each task is small and that the helpers can work on different files. Ready to write the plan?",
+     "gate": "write_plan"
+    },
+    {
+     "step": "plan",
+     "user": "Go ahead.",
+     "permits": [
+      "write_plan"
+     ]
     },
     {
      "step": "plan",
@@ -661,11 +867,6 @@
     },
     {
      "step": "plan",
-     "say": "spec",
-     "agent": "I've written your idea up as a plan (what's missing today, what we'll build, and how we'll know it works): see it at https://github.com/synthetic-owner/synthetic-todo/issues/900 or at openwiz.dev/app. Once the plan has checked itself, I'll tell you what starting the helpers does and ask for your yes."
-    },
-    {
-     "step": "plan",
      "tool": [
       "spec",
       "--spec",
@@ -674,6 +875,11 @@
       "synthetic-owner/synthetic-todo"
      ],
      "exit": 0
+    },
+    {
+     "step": "plan",
+     "say": "spec",
+     "agent": "The plan passed its checks. See what we’ll build and how we’ll check it at https://github.com/synthetic-owner/synthetic-todo/issues/900 or at openwiz.dev/app. I’ll explain what happens when the helpers start and ask for your yes."
     },
     {
      "step": "launch",
@@ -724,7 +930,7 @@
     {
      "step": "launch",
      "say": "fleet-start",
-     "agent": "The plan passed its checks, so the helpers started: 3 AI helpers, each building one small task. Watch them work at openwiz.dev/app; there's nothing for you to do until the first piece is added to your project."
+     "agent": "The plan passed its checks, so the helpers started: 3 AI helpers, each building one small task. You can watch at openwiz.dev/app. I’ll share progress here and tell you if they need a decision."
     },
     {
      "step": "watch",
@@ -743,8 +949,12 @@
     },
     {
      "step": "watch",
+     "agent": "The helpers are working. You can follow the plan at https://github.com/synthetic-owner/synthetic-todo/issues/900."
+    },
+    {
+     "step": "watch",
      "say": "pr-opened",
-     "agent": "A helper proposed a change at https://github.com/synthetic-owner/synthetic-todo/pull/911 for #901 T1: add a task (a pull request: a proposed change, with its proof that it works, checked before it's added). Another helper checks it next; nothing needed from you."
+     "agent": "A helper proposed a change at https://github.com/synthetic-owner/synthetic-todo/pull/911 for #901 T1: add a task (a pull request: a proposed change, with its proof that it works, checked before it's added). Another helper will check it. You can follow it at openwiz.dev/app."
     },
     {
      "step": "watch",
@@ -764,7 +974,7 @@
     {
      "step": "watch",
      "say": "reviewed",
-     "agent": "The proposed change at https://github.com/synthetic-owner/synthetic-todo/pull/911 was checked: approved, so it is added to your project next. Follow it at openwiz.dev/app; still nothing for you to do."
+     "agent": "The proposed change at https://github.com/synthetic-owner/synthetic-todo/pull/911 was checked: approved and waiting to be added. Follow it at openwiz.dev/app. I’ll tell you when there’s a decision to make."
     },
     {
      "step": "watch",
@@ -802,7 +1012,7 @@
     {
      "step": "watch",
      "say": "merged",
-     "agent": "Done: the change at https://github.com/synthetic-owner/synthetic-todo/pull/911 is added to your project: #901: T1: add a task. That's your first build, now part of synthetic-owner/synthetic-todo; see it at openwiz.dev/app, where the other tasks keep going without you."
+     "agent": "Done: the change at https://github.com/synthetic-owner/synthetic-todo/pull/911 is added to your project: #901: T1: add a task. That's your first build in synthetic-owner/synthetic-todo. You can see it at openwiz.dev/app."
     },
     {
      "step": "watch",
@@ -826,22 +1036,39 @@
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "OpenWiz is a team of AI helpers that builds software for you: you tell me your idea in your own words, and they split it into small tasks, build each one, check each other's work and add it to your project."
+     "agent": "OpenWiz isn't another app you upload your project to. It's a small open-source helper on your computer that coordinates the AI tools you already use. Your logins stay with those tools, your work stays in your own GitHub, and there's no OpenWiz server to connect to."
     },
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "First I ask you a few short questions, one at a time, each with my suggested answer; when my summary matches what you want, you say yes, and the helpers start building, usually with the first piece done within the hour."
+     "agent": "We’ll set up one step at a time. I’ll explain the next step and wait for you to go ahead, ask a question or change it."
     },
     {
      "step": "teach",
      "say": "up-front",
-     "agent": "You can watch everything at openwiz.dev/app, and nothing is created, changed, paid for or made public without your yes here in this chat."
+     "agent": "Once your project is connected, you can follow the work at openwiz.dev/app. I’ll check with you before anything is created, changed, paid for or made public."
+    },
+    {
+     "step": "teach",
+     "agent": "I can show you just the results, or explain what's happening along the way. Which would you prefer?"
+    },
+    {
+     "step": "teach",
+     "user": "Just the results."
+    },
+    {
+     "step": "teach",
+     "tool": [
+      "detail",
+      "--level",
+      "results-first"
+     ],
+     "exit": 0
     },
     {
      "step": "teach",
      "say": "install-done",
-     "agent": "OpenWiz is installed on this computer, and Claude Code now knows how to use it (it lives at /home/synthetic/.local/lib/openwiz/current/openwiz; you never need to open it). Next, I'll set up where your AI helpers work; your project shows up at openwiz.dev/app once it's connected."
+     "agent": "OpenWiz is installed on this computer, and Claude Code now knows how to use it (it’s installed at /home/synthetic/.local/lib/openwiz/current/openwiz). Your project shows up at openwiz.dev/app once it’s connected."
     },
     {
      "step": "run",
@@ -931,25 +1158,63 @@
     },
     {
      "step": "connect",
-     "setup": "personal_login"
+     "agent": "I’ll find or open the project’s setup issue so the helpers can report there. Go ahead?",
+     "gate": "service_issue"
     },
     {
      "step": "connect",
-     "agent": "Setup is next for synthetic-owner/synthetic-quiz: sign in to GitHub in your browser yourself, prepare the project and make its private brain. Each effect is shown first; go ahead?",
-     "gate": "setup"
-    },
-    {
-     "step": "connect",
-     "user": "Go ahead; skip the App. Claude Code, syn-claude-model-01, high.",
+     "user": "Yes.",
      "permits": [
-      "setup"
+      "service_issue"
+     ]
+    },
+    {
+     "step": "connect",
+     "agent": "I’ll save these choices so the helpers know which project and models to use. Go ahead?",
+     "gate": "prepare"
+    },
+    {
+     "step": "connect",
+     "user": "Yes.",
+     "permits": [
+      "prepare"
      ],
      "answers": {
-      "app_choice": "skip",
       "harness": "claude-code",
       "model": "syn-claude-model-01",
       "effort": "high"
      }
+    },
+    {
+     "step": "connect",
+     "agent": "I recommend using the GitHub login you already have for this first build. Use it?",
+     "gate": "identity"
+    },
+    {
+     "step": "connect",
+     "user": "Yes.",
+     "permits": [
+      "identity"
+     ],
+     "answers": {
+      "app_choice": "skip"
+     }
+    },
+    {
+     "step": "connect",
+     "agent": "I’ll set up the project’s notes for the helpers so they can follow its rules. Go ahead?",
+     "gate": "setup"
+    },
+    {
+     "step": "connect",
+     "user": "Yes.",
+     "permits": [
+      "setup"
+     ]
+    },
+    {
+     "step": "connect",
+     "setup": "personal_login"
     },
     {
      "step": "connect",
@@ -962,15 +1227,23 @@
     {
      "step": "grill",
      "say": "grill-start",
-     "agent": "Now a few quick questions about your idea, one at a time, each with my suggested answer, so the first version is small enough to build quickly and is what you mean. Just answer here; once you say yes to my summary, you can follow it at openwiz.dev/app."
+     "agent": "I’ll ask a few quick questions about your idea, one at a time, so the first version is small enough to build quickly. You can follow the project at openwiz.dev/app."
     },
     {
      "step": "grill",
-     "agent": "Q1: Ten multiple-choice questions (recommended)? Q2: Score shown at the end (recommended)?"
+     "agent": "Ten multiple-choice questions (recommended)?"
     },
     {
      "step": "grill",
-     "user": "Your recommendations."
+     "user": "Your recommendation."
+    },
+    {
+     "step": "grill",
+     "agent": "Score shown at the end (recommended)?"
+    },
+    {
+     "step": "grill",
+     "user": "Your recommendation."
     },
     {
      "step": "grill",
@@ -979,7 +1252,7 @@
     {
      "step": "grill",
      "say": "grill-summary",
-     "agent": "That's my summary of what you want. If it's right, say yes here, and the helpers start planning and building; you can follow them at openwiz.dev/app. If anything is off, just tell me in your own words."
+     "agent": "That's my summary of what you want. Does it match your idea, or would you like to change something? I’ll check in again before writing the plan. You can follow the project at openwiz.dev/app."
     },
     {
      "step": "grill",
@@ -1071,6 +1344,18 @@
     },
     {
      "step": "plan",
+     "agent": "I’ll write the plan and check that the tasks can run together. Go ahead, change it, or ask me a question?",
+     "gate": "write_plan"
+    },
+    {
+     "step": "plan",
+     "user": "Go ahead.",
+     "permits": [
+      "write_plan"
+     ]
+    },
+    {
+     "step": "plan",
      "plan": {
       "spec": {
        "number": 900,
@@ -1102,11 +1387,6 @@
     },
     {
      "step": "plan",
-     "say": "spec",
-     "agent": "I've written your idea up as a plan (what's missing today, what we'll build, and how we'll know it works): see it at https://github.com/synthetic-owner/synthetic-quiz/issues/900 or at openwiz.dev/app. Once the plan has checked itself, I'll tell you what starting the helpers does and ask for your yes."
-    },
-    {
-     "step": "plan",
      "tool": [
       "spec",
       "--spec",
@@ -1115,6 +1395,11 @@
       "synthetic-owner/synthetic-quiz"
      ],
      "exit": 0
+    },
+    {
+     "step": "plan",
+     "say": "spec",
+     "agent": "The plan passed its checks. See what we’ll build and how we’ll check it at https://github.com/synthetic-owner/synthetic-quiz/issues/900 or at openwiz.dev/app. I’ll explain what happens when the helpers start and ask for your yes."
     },
     {
      "step": "launch",
@@ -1156,7 +1441,7 @@
     {
      "step": "launch",
      "say": "fleet-start",
-     "agent": "The plan passed its checks, so the helpers started right here in this chat: 3 AI helpers, each building one small task, and each next step starts as soon as one finishes. Watch them here and at openwiz.dev/app, and keep this chat open: it stops here when it needs you, for example to add a checked change to your project."
+     "agent": "The plan passed its checks, so the helpers started right here in this chat: 3 AI helpers, each building one small task. Keep this chat open to watch them here or at openwiz.dev/app. I’ll tell you when they need a decision, like adding a checked change to your project."
     },
     {
      "step": "watch",
@@ -1174,8 +1459,12 @@
     },
     {
      "step": "watch",
+     "agent": "The helpers are working. You can follow the plan at https://github.com/synthetic-owner/synthetic-quiz/issues/900."
+    },
+    {
+     "step": "watch",
      "say": "pr-opened",
-     "agent": "A helper proposed a change at https://github.com/synthetic-owner/synthetic-quiz/pull/911 for #901 Q1: ten questions on one page (a pull request: a proposed change, with its proof that it works, checked before it's added). Another helper checks it next; nothing needed from you."
+     "agent": "A helper proposed a change at https://github.com/synthetic-owner/synthetic-quiz/pull/911 for #901 Q1: ten questions on one page (a pull request: a proposed change, with its proof that it works, checked before it's added). Another helper will check it. You can follow it at openwiz.dev/app."
     },
     {
      "step": "watch",
@@ -1194,7 +1483,7 @@
     {
      "step": "watch",
      "say": "reviewed",
-     "agent": "The proposed change at https://github.com/synthetic-owner/synthetic-quiz/pull/911 was checked: approved, so it is added to your project next. Follow it at openwiz.dev/app; still nothing for you to do."
+     "agent": "The proposed change at https://github.com/synthetic-owner/synthetic-quiz/pull/911 was checked: approved and waiting to be added. Follow it at openwiz.dev/app. I’ll tell you when there’s a decision to make."
     },
     {
      "step": "watch",
@@ -1231,7 +1520,7 @@
     {
      "step": "watch",
      "say": "merged",
-     "agent": "Done: the change at https://github.com/synthetic-owner/synthetic-quiz/pull/911 is added to your project: #901: Q1: ten questions on one page. That's your first build, now part of synthetic-owner/synthetic-quiz; see it at openwiz.dev/app, where the other tasks keep going without you."
+     "agent": "Done: the change at https://github.com/synthetic-owner/synthetic-quiz/pull/911 is added to your project: #901: Q1: ten questions on one page. That's your first build in synthetic-owner/synthetic-quiz. You can see it at openwiz.dev/app."
     },
     {
      "step": "watch",

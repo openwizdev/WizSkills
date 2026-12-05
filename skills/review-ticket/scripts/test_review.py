@@ -1549,6 +1549,39 @@ class Review(unittest.TestCase):
                 self.assertTrue(out.stdout.startswith("stop: "), out.stdout)
                 self.assertEqual(self.state()["writes"], 0)
 
+    def test_existing_short_or_bottom_verdict_blocks_duplicate_review_at_same_head(self):
+        blocked = {
+            "bottom-line 7-char approve": f"## Review #7 at {OLD[:7]}\n\nLooks good.\n\nVERDICT: APPROVE at {OLD[:7]}\n",
+            "bottom-line 40-char changes": f"Review #7 at {OLD[:7]}\n\nVERDICT: CHANGES at {OLD}\n",
+            "first-line 7-char approve": f"VERDICT: APPROVE at {OLD[:7]}\n\nLooks good.\n",
+            "bold backticked verdict": f"Summary\n\n**VERDICT: APPROVE at `{OLD[:7]}`**\n",
+        }
+        for name, comment in blocked.items():
+            with self.subTest(blocked=name):
+                self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}}, comments=[report(comment)])
+                pin_out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+                self.assertEqual((pin_out.returncode, pin_out.stdout.strip()),
+                                 (1, f"stop: already reported at {OLD}"), pin_out.stdout + pin_out.stderr)
+                post_out = self.run_helper("post", self.file("r.md", FULL), "--repo", SKILLS, "--pr", "7")
+                self.assertEqual((post_out.returncode, post_out.stdout.strip()),
+                                 (1, f"stop: already reported at {OLD}"), post_out.stdout + post_out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
+
+        allowed = {
+            "earlier short sha": report(f"## Review #7 at {HEAD[:7]}\n\nVERDICT: CHANGES at {HEAD[:7]}\n"),
+            "fenced code block": report(f"Example:\n```md\nVERDICT: APPROVE at {OLD[:7]}\n```\n"),
+            "blockquote": report(f"> VERDICT: APPROVE at {OLD[:7]}\n"),
+            "inline answer prose": report(f"Answer to `VERDICT: CHANGES at {OLD[:7]}`, now updated.\n"),
+            "non-record author": {"body": f"VERDICT: APPROVE at {OLD[:7]}\n", "user": {"login": "stranger"}},
+        }
+        for name, comment in allowed.items():
+            with self.subTest(allowed=name):
+                self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}}, comments=[comment])
+                pin_out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+                self.assertEqual((pin_out.returncode, pin_out.stdout.strip()),
+                                 (0, f"review full #7 at {OLD}; ticket {PRODUCT}#41; checks check"),
+                                 pin_out.stdout + pin_out.stderr)
+
     def pacer(self, value=None):
         path = self.root / "state" / "launch-fleet" / "writes.json"
         if value is not None:

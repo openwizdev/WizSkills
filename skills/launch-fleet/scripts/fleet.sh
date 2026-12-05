@@ -1199,8 +1199,12 @@ claim_pull() {
 # fleets.
 wake_world() {
   label=$(jq -er '."ready-for-agent"' "$TMP/labels.json") || die "can't read the labels"
-  jq -s '[.[] | select(.subIssuesSummary.total > 0 and .state == "OPEN") | .number] | unique | .[]' "$TMP/items.txt" \
-    > "$TMP/full.txt" || die "can't read the issues named"
+  if [ -n "$CLAIM_TARGETED" ]; then
+    : > "$TMP/full.txt" || die "can't write"
+  else
+    jq -s '[.[] | select(.subIssuesSummary.total > 0 and .state == "OPEN") | .number] | unique | .[]' "$TMP/items.txt" \
+      > "$TMP/full.txt" || die "can't read the issues named"
+  fi
   jq -s --slurpfile full "$TMP/full.txt" '[.[] | select(.subIssuesSummary.total == 0 and .parent != null and .parent.state == "OPEN")
       | select(.parent.number as $p | any($full[]; . == $p) | not)]
     | group_by(.parent.number)

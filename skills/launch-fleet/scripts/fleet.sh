@@ -321,6 +321,18 @@ query() {
     }
   }
 }' ;;
+    ClaimPull) printf '%s\n' 'query ClaimPull($owner: String!, $name: String!, $number: Int!, $size: Int!, $cursor: String) {
+  rateLimit { cost remaining limit resetAt }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number state
+      closingIssuesReferences(first: $size, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { number repository { nameWithOwner } }
+      }
+    }
+  }
+}' ;;
     Checks) printf '%s\n' 'query Checks($owner: String!, $name: String!, $oid: GitObjectID!, $cursor: String!) {
   rateLimit { cost remaining limit resetAt }
   repository(owner: $owner, name: $name) {
@@ -401,7 +413,7 @@ gql() {
   [ "$op" != Spec ] || query_name="Spec #$spec_number"
   case $op in
     Blockers | Nodes | Checks | Search | Facts | Comments) ;;
-    Merged) [ "${1:-}" = -F ] || set -- -F owner="$OWNER" -F name="$NAME" "$@" ;;
+    Merged | ClaimPull) [ "${1:-}" = -F ] || set -- -F owner="$OWNER" -F name="$NAME" "$@" ;;
     *) set -- -F owner="$OWNER" -F name="$NAME" "$@" ;;
   esac
   key=$(printf '%s\n' 'launch-fleet GraphQL v1' "$op" "$@" | hash) && [ ${#key} = 64 ] || die "can't hash the GitHub query $query_name"
@@ -418,6 +430,9 @@ gql() {
     # 2026-11-01), and nothing is due on it.
     if [ "$op" = Item ] && [ -s "$out" ] && jq -e '.data.repository.issueOrPullRequest == null and (.errors | length) > 0
          and all(.errors[]; .type == "NOT_FOUND" and .path == ["repository", "issueOrPullRequest"])' "$out" > /dev/null 2>&1; then
+      jq 'del(.errors)' "$out" > "$out.found" && mv "$out.found" "$out" || die "can't read the GitHub query $query_name"
+    elif [ "$op" = ClaimPull ] && [ -s "$out" ] && jq -e '.data.repository.pullRequest == null and (.errors | length) > 0
+         and all(.errors[]; .type == "NOT_FOUND" and .path == ["repository", "pullRequest"])' "$out" > /dev/null 2>&1; then
       jq 'del(.errors)' "$out" > "$out.found" && mv "$out.found" "$out" || die "can't read the GitHub query $query_name"
     else
       die "the GitHub query $query_name failed: $(head -n 1 "$out.err" | head -c 300)"
@@ -1075,7 +1090,9 @@ specs() {
     wake | spec)
       hydrate "$TMP/specs.json" || die "can't read REST issue facts for the GitHub query Spec" ;;
     claim)
-      [ -n "${CLAIM_REPO:-}" ] || hydrate "$TMP/specs.json" || die "can't read REST issue facts for the GitHub query Spec" ;;
+      if [ -z "${CLAIM_REPO:-}" ] || [ -n "${CLAIM_TARGETED:-}" ]; then
+        hydrate "$TMP/specs.json" || die "can't read REST issue facts for the GitHub query Spec"
+      fi ;;
   esac
 }
 
@@ -1140,6 +1157,37 @@ items() {
   done
 }
 
+claim_pull() {
+  claim_owner=${CLAIM_REPO%%/*}
+  claim_name=${CLAIM_REPO#*/}
+  repo_lc=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
+  : > "$TMP/claim-tickets.txt" || die "can't write"
+  gql ClaimPull "$TMP/claim-pull.json" -F owner="$claim_owner" -F name="$claim_name" -F number="$CLAIM_N" -F size=2
+  [ $reads -gt 1 ] || allowance
+  pages=1
+  while :; do
+    jq -ce '.data.repository.pullRequest
+      | if . == null then true
+        elif (.state | type) == "string" and (.closingIssuesReferences.nodes | type) == "array" then true
+        else false end' "$TMP/claim-pull.json" > /dev/null || die "can't read $CLAIM_REPO#$CLAIM_N"
+    state=$(jq -r '.data.repository.pullRequest.state // empty' "$TMP/claim-pull.json") || die "can't read $CLAIM_REPO#$CLAIM_N"
+    [ "$state" = OPEN ] || die "$CLAIM_REPO#$CLAIM_N is not an open pull request of an approved ticket"
+    jq -r --arg repo "$repo_lc" '.data.repository.pullRequest.closingIssuesReferences.nodes[]
+      | select(((.repository.nameWithOwner // "") | ascii_downcase) == $repo)
+      | .number' "$TMP/claim-pull.json" >> "$TMP/claim-tickets.txt" || die "can't read $CLAIM_REPO#$CLAIM_N"
+    more=$(jq -r '.data.repository.pullRequest.closingIssuesReferences.pageInfo.hasNextPage // false' "$TMP/claim-pull.json") \
+      || die "can't read $CLAIM_REPO#$CLAIM_N"
+    [ "$more" = true ] || break
+    pages=$((pages + 1))
+    [ $pages -le 21 ] || die "$CLAIM_REPO#$CLAIM_N closes more than 100 issues: too many to read"
+    cursor=$(jq -er '.data.repository.pullRequest.closingIssuesReferences.pageInfo.endCursor | strings' "$TMP/claim-pull.json") \
+      || die "can't read the issues $CLAIM_REPO#$CLAIM_N closes"
+    gql ClaimPull "$TMP/claim-pull.json" -F owner="$claim_owner" -F name="$claim_name" -F number="$CLAIM_N" -F size=5 -f cursor="$cursor"
+  done
+  WAKE=$(sort -n -u "$TMP/claim-tickets.txt") || die "can't read the issues $CLAIM_REPO#$CLAIM_N closes"
+  [ -n "$WAKE" ] || die "$CLAIM_REPO#$CLAIM_N is not an open pull request of an approved ticket"
+}
+
 # wake_world: what a wake read, as the check would have it, into specs.json,
 # singles.json and followups.json. An open spec it names is read in full, as
 # the check reads it. A ticket of an open spec goes under its spec, which is
@@ -1151,8 +1199,12 @@ items() {
 # fleets.
 wake_world() {
   label=$(jq -er '."ready-for-agent"' "$TMP/labels.json") || die "can't read the labels"
-  jq -s '[.[] | select(.subIssuesSummary.total > 0 and .state == "OPEN") | .number] | unique | .[]' "$TMP/items.txt" \
-    > "$TMP/full.txt" || die "can't read the issues named"
+  if [ -n "$CLAIM_TARGETED" ]; then
+    : > "$TMP/full.txt" || die "can't write"
+  else
+    jq -s '[.[] | select(.subIssuesSummary.total > 0 and .state == "OPEN") | .number] | unique | .[]' "$TMP/items.txt" \
+      > "$TMP/full.txt" || die "can't read the issues named"
+  fi
   jq -s --slurpfile full "$TMP/full.txt" '[.[] | select(.subIssuesSummary.total == 0 and .parent != null and .parent.state == "OPEN")
       | select(.parent.number as $p | any($full[]; . == $p) | not)]
     | group_by(.parent.number)
@@ -2990,6 +3042,15 @@ keep_read() {
   else rm -f "$pending"; fi
 }
 
+CLAIM_TARGETED=''
+if [ "$cmd" = claim ] && [ -n "${CLAIM_REPO:-}" ]; then
+  claim_owner_lc=$(printf '%s' "${CLAIM_REPO%%/*}" | tr '[:upper:]' '[:lower:]')
+  owner_lc=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
+  if [ "$claim_owner_lc" = "$owner_lc" ]; then
+    CLAIM_TARGETED=1
+  fi
+fi
+
 if [ "$cmd" = wake ] || { [ "$cmd" = claim ] && [ -z "${CLAIM_REPO:-}" ]; }; then
   items
   settings
@@ -2998,6 +3059,11 @@ if [ "$cmd" = wake ] || { [ "$cmd" = claim ] && [ -z "${CLAIM_REPO:-}" ]; }; the
   if [ "$cmd" = claim ] && jq -se --argjson n "$CLAIM_N" 'any(.[]; .number == $n and .subIssuesSummary != null)' "$TMP/items.txt" > /dev/null; then
     active
   fi
+elif [ "$cmd" = claim ] && [ -n "$CLAIM_TARGETED" ]; then
+  claim_pull
+  items
+  settings
+  wake_world
 elif [ "$cmd" = spec ]; then
   [ -n "$REPLAY" ] || unchanged
   specs_list

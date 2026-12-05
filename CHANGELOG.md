@@ -1,5 +1,121 @@
 # Changelog
 
+## 0.6.0 - 2026-11-30
+
+- The bundle stays on 0.x while the skills settle (docs/versions.md), so launch-fleet's major bump makes this release 0.6.0, not 1.0.0.
+
+- Skills added: `agent-issue`, `agent-pr`, `dream-cycle`, `ghost`, `jev`, `role-call`, `son-of-anton`, `wait-what`.
+- `launch-fleet` 2.0.0: With a Roster in fleet.md, launch-fleet starts each ticket's role on the first entry allowed to take it, through that entry's driver and the token step for its role, and names the entry's label; with no Roster, starts are exactly as today.
+- `launch-fleet` 2.0.0: A Claude plan-limit restart is due only when the small-builder harness is codex.
+- `launch-fleet` 2.0.0: With no Roster, `host.py` starts and wakes a driver-started reviewer as `reviewer-<N>` and a fleet thread as `fleet-<N>` in the token request and shims, not `builder-<N>`, and `test-host.py` reads a quoted installed version. The run map keeps its shape, so an older `host.py` still reads it; the label goes in an owner-only `<LAUNCH_FLEET_RUNS>.requesters` file beside it, used only while its host and run match the map's.
+- `launch-fleet` 2.0.0: Roster starts carry the effort the Models table sets to drivers that take it, and start nothing through a driver that can't set it.
+- `install` 0.6.0: Clarify the four supported install targets and the glibc requirement for Linux, including 64-bit ARM.
+- `review-ticket` 0.6.0: At a re-check, a late finding on unchanged code is graded pre-existing and never blocks unless it states a risk, and `review.py check` counts late and held-back findings.
+- `review-ticket` 0.6.0: Reviewers try to disprove every candidate finding before posting and drop each one they can't prove; every report states the count in one `Disproved: <n> candidate findings dropped.` line, which `review.py check` now requires.
+- `huntr` 0.3.0: Allow `huntr` pace below streak 2 without a last-empty timestamp, distinguish unconfirmed writes from pre-write refusals with index reconciliation, use the configured switch issue with recovered record checks in step 5, and replace W1 prose matches with a dry-run finalization trace.
+- `image` 0.2.3: Capture `--fixed-at-bottom` first-screen PNGs with `captureBeyondViewport: true` and refuse single-colour first-screen captures.
+- `install` 0.6.0: Clarify where to follow onboarding and how to complete missing setup, and make the file-renaming idea start with a read-only preview.
+- `launch-fleet` 2.0.0: Recover interrupted parked reviews, identify failed spec reads, and check collaborator permissions on warm replay.
+- `build-ticket` 0.4.0, `launch-fleet` 2.0.0, `setup` 0.5.0: The App identity turns on only for one bare `on` row in fleet.md's one canonical `## GitHub identity` table, read whole on today's account after its restore succeeds: setup's `settings.py app-identity` decides for the loop and the identity block, and `check` refuses what it refuses (R6: an indented duplicate or a commented row no longer reads on).
+- `launch-fleet` 2.0.0: Status notes now identify the note to retry after a partial post, record repeated edits within the same second, and report a needs-info label left by a record author when no live note asks. Heartbeats share the remaining lease budget and stop the command before the lease lapses if renewal stalls.
+- `launch-fleet` 2.0.0: Settle reads the queue event's actor when enqueuer is null, cost unknown reasons keep apostrophes, and the merge, route, brief and host script tests check read-back, GraphQL selections, re-check answers and both retry gaps.
+- `to-tickets` 0.5.0: Machine approval now catches intersecting glob patterns in owned paths, ignores HTML comments and fenced code blocks when reading ticket metadata (requiring `Size:` in visible `Parent`), and verifies cross-repository `Relies on:` paths against per-repository `--checkout` folders instead of the graph checkout.
+- `build-ticket` 0.4.0: Builders finish git push and its pre-push hook in the same turn, then confirm the remote tip equals the local head before the turn ends.
+- `to-spec` 0.5.0: The contact-sheet check reads an empty tile on its own, so a shorter storyboard is not reported as keeping an earlier frame.
+- `build-ticket` 0.4.0: The red-before-green proof stages a rewrite that keeps the same file size.
+- `launch-fleet` 2.0.0: Bind `loop.sh`'s token-helper continuation to an unforgeable per-invocation private token created only after an approved App identity read; inherited or tampered markers are rejected and re-run the restore and read.
+- `launch-fleet` 2.0.0: With a Roster in fleet.md, the session runner on a host without CloudRoom now names the Models row of each builder and reviewer it starts, so those starts go through and run at that row's effort; with no Roster, its starts are exactly as before.
+- `feedback` 0.6.0: Add distinct login refusals with next steps, the `link` browser-form route, `list` to recover lost operation ids, wrong-code next-step guidance, per-status hints on failed creates, and JSON usage errors to `/feedback`.
+- `huntr` 0.3.0: `huntr` gains an attack mode, which the new `son-of-anton` skill runs.
+- `huntr` 0.3.0: `huntr` attack mode checks every probe against the project's own attack targets and writes each attacker's brief with the copy, rate and safety rules.
+- `huntr` 0.3.0: `huntr` attack mode routes findings to public, advisory, or private channels and renders neutral public issue bodies with leak guards.
+- `ask-wiz` 0.2.3, `son-of-anton` 0.2.0: A new skill, `son-of-anton`, attacks your own factory about every 6 hours through `huntr`'s attack mode.
+- `ask-wiz` 0.2.3, `dream-cycle` 0.2.0: Add the `dream-cycle` contract, schema, fixtures, skill skeleton, and stub command tests.
+- `dream-cycle` 0.2.0: Implement `skills/dream-cycle/scripts/inventory.py` to produce the compact read-only repository inventory with paginated GitHub REST reads and `unconfirmed` exit-2 reporting on partial or failed reads.
+- `dream-cycle` 0.2.0: Implement `skills/dream-cycle/scripts/dream.py` `merge` and `report` subcommands with contract validation, deduplication, deterministic ranking, prover batching, link cards and routing, and canary-miss capping.
+- `dream-cycle` 0.2.0: Run an organization-wide dream cycle with read-only scouts, blind link proof, a resumable private report, and tickets for confirmed clear wins.
+- `huntr` 0.3.0: Attack mode also attacks the project's own gates with deliberately bad changes, and counts disproved claims.
+- `review-ticket` 0.6.0: Point `review-ticket/NOTICES.md` at `NOTICE.md` for Matt Pocock's notice instead of `SKILL.md`.
+- `dream-cycle` 0.2.0: Extend the `dream-cycle.v1` contract and schema for link lines, prover link verdict fields, the append-only link ledger, `link_budget`, and the report link card.
+- `dream-cycle` 0.2.0: Implement `skills/dream-cycle/scripts/links.py` with candidate pairing, Gate A verification, link scoring, append-only ledger re-checks and expiry, and canary selection.
+- Each release attaches golden records made by the real skill writers, as `wizskills-records-v1.tar.gz`.
+- `ask-wiz` 0.2.3, `ghost` 0.2.0: The ghost skill sets up local ghost text and keeps a learned phrase change only when the bench does not drop.
+- `install` 0.6.0: List `aarch64-unknown-linux-gnu` as a supported install target instead of refusing Linux on ARM, and clarify that CloudRoom desktop has no Linux ARM build outside a CloudRoom cloud sandbox.
+- `to-tickets` 0.5.0: Compare the verified machine approval's revision text directly with the live plan revision to detect stale approvals.
+- `launch-fleet` 2.0.0, `to-tickets` 0.5.0: to-tickets' check-approval.sh accepts the decisions.v1 machine plan approval record, verifies its fingerprint against revision.sh, and refuses stale or tampered records; launch-fleet tests cover spec and claim under machine plan approvals.
+- `install` 0.6.0, `launch-fleet` 2.0.0, `setup` 0.5.0: Recognize Gemini (`antigravity`) as a model family in `settings.py`, `ops-starts.py`, `context.py`, `first_fleet.py` and `contracts/models.v1.md`, with cross-family reviews both ways and optional `Reviewer for Gemini-built` support.
+- `launch-fleet` 2.0.0: List every supported driver harness's skills path from one table in `brief.py` (including Antigravity and Gemini), guard against reading another repository's `skills/`, and include a WizSkills clone fallback pinned to the manifest tag.
+- `install` 0.6.0, `launch-fleet` 2.0.0: A fresh install creates the private routing files, and a fleet with no thread map names the file to create.
+- `launch-fleet` 2.0.0: Name `LAUNCH_FLEET_STATE` and its empty JSON shape when the private thread map is missing, relative or unreadable.
+- `launch-fleet` 2.0.0: Ship a default overload supplier for fresh installs, stop latching a durable pause on missing input, and add `fleet.sh overload resume` to clear an overload pause under the state lock.
+- `launch-fleet` 2.0.0: A missing overload observation refuses that batch without a durable pause, and overload resume clears a real one.
+- `launch-fleet` 2.0.0: The builder brief pins its WizSkills clone to the stamped release from any install layout, reads the skills manifest beside the real skills folder, and names a skills root for every driver harness.
+- Define which GitHub webhook events wake fleet spec checks and how the router verifies and deduplicates deliveries.
+- Define when the fleet nudges a stuck run, restarts it from its records, or stops at the daily cap.
+- `launch-fleet` 2.0.0: Route authenticated GitHub events to the affected fleet checks and deduplicate deliveries.
+- `build-ticket` 0.4.0: Builders run a completion check before they hand back: it names every acceptance criterion without evidence, missing red-first evidence and a missing changelog line.
+- Define the stdio interface, pinned sources and role scopes for serving WizSkills over MCP.
+- Limit the WizSkills MCP server to a role's prompts and resources using built-in or project-defined role scopes.
+- Serve WizSkills over MCP from a pinned GitHub commit after verifying the downloaded or cached Git tree.
+- Define the optional escalation row and the evidence for a one-time builder escalation.
+- `review-ticket` 0.6.0: Review contributions without a ticket using the pull request description and any linked issue. Each finding gives contributors the observed fact and a command they can run next.
+- `install` 0.6.0: Offer a private demo repository with a small Python app and a passing CI check as the first onboarding choice.
+- `launch-fleet` 2.0.0, `triage` 0.6.0: Read bench routing before builder starts in `launch-fleet` and bench results before prioritizing in `triage` when `openwiz-bench` is on `PATH`.
+- `build-ticket` 0.4.0: Builders never end their turn while a command they started is still running, or before their pull request exists, unless they have posted a blocker or are waiting on an approach note.
+- `ask-wiz` 0.2.3: Add offline persona eval cases for exact facts, commands and authorization decisions.
+- `build-ticket` 0.4.0: Detect GitHub rate limits in `ticket.py read` (exiting 3 with the pool reset time) and fall back to REST before failing.
+- `review-ticket` 0.6.0: Speed up `review.py follow-up` with a recent issue listing, targeted title search, and read-back by issue number. The listing covers closed and relabeled issues before they appear in search.
+- `build-ticket` 0.4.0: Seed an empty repository from a verified public directory history while preserving its original GitHub noreply identities.
+- `build-ticket` 0.4.0: Paginate truncated dependency links in `ticket.py read` so hub tickets do not fail admission as unreadable.
+- `launch-fleet` 2.0.0: Evaluate only the latest check run per check name in `session.py` and `merge.py` (failing closed on ambiguous reruns), and paginate `statusCheckRollup` contexts in `merge.py` while keeping the pull request head pinned across pages.
+- `launch-fleet` 2.0.0: Allow fresh-reviewer retry claims after retired review spans, record definite driver-start refusals, accept canonical lowercase harness names, and keep starting eligible waiting reviews when one review in a pass is blocked.
+- `review-ticket` 0.6.0: Paginate check-runs (and read commit statuses when absent from check-runs) in `review.py require_green`, and keep unclosed `[blocking]` findings open in `open_blockers` even when an earlier report punctuated its check tag.
+- `launch-fleet` 2.0.0: Allow remote `own-sandbox` drivers (such as Boat) in `session.py` to start configured other-family reviews without local `claude`/`codex` CLIs on the controller host, and recognize Gemini (`Google Antigravity`) builder status notes through `review_of_gemini_built`.
+- `launch-fleet` 2.0.0: Skip closed and merged sibling pull requests when resolving reviewer and fixer ping names. An open multi-ticket sibling with the same active name still makes it ambiguous. Use the tracker's `docs/agents/fleet.md` when a sibling returns HTTP 404 for that file.
+- `launch-fleet` 2.0.0: Execute ready merges before reporting review or re-check stops (#4756). Defer re-checks without starting duplicate reviewers. Defer new cross-repository driver reviews until the fleet run map can manage them.
+- `build-ticket` 0.4.0: Fall back to the ticket repository's default-branch `docs/agents/fleet.md` in `ticket.py` when a cross-repo checkout lacks one, and refuse conflicting `held`, `needs-triage`, `ready-for-human`, and `wontfix` labels in `ticket.py read`.
+- `launch-fleet` 2.0.0: Restore the configured `ready-for-agent` (or `ready-for-human`) label alongside removing `held` in `launch-fleet`'s contract-hold `release` line and `references/holds.md`, preventing released tickets from being stranded with zero labels.
+- `review-ticket` 0.6.0: Scope lost-reply `review.py follow-up` recovery reads to the configured `needs-triage` label instead of paginating all repository issues and pull requests.
+- `build-ticket` 0.4.0, `launch-fleet` 2.0.0, `to-tickets` 0.5.0: Owned-path parsers ignore backticked prose inside parenthetical notes, preserve parentheses in quoted paths, and recognize dot-prefixed repository names such as `.github`.
+- `launch-fleet` 2.0.0: Guard contract-hold release in `fleet.sh` against post-approval edits on standalone tickets (preserving KN13) and conflicting state labels (`needs-info`, `needs-triage`, `wontfix`, or the opposite ready label).
+- `launch-fleet` 2.0.0: Ignore withdrawn pre-PR builder status notes in `session.py` when resolving a ticket's builder family for review admission, including when a start failure was recorded by editing its claim.
+- `launch-fleet` 2.0.0: Enforce contributing builder-family exclusion in `ops-starts.py reviewer-order` via repeatable `--built <family>` flags and document it in `references/reviews.md`.
+- `build-ticket` 0.4.0, `review-ticket` 0.6.0: Builders prove red before, green after with one command, `prove.py`, which runs the test twice on the base and twice on the head in throwaway worktrees and passes only when base fails at an assertion both times and head passes both times; reviewers rerun the same command at the pull request's head.
+- `launch-fleet` 2.0.0: A red main pauses the pull requests that fail only what main fails, opens one `Main is red` fix ticket, and resumes them once main is green, instead of sending every builder back to fix a failure it did not cause.
+- `to-spec` 0.5.0, `to-tickets` 0.5.0: Before a drafted spec or ticket set is shown, an isolated fidelity pass flags scope the user never asked for, repository observations stated as requirements, and dropped requests, each with quotes.
+- `review-ticket` 0.6.0: Make the reviewer's read-only checkout a check: `review.py snapshot` records HEAD and the working tree before the diff is read, and `review.py verify` refuses to post when HEAD, a commit or any working-tree file changed, ignoring scratch worktrees under the system temp folder.
+- `review-ticket` 0.6.0, `setup` 0.5.0: Reviewers run the new `review.py rules` on an owner-kept `docs/agents/review-rules.md` from the base: findings in its Never flag classes are skipped, its Path rules apply only to matching changed paths, and reviewers propose, never write, a new Never flag line; setup offers the empty file from a new template.
+- `agent-issue` 0.2.0, `agent-pr` 0.2.0, `ask-wiz` 0.2.3: Agents file one lintable issue and one pull request in any repository, on GitHub, GitLab, or Cursor Origin.
+- `launch-fleet` 2.0.0: The ops-starts test notes say the settings are read through `gitread.py`'s Git cache, as the script does.
+- `launch-fleet` 2.0.0: Fleet wakes can read and record merge-queue drops for approved heads with a queue receipt while required checks are failing or pending.
+- `launch-fleet` 2.0.0: `fleet.sh` reads each issue's detail, native blockers and comments by GraphQL, twenty issues to a query with comments paged back to the first, and passes every remaining REST read through the read budget (`budget.py`): a refused or unknown allowance, a missing comment page or a failing `gh` now stops the check with exit 2, and eight lanes replace the 64-lane REST pool.
+- `launch-fleet` 2.0.0: Fleet checks read the open issues and search for issues outside specs and for open work through GitHub's GraphQL allowance, not REST, and stop on a partial page or a null issue instead of reading a shorter list.
+- `ask-wiz` 0.2.3, `build-ticket` 0.4.0, `grill` 0.3.0, `role-call` 0.2.0, `to-spec` 0.5.0, `to-tickets` 0.5.0: Grill maps the decision tree before asking, posts each question as its own channel message after a role call, and carries the glossary, parked questions and summary into the spec and the build.
+- Define the project intent file format and how builders and reviewers find and amend intent.
+- `ask-wiz` 0.2.3, `jev` 0.2.0: A new skill, `jev`, tells an agent when to call TypeSafe's Jev for a typed judgment and how to wire the client.
+- `launch-fleet` 2.0.0: Print startup context by fleet role and check comment text for private identifiers before posting.
+- `launch-fleet` 2.0.0: Allow `merge.py merge` to enqueue a newer approved head after a merge-queue removal whose `beforeCommit` reads null.
+- `ask-wiz` 0.2.3, `build-ticket` 0.4.0, `diagnose` 0.2.4, `feedback` 0.6.0, `grill` 0.3.0, `handoff` 0.3.2, `hill-climb` 0.2.3, `huntr` 0.3.0, `image` 0.2.3, `install` 0.6.0, `launch-fleet` 2.0.0, `research` 0.2.4, `review-ticket` 0.6.0, `setup` 0.5.0, `son-of-anton` 0.2.0, `to-spec` 0.5.0, `to-tickets` 0.5.0, `triage` 0.6.0, `wayfind` 0.2.3, `where-are-we` 0.2.2, `write-driver` 0.4.1: shorter skill descriptions
+- `build-ticket` 0.4.0, `review-ticket` 0.6.0: Builders and reviewers read the short role card `context.py` prints instead of whole fleet files and the full open-development contract, and run `context.py check` before free-form public comments.
+- `launch-fleet` 2.0.0: Read fleet settings through `context.py fleet` in step 1 and move rare sections of `launch-fleet/SKILL.md` to `references/` so an idle wake reads at most 30,000 characters.
+- `grill` 0.3.0, `to-spec` 0.5.0, `to-tickets` 0.5.0: Read startup settings and glossary index via `context.py planner` once per session instead of reading `docs/agents/` and `GLOSSARY.md` whole.
+- `feedback` 0.6.0, `launch-fleet` 2.0.0: Keep share-link and agent-noticed triggers in the `feedback` description, point moved `launch-fleet` section references at their new files, and merge the duplicate `needs-info #N` row in `references/ops.md`.
+- `to-tickets` 0.5.0: A ticket that adds a driver, a harness row, a skill or a loop also owns its market listing.
+- `launch-fleet` 2.0.0: Ping a running agent by name through GitHub and forward each pending ping from its fleet.
+- `setup` 0.5.0, `triage` 0.6.0: Triage can flag issues from Pro members and list them first.
+- `build-ticket` 0.4.0: `prove.py` refuses a test command it cannot start, and it treats a node subtest assertion, a pytest id that contains a space, and a unittest unexpected success as the test output says.
+- `build-ticket` 0.4.0: Prove's tests record a same-size edit, so the head commit is not left holding the previous file.
+- `launch-fleet` 2.0.0, `review-ticket` 0.6.0: Read reviewer instruction files from the base branch, pin reviewer context and public-write checks to trusted tooling in a clean fetched-base worktree, quote untrusted issue/PR bodies as literal fenced data in snapshot facts, and mark embedded snapshot facts as untrusted data in briefs.
+- `feedback` 0.6.0, `handoff` 0.3.2, `launch-fleet` 2.0.0, `write-driver` 0.4.1: Document how to report vulnerabilities privately and construct synthetic credential fixtures in tests.
+- Define the state-model format for describing finite state machines and reporting what their checks found.
+- `to-spec` 0.5.0: Prevent transient `Page.captureScreenshot` failures when rendering animatic frames on Chromium 156 by omitting `CDPScreenshotNewSurface` and waiting for a painted frame before capture.
+- `to-spec` 0.5.0: The spec video builder normalizes the narration to -16 LUFS (true peak at or under -1.5 dBTP) in two passes and refuses a video that misses it, so quiet or loud voices come out at the same level.
+- `to-tickets` 0.5.0: Tickets that need only an interface wait on a contract-first ticket, which can come from another spec. Each real link to open implementation work must name the behaviour it needs. Machine approval requires a `Why deep:` line for a critical chain over 5, or over 3 and over 2/3 of the open tickets.
+- `ask-wiz` 0.2.3, `wait-what` 0.2.0: A new skill, `wait-what`, re-pitches the last message in plain words when you are lost.
+- `install` 0.6.0: Rewrite the onboarding teacher lines in plain words, add a Plain words guide with the free setup help line, and recommend a host in the host question.
+- `install` 0.6.0: Allow the install agent to install missing `gh`, start GitHub and CloudRoom sign-ins in the background, and merge the setup pull request after a clear yes, and end every stop with the help line.
+- `install` 0.6.0: Offer to publish a project with `index.html` at the root or in `docs/` on GitHub Pages after the first merge, read back the live link, and explain the private-repository limit on a free plan.
+
 ## 0.5.0 - 2026-11-24
 
 - The bundle stays on 0.x while the skills settle (docs/versions.md), so launch-fleet's major bump makes this release 0.5.0, not 1.0.0.

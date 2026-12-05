@@ -2168,6 +2168,23 @@ EOF
 log_has "cross-repository PR claim: same-owner PR closing no ticket fails closed without scanning specs or singles" 0 'graphql Specs'
 log_has "cross-repository PR claim: same-owner PR closing no ticket fails closed without scanning specs or singles" 0 'graphql Search'
 
+TOOLS_CLAIM='pr31 | pull(31; .repo = "synthetic-owner/synthetic-tools") | pr_say(31; 3105; "11:59"; "launch-fleet: review starting \(sha(31))")'
+TRACKER='ticket(20; "Tracking issue"; []; []) | ticket(21; "Tracked issue"; []; []) | issue(21; .parent = 20)'
+MIXED_CLAIM="$TOOLS_CLAIM | $TRACKER | pull(31; .closes = [12, 20])"
+expect 'cross-repository PR claim: mixed links skip an unrelated tracking issue with children' 0 check.json "$MIXED_CLAIM" FAKE_GH_FAIL=graphql_Specs -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
+go synthetic-owner/synthetic-tools#31
+EOF
+log_has 'cross-repository PR claim: mixed links skip an unrelated tracking issue with children' 0 '^graphql Specs'
+log_has 'cross-repository PR claim: mixed links skip an unrelated tracking issue with children' 0 '^graphql Spec number=20 '
+log_has 'cross-repository PR claim: mixed links skip an unrelated tracking issue with children' 0 '^graphql Search'
+expect 'cross-repository PR claim: mixed links retain the linked ticket when its parent is also linked' 0 check.json "$TOOLS_CLAIM | pull(31; .closes = [10, 12])" FAKE_GH_FAIL=graphql_Specs -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
+go synthetic-owner/synthetic-tools#31
+EOF
+log_has 'cross-repository PR claim: mixed links retain the linked ticket when its parent is also linked' 0 '^graphql Specs'
+expect 'cross-repository PR claim: mixed links with an unreadable linked issue cannot authorize review' 2 check.json "$MIXED_CLAIM" FAKE_GH_FAIL=graphql_Item_number=20 -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
+fleet.sh: the GitHub query Item failed
+EOF
+
 ### #1340: a machine plan approval starts the fleet; the video's comments steer it
 
 expect 'machine: a valid machine plan approval starts its fleet' 0 check.json 'merge12 | machine_only' -- check <<EOF

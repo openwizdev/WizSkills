@@ -320,6 +320,22 @@ class FeedbackPath(unittest.TestCase):
                 self.assertEqual(rc, 1, text)
                 self.assertIn(why, text.strip().splitlines()[-1])
 
+    def test_verify_refuses_a_brief_without_label_history(self):
+        earlier = {
+            "number": 9200, "author": "synthetic-owner", "body": BRIEF_BODY,
+            "labels": ["ready-for-agent"], "milestone": "9.4.2",
+            "comments": [{"author": "synthetic-owner", "body": APPROVAL}],
+        }
+        payload = {"report": 9101, "version": "9.4.2",
+                   "record_authors": ["openwiz[bot]", "Synthetic-Owner"], "brief": earlier}
+        for labels in (["ready-for-agent"], []):
+            with self.subTest(labels=labels):
+                earlier["labels"] = labels
+                rc, out, text = plan(payload, "verify")
+                self.assertEqual((rc, out), (2, None), text)
+                self.assertIn("last_edited_at", text)
+                self.assertIn("ready_labelled", text)
+
     def test_only_an_untriaged_report_is_triaged(self):
         for rep, why in [
             (report(body="I saw this:\n\n" + MARKER + "\n\nIs it a bug?"), "not a report"),

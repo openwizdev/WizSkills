@@ -117,13 +117,17 @@ with world() as w:
         w['comments'].setdefault(rest[1], []).append(c)
         out(c)
     if rest[0] == 'issues' and rest[2:] == ['comments']:
+        for n, items in w.get('on_read', {}).pop(rest[1], {}).items():
+            w['comments'].setdefault(n, []).extend(items)
         page = w['comments'].get(rest[1], []) if 'page=2' not in path else []
         if rest[1] in w.get('incomplete_threads', []):
             out([page, None])
         out([page] if '--slurp' in args else page)
     if rest[:2] == ['issues', 'comments']:
-        c = next(c for items in w['comments'].values() for c in items if c['id'] == int(rest[2]))
+        n, c = next((n, c) for n, items in w['comments'].items() for c in items if c['id'] == int(rest[2]))
         if method == 'PATCH':
+            if n in w.get('failed_edits', []):
+                print('synthetic edit failure', file=sys.stderr); sys.exit(1)
             c.update(body=flag('body'), updated_at=now())
         out(c)
 print('unexpected gh call: %s' % ' '.join(args), file=sys.stderr)
@@ -133,6 +137,17 @@ sys.exit(1)
 FAKE_FLEET = WORLD + r'''
 args = sys.argv[1:]
 if args[0] == 'claim':
+    with world() as w:
+        replies = w.get('claim_replies', {}).get(args[1])
+        if replies:
+            reply = replies.pop(0) if len(replies) > 1 else replies[0]
+            if reply.get('out'):
+                print(reply['out'])
+            if reply.get('err'):
+                print(reply['err'], file=sys.stderr)
+            if reply.get('hide_review_once'):
+                w['hide_review_once'] = True
+            sys.exit(reply.get('rc', 0))
     print('go #%s' % args[1]); sys.exit(0)
 if args[0] == 'spec':
     with open(os.path.join(os.environ['HOME'], 'fleet.log'), 'a') as log:
@@ -144,6 +159,7 @@ with world() as w:
         print('fleet done #%s: it is not an open spec; delete this fleet thread\'s loop and archive the thread'
               % w['spec'])
         sys.exit(0)
+    hide_review = bool(w.pop('hide_review_once', False)) if args[0] == 'spec' else False
     for n, t in sorted(w['tickets'].items(), key=lambda x: int(x[0])):
         if t['state'] != 'OPEN':
             continue
@@ -162,7 +178,7 @@ with world() as w:
             if records(w, p, 'VERDICT: APPROVE at ' + pr['head']):
                 if not (args[0] == 'every' and p in w['every_hide']):
                     print('merge %s: APPROVE and CI green' % at)
-            elif not records(w, p, 'launch-fleet: review start'):
+            elif not hide_review and not records(w, p, 'launch-fleet: review start'):
                 print('review %s: first review' % at)
     if w['tickets'] and all(t['state'] == 'CLOSED' for t in w['tickets'].values()):
         print('spec done #%s: every planned ticket is done; no follow-ups' % w['spec'])
@@ -1763,7 +1779,7 @@ class Session(unittest.TestCase):
                 body = status.body({'agent': 'builder', 'state': 'done', 'harness': 'Claude Code',
                                     'model': 'Opus 5.5', 'skills': 'build-ticket@0.2.1', 'step': 'handed back',
                                     'time': stamp()})
-                w['comments'].setdefault(str(n), []).append(
+                w.setdefault('on_read', {}).setdefault('1', {}).setdefault(str(n), []).append(
                     {'id': w['next_id'], 'body': body, 'user': {'login': 'synthetic-owner'},
                      'created_at': stamp(), 'updated_at': stamp()})
         self.change(finish_both)
@@ -2184,6 +2200,122 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.assertEqual([m[:3] for m in self.merges()], [['admit', REPO, '12'], ['merge', REPO, '12']])
         self.assertEqual(self.starts(), [])
         self.assertFalse((self.home / 'claim.log').exists())
+
+    def test_a_failed_claim_withdraws_and_stops_as_unreadable(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12)
+        self.green(12, 5)
+        self.change(lambda w: w.update(claim_replies={
+            '12': [{'rc': 2, 'err': 'fleet.sh: unreadable repository'}],
+        }))
+        process = self.session('--idle', '5')
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 2, out + err)
+        self.assertIn('fleet.sh claim #12 failed (exit 2): fleet.sh: unreadable repository', err)
+        self.assertEqual(self.records(12), ['launch-fleet: review withdrawn ' + HEAD])
+        self.assertEqual(self.starts(), [])
+
+    def test_a_repeatedly_withdrawn_review_claim_stops_without_a_second_claim(self):
+        self.tickets(5, 6)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12)
+        self.green(12, 5)
+        self.change(lambda w: w.update(claim_replies={
+            '12': [{'rc': 0, 'out': 'withdraw #12: it is not due a review at ' + HEAD}],
+        }))
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn('still due after claim was withdrawn (withdraw #12: it is not due a review at ' + HEAD + ')', out)
+        self.assertEqual(self.records(12), ['launch-fleet: review withdrawn ' + HEAD])
+        self.assertEqual([s for s in self.starts() if s['skill'] == 'review-ticket'], [])
+
+    def test_a_repeatedly_withdrawn_review_claim_stops_even_without_other_work(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12)
+        self.green(12, 5)
+        self.change(lambda w: w.update(claim_replies={
+            '12': [{'rc': 0, 'out': 'withdraw #12: it is not due a review at ' + HEAD}],
+        }))
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn('still due after claim was withdrawn (withdraw #12: it is not due a review at ' + HEAD + ')', out)
+        self.assertEqual(self.records(12), ['launch-fleet: review withdrawn ' + HEAD])
+        self.assertEqual(self.starts(), [])
+
+    def test_a_transient_withdrawn_claim_recovers_when_the_line_clears(self):
+        self.tickets(5, 6)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12)
+        self.green(12, 5)
+        self.change(lambda w: w.update(claim_replies={
+            '12': [
+                {'rc': 0, 'out': 'withdraw #12: an older review claim: "review starting ' + HEAD + '"',
+                 'hide_review_once': True},
+                {'rc': 0, 'out': 'go #12'},
+            ],
+        }))
+        process = self.session('--idle', '5')
+        self.until(lambda: any(r.startswith('launch-fleet: review started ' + HEAD) for r in self.records(12)),
+                   'recovered review start', process)
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+        self.assertEqual(self.records(12)[0], 'launch-fleet: review withdrawn ' + HEAD)
+        self.assertEqual([s['ticket'] for s in self.starts() if s['skill'] == 'review-ticket'], [12])
+
+    def test_a_failed_second_start_claim_in_batch_withdraws_earlier_unlaunched_claim(self):
+        self.tickets(5, 6, 7)
+        self.change(lambda w: w.update(claim_replies={
+            '7': [{'rc': 2, 'err': 'fleet.sh: temporary failure'}],
+        }))
+        process = self.session('--idle', '5')
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 2, out + err)
+        self.assertIn('fleet.sh claim #7 failed (exit 2): fleet.sh: temporary failure', err)
+        self.assertEqual(self.records(5), ['launch-fleet: started'])
+        self.assertEqual(self.records(6), ['launch-fleet: start withdrawn'])
+        self.assertEqual(self.records(7), ['launch-fleet: start withdrawn'])
+        self.assertEqual([s['ticket'] for s in self.starts()], [5])
+
+    def test_a_failed_withdrawal_edit_still_withdraws_the_other_unlaunched_claims_and_keeps_the_claim_error(self):
+        self.tickets(5, 6, 7, 8)
+        self.change(lambda w: w.update(claim_replies={'8': [{'rc': 2, 'err': 'fleet.sh: temporary failure'}]},
+                                       failed_edits=['6']))
+        process = self.session('--max', '4', '--idle', '5')
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 2, out + err)
+        self.assertIn('fleet.sh claim #8 failed (exit 2): fleet.sh: temporary failure', err)
+        self.assertIn('the claim on #6 was not withdrawn', err)
+        self.assertEqual(self.records(5), ['launch-fleet: started'])
+        self.assertEqual(self.records(6), ['launch-fleet: starting'])
+        self.assertEqual(self.records(7), ['launch-fleet: start withdrawn'])
+        self.assertEqual(self.records(8), ['launch-fleet: start withdrawn'])
+        self.assertEqual([s['ticket'] for s in self.starts()], [5])
+
+    def test_a_failed_withdrawal_edit_of_the_failing_claim_keeps_the_claim_error(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12)
+        self.green(12, 5)
+        self.change(lambda w: w.update(claim_replies={'12': [{'rc': 2, 'err': 'fleet.sh: unreadable repository'}]},
+                                       failed_edits=['12']))
+        process = self.session('--idle', '5')
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 2, out + err)
+        self.assertIn('fleet.sh claim #12 failed (exit 2): fleet.sh: unreadable repository', err)
+        self.assertIn('the claim on #12 was not withdrawn', err)
+        self.assertEqual(self.records(12), ['launch-fleet: review starting ' + HEAD])
+        self.assertEqual(self.starts(), [])
+
+    def test_a_failed_withdrawal_edit_after_an_unexpected_claim_answer_keeps_the_claim_error(self):
+        self.tickets(5)
+        self.change(lambda w: w.update(claim_replies={'5': [{'rc': 0, 'out': 'maybe #5'}]}, failed_edits=['5']))
+        process = self.session('--idle', '5')
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 2, out + err)
+        self.assertIn('fleet.sh claim #5 gave an unexpected answer: maybe #5', err)
+        self.assertIn('the claim on #5 was not withdrawn', err)
+        self.assertEqual(self.records(5), ['launch-fleet: starting'])
+        self.assertEqual(self.starts(), [])
 
 
 if __name__ == '__main__':

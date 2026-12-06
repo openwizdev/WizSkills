@@ -273,6 +273,7 @@ class Session:
         self.live = {}
         self.prs = {}
         self.acted = set()
+        self.withdrawn = {}
         self.pending = []
         self.tick_no = 0
         self.authors = None
@@ -451,17 +452,36 @@ class Session:
             self.pending.remove(label)
         return results
 
-    def claim(self, number, body, withdrawn):
+    def claim(self, number, body, withdrawn, line=None):
         try:
             made = post.comment(self.repo, int(number), body)
         except post.Stop as e:
             raise NeedsYou('the claim on #%s was not written: %s' % (number, e))
         claim = made.split()[-1]
         r = run(['sh', str(HERE / 'fleet.sh'), 'claim', number, claim])
-        if r.stdout.strip() != 'go #%s' % number:
-            self.edit(claim, withdrawn)
-            return None
-        return claim
+        reply = r.stdout.strip()
+        if r.returncode:
+            detail = (reply or r.stderr.strip()).split('\n')[0]
+            raise Unreadable('fleet.sh claim #%s failed (exit %d)%s%s'
+                             % (number, r.returncode, ': ' + detail if detail else '',
+                                self.withdraw(number, claim, withdrawn)))
+        if reply == 'go #%s' % number:
+            return claim
+        if not reply.startswith('withdraw #%s:' % number):
+            detail = reply.split('\n')[0]
+            raise Unreadable('fleet.sh claim #%s gave an unexpected answer%s%s'
+                             % (number, ': ' + detail if detail else '', self.withdraw(number, claim, withdrawn)))
+        self.edit(claim, withdrawn)
+        if line is not None:
+            self.withdrawn[line] = reply
+        return None
+
+    def withdraw(self, number, claim, body):
+        try:
+            self.edit(claim, body)
+        except NeedsYou as e:
+            return '; the claim on #%s was not withdrawn: %s' % (number, e)
+        return ''
 
     def edit(self, claim, body):
         try:
@@ -486,13 +506,23 @@ class Session:
     def rostered(self):
         return script('host.py', 'roster').stdout.strip() != 'roster: none'
 
-    def start(self, numbers):
+    def start(self, numbers, lines=None):
         started, stops = [], []
         row = ['--row', 'Builder'] if self.rostered() else []
         for batch in (numbers[:1], numbers[1:]):
             since = int(time.time())
-            claims = [(n, c) for n in batch for c in [self.claim(n, 'launch-fleet: starting',
-                                                                 'launch-fleet: start withdrawn')] if c]
+            claims = []
+            try:
+                for n in batch:
+                    c = self.claim(n, 'launch-fleet: starting', 'launch-fleet: start withdrawn',
+                                   line=(lines or {}).get(n))
+                    if c:
+                        claims.append((n, c))
+            except (NeedsYou, Unreadable) as e:
+                left = ''.join(self.withdraw(n, c, 'launch-fleet: start withdrawn') for n, c in claims)
+                if left:
+                    raise type(e)(str(e) + left) from e
+                raise
             jobs = [self.detached("#%s's start" % n, 'host.py', 'start', self.repo, n, self.a.harness, self.a.model,
                                   *row)
                     for n, _ in claims]
@@ -730,9 +760,10 @@ class Session:
                 setting[cells[0]] = (cells[1], value[1] if value else None)
         return found
 
-    def review(self, p, n, head):
+    def review(self, p, n, head, line=None):
         harness, model, family, row = self.reviewer(p, n)
-        claim = self.claim(p, 'launch-fleet: review starting %s' % head, 'launch-fleet: review withdrawn %s' % head)
+        claim = self.claim(p, 'launch-fleet: review starting %s' % head, 'launch-fleet: review withdrawn %s' % head,
+                           line=line)
         if not claim:
             return False
         target = '%s#%s' % (self.repo, p)
@@ -783,6 +814,8 @@ class Session:
         todo = [line for line in lines if not LEFT.match(line) and line not in finished]
         if finished and not todo:
             raise Done(finished[0])
+        todo_set = set(todo)
+        self.withdrawn = {line: why for line, why in self.withdrawn.items() if line in todo_set}
         for line in todo:
             review = REVIEW.fullmatch(line)
             recheck = RECHECK.fullmatch(line)
@@ -793,6 +826,8 @@ class Session:
                 raise NeedsYou(line)
             if line in self.acted:
                 raise NeedsYou('still due after this session did it: %s' % line)
+            if line in self.withdrawn:
+                raise NeedsYou('still due after claim was withdrawn (%s): %s' % (self.withdrawn[line], line))
         acted = bool(did)
         for line in todo:
             found = CHECKED.fullmatch(line)
@@ -806,7 +841,7 @@ class Session:
             self.reap('builder')
         room = max(0, self.a.max - self.builders())
         if ready[:room]:
-            started = self.start(ready[:room])
+            started = self.start(ready[:room], starts)
             self.acted.update(starts[n] for n in started)
             if started:
                 did.append('started ' + ', '.join('#' + n for n in started))
@@ -828,7 +863,7 @@ class Session:
                 if cross:
                     raise NeedsYou('the review of %s#%s waits: the fleet run map only supports %s'
                                    % (pr_repo, p, self.repo))
-                if self.review(p, n, head):
+                if self.review(p, n, head, line=line):
                     self.acted.add(line)
                     did.append('review of #%s started' % p)
                     acted = True
@@ -843,6 +878,8 @@ class Session:
                 stops.append(str(e))
         if stops:
             raise NeedsYou('; '.join(stops))
+        if not acted and self.withdrawn:
+            self.again = True
         return acted
 
     def checks(self):

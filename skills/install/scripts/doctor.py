@@ -154,6 +154,11 @@ def recorded(args, value, why, component):
         return ('%s is not offered (%s)' % ('the saved harness, model or effort' if unsafe(chosen) else chosen, code),
                 'choose a harness, model and effort that openwiz models --json offers and prepare setup again '
                 'with them (%s), then %s' % (step, check))
+    if code == 'harness_not_installed':
+        harness = project.get('harness')
+        program = first_fleet.PROGRAMS.get(harness) if isinstance(harness, str) else None
+        return ('not verified (%s)' % code,
+                'install %s and put it on PATH, then %s' % (program or 'the chosen harness executable', check))
     if host == 'local':
         sign_in = 'sign in to %s on this computer' % project.get('harness')
     elif host == 'boat':

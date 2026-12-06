@@ -1789,6 +1789,20 @@ class Session(unittest.TestCase):
         process.send_signal(signal.SIGINT)
         self.ended(process, 130)
 
+    def test_restored_session_does_not_leak_archived_builder_slot(self):
+        self.tickets(1, 2, 3, 4)
+        self.comment(1, 'launch-fleet: started')
+        self.note(1, 'builder', state='working')
+        self.comment(1, 'launch-fleet: old builder archived, start 1')
+        self.comment(3, 'launch-fleet: started')
+        self.note(3, 'builder', state='working')
+        self.comment(3, 'launch-fleet: archived')
+        process = self.session('--max', '2', '--idle', '2')
+        self.until(lambda: all(self.records(n) == ['launch-fleet: started'] for n in (2, 4)),
+                   'both ready tickets start after archived builders release slots', process)
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+
     def test_green_uses_latest_run_per_check_name_and_fails_closed_on_ambiguous_reruns(self):
         self.tickets(5)
         self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')

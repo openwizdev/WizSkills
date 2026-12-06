@@ -2306,6 +2306,17 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.assertEqual(self.records(12), ['launch-fleet: review starting ' + HEAD])
         self.assertEqual(self.starts(), [])
 
+    def test_a_failed_withdrawal_edit_after_an_unexpected_claim_answer_keeps_the_claim_error(self):
+        self.tickets(5)
+        self.change(lambda w: w.update(claim_replies={'5': [{'rc': 0, 'out': 'maybe #5'}]}, failed_edits=['5']))
+        process = self.session('--idle', '5')
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 2, out + err)
+        self.assertIn('fleet.sh claim #5 gave an unexpected answer: maybe #5', err)
+        self.assertIn('the claim on #5 was not withdrawn', err)
+        self.assertEqual(self.records(5), ['launch-fleet: starting'])
+        self.assertEqual(self.starts(), [])
+
 
 if __name__ == '__main__':
     unittest.main()

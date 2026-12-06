@@ -219,6 +219,8 @@ if parts[3] == "compare":
     found = w["compare"].get(parts[4])
     done({"files": [{"filename": f} for f in found]}) if found is not None else done(None, 1)
 if parts[3] == "issues" and len(parts) == 6:
+    if w.get("fail_pr_comments"):
+        done([w["comments"].get(repo + "#" + parts[4], [])], 1)
     w.update(w.pop("after_comments", {}))
     done([w["comments"].get(repo + "#" + parts[4], [])])
 if parts[3] == "issues" and len(parts) == 5:
@@ -1581,6 +1583,49 @@ class Review(unittest.TestCase):
                 self.assertEqual((pin_out.returncode, pin_out.stdout.strip()),
                                  (0, f"review full #7 at {OLD}; ticket {PRODUCT}#41; checks check"),
                                  pin_out.stdout + pin_out.stderr)
+
+    def test_verdict_code_examples_allow_review_and_one_post(self):
+        for indent in ("    ", "\t", " \t"):
+            for command in ("pin", "check", "post"):
+                with self.subTest(indent=indent, command=command):
+                    example = report(f"Example:\n\n{indent}VERDICT: APPROVE at {OLD[:7]}")
+                    self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}}, comments=[example])
+                    path = self.file("r.md", FULL)
+                    out = self.run_helper(command, *([] if command == "pin" else [path]),
+                                          "--repo", SKILLS, "--pr", "7")
+                    self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                    if command == "pin":
+                        self.assertIn(f"review full #7 at {OLD}", out.stdout)
+                    if command == "post":
+                        self.assertEqual(out.stdout.strip(), "posted 901")
+                    self.assertEqual(self.state()["writes"], int(command == "post"))
+
+    def test_stale_short_verdict_leaves_canonical_review_history_intact(self):
+        for earlier in ([], [report(FULL)]):
+            for command in ("pin", "check", "post"):
+                with self.subTest(canonical_history=bool(earlier), command=command):
+                    short = report(f"VERDICT: CHANGES at {NEWER[:7]}\n\nLegacy report.")
+                    self.world({}, comments=[*earlier, short])
+                    path = self.file("r.md", RECHECK if earlier else FULL.replace(OLD, HEAD))
+                    out = self.run_helper(command, *([] if command == "pin" else [path]),
+                                          "--repo", SKILLS, "--pr", "7")
+                    self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                    if command == "pin":
+                        mode = "re-check" if earlier else "full"
+                        self.assertIn(f"review {mode} #7 at {HEAD}", out.stdout)
+                        if earlier:
+                            self.assertIn(f"last read {OLD}; open R1 and R3", out.stdout)
+                    if command == "post":
+                        self.assertEqual(out.stdout.strip(), f"posted {901 + len(earlier)}")
+                    self.assertEqual(self.state()["writes"], int(command == "post"))
+
+    def test_partial_verdict_history_prevents_post(self):
+        stale = report(f"VERDICT: CHANGES at {NEWER[:7]}\n\nLegacy report.")
+        self.world({"fail_pr_comments": True}, comments=[stale])
+        out = self.run_helper("post", self.file("r.md", FULL.replace(OLD, HEAD)), "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip(), out.stderr.strip()),
+                         (2, "", f"refused: cannot read repos/{SKILLS}/issues/7/comments"))
+        self.assertEqual(self.state()["writes"], 0)
 
     def pacer(self, value=None):
         path = self.root / "state" / "launch-fleet" / "writes.json"

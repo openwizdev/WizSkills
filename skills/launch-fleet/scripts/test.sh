@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1102
+CASES=1110
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -823,6 +823,32 @@ EOF
 expect 'review subject: older open claim still withdraws' 0 check.json "$LONG31 | pr_say(31; 3104; \"11:58\"; \"launch-fleet: review starting \(sha(31))\") | $LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: an older review claim: "review starting $S31"
 EOF
+expect 'duplicate verdict: bottom-line short approval withdraws claim' 0 check.json "$LONG31"' | pr_say(31; 3102; "11:30"; "Review complete.\n\nVERDICT: APPROVE at \(sha(31)[:7])") | '"$LONG_CLAIM" -- claim 31 3105 <<EOF
+withdraw #31: it is not due a review at $S31
+EOF
+expect 'duplicate verdict: bottom-line full changes withdraws claim' 0 check.json "$LONG31"' | pr_say(31; 3102; "11:30"; "Review complete.\n\nVERDICT: CHANGES at \(sha(31))") | '"$LONG_CLAIM" -- claim 31 3105 <<EOF
+withdraw #31: it is not due a review at $S31
+EOF
+expect 'duplicate verdict: decorated intermediate SHA suppresses dispatch' 0 check.json 'pr31 | pr_say(31; 3102; "11:30"; "Review complete.\n\n**VERDICT: APPROVE at `\(sha(31)[:12])`**")' -- check < /dev/null
+expect 'duplicate verdict: a later stale report cannot reopen a reviewed head' 0 check.json "$LONG31"' | pr_say(31; 3102; "11:30"; "VERDICT: APPROVE at \(sha(31))") | pr_say(31; 3103; "11:40"; "VERDICT: CHANGES at \(sha(99))") | '"$LONG_CLAIM" -- claim 31 3105 <<EOF
+withdraw #31: it is not due a review at $S31
+EOF
+expect 'duplicate verdict: stale short and code examples still allow claim' 0 check.json "$LONG31"' | pr_say(31; 3102; "11:25"; "VERDICT: CHANGES at \(sha(99)[:7])") | pr_say(31; 3103; "11:30"; "Examples:\n\n    VERDICT: APPROVE at \(sha(31))\n\n~~~md\nVERDICT: APPROVE at \(sha(31))\n~~~") | '"$LONG_CLAIM" -- claim 31 3105 <<EOF
+go #31
+EOF
+DUPLICATE_RETRY31="$LONG31"' | pr_say(31; 3101; "10:30"; "VERDICT: CHANGES at \(sha(31))\n\nNext: park R2 as a decision for Jake.")
+  | pr_say(31; 3102; "10:35"; "**Orchestrator decision:** log and merge: R2 at \(sha(31)). Polish issues: #64. Why: synthetic.")
+  | pr_say(31; 3103; "11:00"; "launch-fleet: findings sent \(sha(31)): decision 3102: log and merge")'
+DUPLICATE_RETRY_CLAIM='pr_say(31; 3105; "11:59"; "launch-fleet: review starting \(sha(31))\nDecision retry: 3102")'
+expect 'duplicate verdict: parked decision still allows its one explicit retry' 0 check.json "$DUPLICATE_RETRY31 | $DUPLICATE_RETRY_CLAIM" -- claim 31 3105 <<EOF
+go #31
+EOF
+expect 'duplicate verdict: a legacy replacement withdraws even an explicit retry' 0 check.json "$DUPLICATE_RETRY31"' | pr_say(31; 3104; "11:40"; "Review complete.\n\nVERDICT: APPROVE at \(sha(31)[:7])") | '"$DUPLICATE_RETRY_CLAIM" -- claim 31 3105 <<EOF
+withdraw #31: that decision retry is no longer due
+EOF
+expect 'duplicate verdict: incomplete comment history prevents claim' 2 check.json "$LONG31"' | pull(31; .comments += discussion(119)) | '"$LONG_CLAIM" FAKE_GH_FAIL=graphql_Comments_number=31 -- claim 31 3105 <<EOF
+fleet.sh: the GitHub query Comments failed
+EOF
 GIVEN_UP_CLAIM="$LONG31
   | pr_say(31; 3101; \"10:30\"; \"launch-fleet: review started \(sha(31))\nDriver review: other-family\")
   | pr_say(31; 3102; \"11:35\"; \"launch-fleet: review given up \(sha(31)): quiet for an hour\")"
@@ -1206,21 +1232,15 @@ EOF
 expect 'an APPROVE for an older head does not merge the new one' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: APPROVE at \(sha(31))") | pull(31; .head = ("31f" * 40)[:40])' -- check <<EOF
 re-check #31 for #12 at $S31F: tell its reviewer, thread thr_synrev31
 EOF
-expect 'only the latest VERDICT counts: a later one on an older commit is no verdict on the head' 0 check.json 'reviewing31 | pull(31; .head = ("31f" * 40)[:40]) | pr_say(31; 3102; "11:30"; "VERDICT: APPROVE at \(("31f" * 40)[:40])") | pr_say(31; 3103; "11:40"; "VERDICT: CHANGES at \(sha(31))")' -- check <<EOF
-re-check #31 for #12 at $S31F: tell its reviewer, thread thr_synrev31
-EOF
+expect 'duplicate verdict: a late stale report does not dispatch a reviewed head' 0 check.json 'reviewing31 | pull(31; .head = ("31f" * 40)[:40]) | pr_say(31; 3102; "11:30"; "VERDICT: APPROVE at \(("31f" * 40)[:40])") | pr_say(31; 3103; "11:40"; "VERDICT: CHANGES at \(sha(31))")' -- check < /dev/null
 expect 'APPROVE, then a later CHANGES on the same head: the latest counts' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: APPROVE at \(sha(31))") | pr_say(31; 3103; "11:40"; "VERDICT: CHANGES at \(sha(31))")' -- check <<EOF
 findings #31 for #12 at $S31: tell its builder, thread thr_syn12
 EOF
-expect 'a VERDICT with a short commit is no verdict: look' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: APPROVE at 3131313")' -- check <<EOF
-look #31: its latest VERDICT line is not "VERDICT: APPROVE|CHANGES at <the full commit>"
-EOF
+expect 'duplicate verdict: first-line short approval suppresses dispatch' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: APPROVE at 3131313")' -- check < /dev/null
 expect 'a VERDICT that names no commit is no verdict: look' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: APPROVE")' -- check <<EOF
 look #31: its latest VERDICT line is not "VERDICT: APPROVE|CHANGES at <the full commit>"
 EOF
-expect 'a verdict not at the very start of its comment is not a report' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "Looks good.\nVERDICT: APPROVE at \(sha(31))") | pr_say(31; 3103; "11:31"; "**APPROVE** at \(sha(31))")' -- check <<EOF
-check review #31 for #12 at $S31: no verdict 30 minutes after "review started $S31, thread thr_synrev31"; read thread thr_synrev31 and tell it again (its record: comment 3101)
-EOF
+expect 'duplicate verdict: bottom-line verdict stops reminders without authorizing merge' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "Looks good.\nVERDICT: APPROVE at \(sha(31))") | pr_say(31; 3103; "11:31"; "**APPROVE** at \(sha(31))")' -- check < /dev/null
 expect 'a merge recorded as blocked: wait' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: APPROVE at \(sha(31))") | pr_say(31; 3103; "11:40"; "launch-fleet: merge blocked \(sha(31)): main moved")' -- check < /dev/null
 ### The re-test guard (K9, #337): under M1, CI runs again when main changed,
 ### since the main its CI provably tested, a file the pull request changed, or a

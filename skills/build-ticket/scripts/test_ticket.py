@@ -1067,6 +1067,15 @@ class Seed(Case):
                                                 "its noreply address's login; nothing pushed"), err)
         self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
 
+    def test_seed_refuses_prefix_absent_from_pinned_commit(self):
+        self.split_source()
+        missing = self.seed_from.rsplit(':', 1)[0] + ':src/missing'
+        code, _, err = self.run_ticket('push', str(self.receipt), '--seed-from', missing,
+                                       '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual(code, 2, err)
+        self.assertIn('cannot read the public history split: nothing pushed', err)
+        self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
+
 
 class RateLimit(Case):
     RESET = 1795903200

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from urllib.parse import quote
 
 LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?')
@@ -59,9 +60,9 @@ def rate_limit_reset(pool):
     return datetime.fromtimestamp(reset, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def run(argv, what, timeout=120, *, env=None, pool=None):
+def run(argv, what, timeout=120, *, env=None, pool=None, cwd=None):
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
     except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
         raise Unreadable(f'cannot read {what}')
     if r.returncode:
@@ -744,8 +745,16 @@ def public_split(env, git, source):
              f'https://github.com/{repo}.git', tip], 'the seed source tip: nothing pushed', env=env)
     if not is_ancestor(env, git, commit, tip):
         raise Unreadable('the seed pin is not on the public default branch: nothing pushed')
-    split = run([*git, 'subtree', 'split', '--ignore-joins', '--prefix', prefix, commit],
-                'the public history split: nothing pushed', env=env).strip()
+    if run([*git, 'cat-file', '-t', f'{commit}:{prefix}'],
+           'the public history split: nothing pushed', env=env).strip() != 'tree':
+        raise Unreadable('cannot read the public history split: nothing pushed')
+    git_dir = run([*git, 'rev-parse', '--absolute-git-dir'], 'the seed checkout: nothing pushed', env=env).strip()
+    with tempfile.TemporaryDirectory(prefix='ticket-split-') as temp:
+        wt = Path(temp)
+        (wt / prefix).mkdir(parents=True)
+        split = run([*git, '--git-dir', git_dir, '--work-tree', str(wt), 'subtree', 'split',
+                     '--ignore-joins', '--prefix', prefix, commit],
+                    'the public history split: nothing pushed', env=env, cwd=wt).strip()
     if not GITHUB_SHA.fullmatch(split):
         raise Unreadable('cannot read the public history split: nothing pushed')
     return split

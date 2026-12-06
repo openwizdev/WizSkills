@@ -145,9 +145,10 @@ class Setup:
 
 
 def prepare_step(setup):
-    return ("Fix: prepare setup for %s with the install skill's Prepare step (2. Connect; it asks for the CloudRoom "
-            'project, operator, service issue, answer thread, harness, model and effort), then python3 -I -B '
-            '%s/runtime/setup/setup.py check --state-dir %s' % (REPO, setup.build, setup.state))
+    return ("Fix: prepare setup for %s with the install skill's Prepare step (2. Connect; it asks for the host, "
+            'operator, service issue, harness, model and effort — and CloudRoom project and answer thread only with '
+            'CloudRoom), then python3 -I -B %s/runtime/setup/setup.py check --state-dir %s'
+            % (REPO, setup.build, setup.state))
 
 
 class Doctor(unittest.TestCase):
@@ -351,6 +352,58 @@ class Doctor(unittest.TestCase):
                          'Fix: choose a harness, model and effort that openwiz models --json offers and prepare setup '
                          "again with them (the install skill's Prepare step, 2. Connect), then python3 -I -B "
                          '%s/runtime/setup/setup.py check --state-dir %s' % (self.s.build, self.s.state))
+
+    def test_local_host_setup_for_another_repository_passes_host_and_omits_cloudroom_ids(self):
+        self.s.project.update(repository='synthetic-owner/other', host='local', project=None, answer_thread=None)
+        self.s.save()
+        lines = self.lines(self.s.run())
+        fix = lines[0].split('. Fix: ', 1)[1].split(' (a preview', 1)[0]
+        self.assertNotIn('--project=', fix)
+        self.assertNotIn('--answer-thread=', fix)
+        self.assertIn('--host=local', fix)
+        env = {'PATH': '/usr/bin:/bin', 'FAKE_DIR': str(self.s.fake), 'HOME': 'expanded'}
+        subprocess.run(['sh', '-c', fix.replace('python3', sys.executable, 1)], env=env, capture_output=True)
+        self.assertEqual(json.loads((self.s.fake / 'setup.log').read_text()),
+                         ['prepare', '--state-dir=%s' % self.s.state, '--repository=' + REPO,
+                          '--operator=synthetic-owner', '--service-issue=7', '--harness=syn-harness',
+                          '--model=syn-model', '--effort=high', '--host=local'])
+
+    def test_boat_host_setup_for_another_repository_passes_host_and_omits_cloudroom_ids(self):
+        self.s.project.update(repository='synthetic-owner/other', host='boat', project=None, answer_thread=None)
+        self.s.save()
+        fix = self.lines(self.s.run())[0].split('. Fix: ', 1)[1].split(' (a preview', 1)[0]
+        self.assertNotIn('--project=', fix)
+        self.assertNotIn('--answer-thread=', fix)
+        self.assertIn('--host=boat', fix)
+
+    def test_missing_cloudroom_ids_fall_back_to_guided_prepare(self):
+        self.s.project.update(repository='synthetic-owner/other', project=None, answer_thread=None)
+        self.s.save()
+        lines = self.lines(self.s.run())
+        self.assertNotIn('--project=None', '\n'.join(lines))
+        self.assertNotIn('--answer-thread=None', '\n'.join(lines))
+        self.assertEqual(lines, ['2. GitHub App: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                 '4. Harness: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                 'Doctor: 2 problems.'])
+
+    def test_harness_sign_in_advice_matches_prepared_host(self):
+        cases = (
+            ('local', 'sign in to syn-harness on this computer', False),
+            ('boat', "connect syn-harness in boat.dev's dashboard", False),
+            ('cloud', 'sign in to syn-harness in CloudRoom', True),
+            (None, 'sign in to syn-harness in CloudRoom', True),
+        )
+        for host, expected, mentions_cloudroom in cases:
+            with self.subTest(host=host):
+                if host is None:
+                    self.s.project.pop('host', None)
+                else:
+                    self.s.project['host'] = host
+                self.s.observations['harness'] = 'harness_unauthenticated'
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertIn(expected, line)
+                self.assertEqual('CloudRoom' in line, mentions_cloudroom, line)
 
     def test_driver_does_not_answer_version(self):
         write(self.s.driver, BAD_DRIVER, 0o755)

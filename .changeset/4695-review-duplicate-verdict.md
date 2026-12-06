@@ -1,5 +1,6 @@
 ---
 review-ticket: patch
+launch-fleet: patch
 ---
 
-Stop duplicate review admission and posting in `review.py` when a record-author comment already carries a standalone unfenced `VERDICT: APPROVE|CHANGES at <sha>` matching the current head by 7..40-character SHA prefix (#4695).
+Prevent duplicate review dispatch and posting when a record author has already reported the current head, including abbreviated SHAs and verdicts below a review heading. Markdown code examples do not count as verdicts (#4695).

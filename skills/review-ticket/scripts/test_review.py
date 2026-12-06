@@ -1604,7 +1604,8 @@ class Review(unittest.TestCase):
         for earlier in ([], [report(FULL)]):
             for command in ("pin", "check", "post"):
                 with self.subTest(canonical_history=bool(earlier), command=command):
-                    short = report(f"VERDICT: CHANGES at {NEWER[:7]}\n\nLegacy report.")
+                    earlier_head = BASE if earlier else OLD
+                    short = report(f"VERDICT: CHANGES at {earlier_head[:7]}\n\nLegacy report.")
                     self.world({}, comments=[*earlier, short])
                     path = self.file("r.md", RECHECK if earlier else FULL.replace(OLD, HEAD))
                     out = self.run_helper(command, *([] if command == "pin" else [path]),
@@ -1620,7 +1621,7 @@ class Review(unittest.TestCase):
                     self.assertEqual(self.state()["writes"], int(command == "post"))
 
     def test_partial_verdict_history_prevents_post(self):
-        stale = report(f"VERDICT: CHANGES at {NEWER[:7]}\n\nLegacy report.")
+        stale = report(f"VERDICT: CHANGES at {OLD[:7]}\n\nLegacy report.")
         self.world({"fail_pr_comments": True}, comments=[stale])
         out = self.run_helper("post", self.file("r.md", FULL.replace(OLD, HEAD)), "--repo", SKILLS, "--pr", "7")
         self.assertEqual((out.returncode, out.stdout.strip(), out.stderr.strip()),

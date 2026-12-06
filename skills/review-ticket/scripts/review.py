@@ -14,7 +14,7 @@ from urllib.parse import quote
 SHA = re.compile(r"[0-9a-f]{40}")
 VERDICT = re.compile(r"VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})")
 VERDICT_LINE = re.compile(
-    r"^\s*(?:[-*] +)?(?:\*\*|`)?VERDICT:(?:\*\*)? +(APPROVE|CHANGES)(?:\*\*)? +at +`?([0-9a-f]{7,40})`?(?:\*\*|`)?\s*$",
+    r"^ {0,3}(?:[-*] +)?(?:\*\*|`)?VERDICT:(?:\*\*)? +(APPROVE|CHANGES)(?:\*\*)? +at +`?([0-9a-f]{7,40})`?(?:\*\*|`)?\s*$",
     re.I,
 )
 FINDING = re.compile(r"- \*\*(R[1-9][0-9]*) \[([a-z-]+)\]\*\* (.*)")
@@ -392,7 +392,8 @@ def admit(repo, number, assigned, skip=None, ticket=None):
     comments = pages(f"repos/{repo}/issues/{number}/comments?per_page=100")
     records = [c for c in comments if authored(c, authors)]
     reports = [(n, parse(c["body"].replace("\r\n", "\n"))) for n, c in enumerate(records)
-               if (c.get("body") or "").startswith("VERDICT: ") and not (skip and same(c, skip))]
+               if VERDICT.fullmatch((c.get("body") or "").partition("\n")[0].rstrip())
+               and not (skip and same(c, skip))]
     head_lower = head.lower()
     existing_at_head = [n for n, c in enumerate(records)
                         if not (skip and same(c, skip))

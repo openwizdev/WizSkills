@@ -36,7 +36,6 @@ def unsafe(text, free=False):
 
 
 def shown(text):
-    """True when text is a non-blank string that can go on one doctor line verbatim and names no credential."""
     return isinstance(text, str) and bool(text.strip()) and text.isprintable() and not unsafe(text)
 
 MISSING_LABEL = re.compile(r'triage-labels\.md: [^:]+: label (.+) is not in the tracker')

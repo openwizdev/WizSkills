@@ -237,6 +237,23 @@ def get(path):
         raise Failed(str(error)) from None
 
 
+def repo_is_private(repo):
+    data = get(f'repos/{repo}')
+    if not isinstance(data, dict) or not isinstance(data.get('private'), bool):
+        raise Failed(f'GET repos/{repo}: repository visibility could not be verified')
+    return data['private']
+
+
+def check_pr_visibility(repo, pr_url):
+    pr_repo = '/'.join(pr_url.removeprefix('https://github.com/').split('/')[:2])
+    if pr_repo.lower() == repo.lower():
+        return
+    if repo_is_private(repo):
+        return
+    if repo_is_private(pr_repo):
+        refuse('pr', 'links a private repository on a public ticket')
+
+
 def pages(path):
     items, page = [], 1
     while True:
@@ -525,6 +542,8 @@ def write(args, now, beat=False, out=sys.stdout, retry_of=None):
     if args.note is not None and not re.fullmatch(r'[1-9][0-9]*', args.note):
         refuse('note', 'not a comment id')
     repo, n, kind = args.repo, args.ticket, args.agent
+    if not beat and 'pr' in fields:
+        check_pr_visibility(repo, fields['pr'])
     authors = record_authors(repo)
     login = viewer()
     if login is not None and login.lower() not in authors:

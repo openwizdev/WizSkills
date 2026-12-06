@@ -201,6 +201,11 @@ if path == 'graphql':
     if world.get('race_after_scan'):
         races('race_after_scan'); save()
     out(answer)
+if method == 'GET' and len(seg) == 3 and seg[0] == 'repos':
+    target = seg[1] + '/' + seg[2]
+    vis = world.get('repo_private', {}).get(target, False)
+    if vis == 'missing': fail(404, 'Not Found')
+    out({'full_name': target, 'private': vis})
 if seg[:3] == ['', 'repositories', '42']:
     seg = seg[3:]
 else:
@@ -2316,6 +2321,52 @@ class Paced(Tracker):
             (2, f'status.py: note {lost_id} posted; retry with --note {lost_id}: note {lost_id} was posted but not read back\n'),
         )
         self.assertEqual(len(self.pacer()['accounts']['shared']), 3)
+
+
+class PrivatePrVisibility(Tracker):
+    def test_public_ticket_refuses_private_cross_repo_pr_without_writing(self):
+        self.world['repo_private'] = {REPO: False, 'example/private-repo': True}
+        self.save()
+        r = self.write('done', 'opened the pull request', '2030-01-02T03:00:00Z',
+                       '--pr', 'https://github.com/example/private-repo/pull/86')
+        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                         (2, '', 'status.py: refused: pr: links a private repository on a public ticket\n'))
+        self.assertEqual(self.writes(), [])
+
+    def test_public_ticket_fails_closed_when_cross_repo_pr_visibility_is_unreadable(self):
+        for bad in ('missing', 'unknown', None):
+            with self.subTest(bad=bad):
+                self.world['repo_private'] = {REPO: False, 'example/unreadable-repo': bad}
+                self.save()
+                r = self.write('done', 'opened the pull request', '2030-01-02T03:00:00Z',
+                               '--pr', 'https://github.com/example/unreadable-repo/pull/12')
+                self.assertEqual(r.returncode, 2)
+                self.assertEqual(r.stdout, '')
+                self.assertEqual(self.writes(), [])
+
+    def test_public_ticket_allows_public_cross_repo_pr(self):
+        self.world['repo_private'] = {REPO: False, 'example/site': False}
+        self.save()
+        r = self.write('done', 'opened the pull request', '2030-01-02T03:00:00Z',
+                       '--pr', 'https://github.com/example/site/pull/42')
+        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                         (0, '#12: builder done, status note 9001 posted\n', ''))
+
+    def test_private_ticket_allows_private_cross_repo_pr(self):
+        self.world['repo_private'] = {REPO: True, 'example/private-repo': True}
+        self.save()
+        r = self.write('done', 'opened the pull request', '2030-01-02T03:00:00Z',
+                       '--pr', 'https://github.com/example/private-repo/pull/86')
+        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                         (0, '#12: builder done, status note 9001 posted\n', ''))
+
+    def test_same_repo_pr_skips_visibility_lookup(self):
+        self.world['repo_private'] = {REPO: 'missing'}
+        self.save()
+        r = self.write('done', 'opened the pull request', '2030-01-02T03:00:00Z',
+                       '--pr', f'https://github.com/{REPO}/pull/42')
+        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                         (0, '#12: builder done, status note 9001 posted\n', ''))
 
 
 if __name__ == '__main__':

@@ -434,7 +434,7 @@ def graphql(w, repo, o, ids, page, answer):
     if op in ('Singles', 'Search', 'Nodes', 'Blockers'):
         if owner + name:
             fail(op + ' takes no owner or name')
-    elif owner + '/' + name != repo and not (op in ('Checks', 'Merged', 'Facts', 'Comments') and owner + '/' + name in foreign_repos(w)):
+    elif owner + '/' + name != repo and not (op in ('Checks', 'Merged', 'Facts', 'Comments', 'ClaimPull') and owner + '/' + name in foreign_repos(w)):
         fail('graphql for %s/%s, not %s' % (owner, name, repo))
     label = ''
     if op == 'Singles':
@@ -456,6 +456,8 @@ def graphql(w, repo, o, ids, page, answer):
         answer('graphql Checks oid=%s cursor=%s' % (o['oid'], cursor or 'none'))
     elif op == 'Item':
         answer('graphql Item number=%s size=%s%s' % (number, size, ' cursor=' + cursor if cursor else ''))
+    elif op == 'ClaimPull':
+        answer('graphql ClaimPull repo=%s/%s number=%s size=%s%s' % (owner, name, number, size, ' cursor=' + cursor if cursor else ''))
     elif op == 'Writer':
         answer('graphql Writer login=%s' % o['login'])
     elif op == 'Facts':
@@ -490,6 +492,17 @@ def graphql(w, repo, o, ids, page, answer):
                             'message': 'Could not resolve to an issue or pull request with the number of %s.' % compact(n)}]}) + '\n')
             sys.stderr.write('gh: Could not resolve to an issue or pull request with the number of %s.\n' % number)
             raise Status(1)
+    if op == 'ClaimPull':
+        n = argjson(number)
+        target_pulls = view(w, owner + '/' + name)['pulls']
+        if not any(get(x, 'number') == n for x in target_pulls):
+            sys.stdout.write(compact({
+                'data': {'rateLimit': {'cost': 1, 'remaining': remaining, 'limit': 5000, 'resetAt': '2026-11-01T13:00:00Z'},
+                         'repository': {'pullRequest': None}},
+                'errors': [{'type': 'NOT_FOUND', 'path': ['repository', 'pullRequest'],
+                            'message': 'Could not resolve to a PullRequest with the number of %s.' % compact(n)}]}) + '\n')
+            sys.stderr.write('gh: Could not resolve to a PullRequest with the number of %s.\n' % number)
+            raise Status(1)
     # A query's own page size, when it sets one ($size), applies when it is smaller.
     # Spec's $size is how many of the spec's tickets it asks for, not a page;
     # Item's, how many issues a pull request closes.
@@ -498,7 +511,7 @@ def graphql(w, repo, o, ids, page, answer):
     if size:
         if not re.fullmatch(r'[0-9]+', size):
             fail('size is not a number: ' + size)
-        if op in ('Spec', 'Item'):
+        if op in ('Spec', 'Item', 'ClaimPull'):
             tickets = int(size)
         elif int(size) < page:
             page = int(size)
@@ -551,6 +564,7 @@ def graphql(w, repo, o, ids, page, answer):
                             'conclusion': get(c, 'conclusion'),
                             'databaseId': alt(get(c, 'databaseId'), 100 + i if isinstance(i, int) else fail('the world is not valid')),
                             'startedAt': get(c, 'startedAt'),
+                            'completedAt': get(c, 'completedAt'),
                             # K9 (#337): the check's workflow run, "run" its createdAt and "runId" its databaseId.
                             'checkSuite': {'workflowRun': None if get(c, 'run') is None else
                                            {'createdAt': get(c, 'run'), 'databaseId': get(c, 'runId')}}})
@@ -794,6 +808,20 @@ def graphql(w, repo, o, ids, page, answer):
             target = dict({'__typename': 'Issue'}, **item(ii[0] if ii else None))
         out = {'data': {'repository': {'databaseId': 1, 'defaultBranchRef': {'name': w.get('default')},
                                        'issueOrPullRequest': target}}}
+    elif op == 'ClaimPull':
+        n = number_of(number)
+        target_pulls = view(w, owner + '/' + name)['pulls']
+        p = next((x for x in target_pulls if get(x, 'number') == n), None)
+        start = 0 if cursor == '' else number_of(cursor)
+        closes = each(get(p, 'closes')) if p is not None and get(p, 'closes') is not None else None
+        if p is None or closes is None:
+            fail('the world is not valid')
+        nodes = [{'number': c, 'repository': {'nameWithOwner': repo}} for c in closes[start:start + tickets]]
+        out = {'data': {'repository': {'pullRequest': {
+            'number': get(p, 'number'), 'state': get(p, 'state'),
+            'closingIssuesReferences': {'pageInfo': {'hasNextPage': len(closes) > start + tickets,
+                                                     'endCursor': tostring(start + tickets)},
+                                        'nodes': nodes}}}}}
     elif op == 'Spec':
         n = number_of(number)
         ss = [i for i in issues if get(i, 'number') == n]
@@ -1024,6 +1052,17 @@ def rest_read(w, repo, path, page, paginate, include, accept, answer, out):
         elif lbl.endswith('%22'):
             lbl = lbl[:-len('%22')]
         cap = argjson(env.get('FAKE_GH_SEARCH_CAP') or '1000')
+        if 'in%3Atitle' in encoded:
+            if encoded != quote('repo:%s is:issue is:open in:title "Main is red"' % repo, safe='-_.~'):
+                fail('unexpected search: ' + encoded)
+            if truthy(w.get('searchIncomplete')):
+                out.append(compact({'total_count': 1, 'incomplete_results': True, 'items': []}) + '\n')
+                return 0
+            found = [i for i in issues() if get(i, 'state') == 'OPEN' and 'Main is red' in alt(get(i, 'title'), '')]
+            out.append(compact({'total_count': len(found), 'incomplete_results': False,
+                                'items': [{'number': get(i, 'number'), 'title': get(i, 'title'), 'state': 'open'}
+                                          for i in found[:cap]]}) + '\n')
+            return 0
         # F6's open-work search (#1353) has no `no:parent-issue` and asks `is:open`.
         whole = 'no%3Aparent-issue' not in encoded
         # #1750: the start's open-work read also finds launch-fleet records
@@ -1132,6 +1171,9 @@ def rest_read(w, repo, path, page, paginate, include, accept, answer, out):
             else:
                 state = 'success'
             out.append(compact({'state': state, 'sha': sha, 'statuses': statuses}) + '\n')
+        elif sha == w.get('default'):
+            runs = each_opt(w.get('baseChecks'))
+            out.append(compact({'total_count': len(runs), 'check_runs': runs}) + '\n')
         else:
             runs = [c for c in cs if get(c, 'type') != 'StatusContext']
             out.append(compact({'total_count': len(runs), 'check_runs': runs}) + '\n')

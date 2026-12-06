@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 from datetime import datetime, timezone
 import json
 import os
@@ -6,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import quote
 
 LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?')
 REPO_NAME = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
@@ -17,30 +19,63 @@ DECISION = re.compile(r'\*\*Orchestrator decision:\*\* (?:(fix once more)|(log a
 PARK = re.compile(rf'Next: park ({FINDINGS}) as a decision for Jake\.')
 START = re.compile(r'launch-fleet: (?:started|start checked)\b')
 NOREPLY = re.compile(r'(?:\d+\+)?(' + LOGIN.pattern + r')@users\.noreply\.github\.com')
+C3_EMAIL = re.compile(r'(?:[1-9][0-9]*\+[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?|'
+                      r'[A-Za-z0-9][A-Za-z0-9-]*)@users\.noreply\.github\.com')
+IDENTITY = re.compile(r'.* <([^<>]*)> [0-9]+ [+-][0-9]{4}')
+GITHUB_SHA = re.compile(r'[0-9a-f]{40}')
+SEED_FROM = re.compile(rf'({REPO_NAME.pattern})@({GITHUB_SHA.pattern}):([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)')
 PUSH_OPTIONS = {'-q', '--quiet', '-v', '--verbose', '-u', '--set-upstream', '--porcelain', '--progress',
                 '--no-progress', '--atomic', '--no-verify', '--verify', '-f', '--force', '--force-with-lease',
                 '--force-if-includes'}
 PUSH_REFUSED = 'push refused: the command must push HEAD to origin (git push [options] origin HEAD); nothing pushed'
 POST_TIMEOUT = 30
+RATE_LIMIT = re.compile(r'api rate limit|secondary rate limit|rate limit (?:already )?exceeded|http 429', re.I)
+NOT_FOUND = re.compile(r'\bhttp 404\b|\bnot found\b|\bno parent issue found\b', re.I)
 
 
 class Unreadable(Exception):
-    pass
+    def __init__(self, message, *, not_found=False):
+        super().__init__(message)
+        self.not_found = not_found
 
 
-def run(argv, what, timeout=120):
+class RateLimited(Exception):
+    def __init__(self, pool, reset):
+        super().__init__(f'rate limited: GitHub {pool} pool resets at {reset}')
+        self.pool = pool
+        self.reset = reset
+
+
+def rate_limit_reset(pool):
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
+        r = subprocess.run(['gh', 'api', 'rate_limit'], capture_output=True, text=True, timeout=POST_TIMEOUT)
+        if r.returncode:
+            return 'unknown'
+        reset = json.loads(r.stdout)['resources'][pool]['reset']
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
+        return 'unknown'
+    if type(reset) is not int or reset <= 0:
+        return 'unknown'
+    return datetime.fromtimestamp(reset, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def run(argv, what, timeout=120, *, env=None, pool=None):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
         raise Unreadable(f'cannot read {what}')
     if r.returncode:
-        raise Unreadable(f'cannot read {what}')
+        detail = f'{r.stderr}\n{r.stdout}'
+        if pool and RATE_LIMIT.search(detail):
+            raise RateLimited(pool, rate_limit_reset(pool))
+        raise Unreadable(f'cannot read {what}', not_found=bool(NOT_FOUND.search(detail)))
     return r.stdout
 
 
-def gh_json(argv, what):
+def gh_json(argv, what, *, pool=None):
+    inferred = pool or ('core' if argv[:1] == ['api'] and argv[1:2] != ['graphql'] else 'graphql')
     try:
-        return json.loads(run(['gh', *argv], what))
+        return json.loads(run(['gh', *argv], what, pool=inferred))
     except ValueError:
         raise Unreadable(f'cannot read {what}: not JSON')
 
@@ -62,9 +97,22 @@ def owned_bullets(body, ticket_repo):
         if not line.startswith('- '):
             continue
         text = line[2:].strip()
-        tokens = list(re.finditer(r'`([^`]*)`', text))
-        repos = {m.group(1).lower() for m in tokens
+        all_tokens = list(re.finditer(r'`([^`]*)`', text))
+        repos = {m.group(1).lower() for m in all_tokens
                  if REPO_NAME.fullmatch(m.group(1)) and text[:m.start()].endswith('in ')}
+        note_starts, note_spans = [], []
+        for token in re.finditer(r'`[^`]*`|[()]', text):
+            if token[0] == '(':
+                note_starts.append(token.start())
+            elif token[0] == ')' and note_starts:
+                start = note_starts.pop()
+                while note_spans and note_spans[-1][0] > start:
+                    note_spans.pop()
+                note_spans.append((start, token.end()))
+        outside = text
+        for start, end in reversed(note_spans):
+            outside = outside[:start] + outside[end:]
+        tokens = list(re.finditer(r'`([^`]*)`', outside))
         paths = [m.group(1) for m in tokens
                  if m.group(1).lower() not in repos and m.group(1).strip() == m.group(1)
                  and m.group(1) and ' ' not in m.group(1) and not m.group(1).startswith('/')
@@ -72,9 +120,8 @@ def owned_bullets(body, ticket_repo):
         if len(repos) > 1:
             paths = []
         repo = next(iter(repos)) if repos else ticket_repo.lower()
-        rest = re.sub(r'`[^`]*`', '', text)
-        notes = re.findall(r'\([^()]*\)', rest)
-        rest = re.sub(r'\([^()]*\)', '', rest)
+        notes = [text[start:end] for start, end in note_spans]
+        rest = re.sub(r'`[^`]*`', '', outside)
         plain = not re.sub(r'\b(in|and)\b|[,\s]', '', rest)
         out.append({'text': text, 'paths': [(p, repo) for p in paths],
                     'annotated': bool(paths) and not plain,
@@ -82,34 +129,175 @@ def owned_bullets(body, ticket_repo):
     return out
 
 
+def rest_state_reason(value):
+    return value.upper() if isinstance(value, str) and value else None
+
+
+def rest_pages(path, what):
+    pages = gh_json(['api', '--paginate', '--slurp', path], what, pool='core')
+    if not isinstance(pages, list) or not all(isinstance(p, list) for p in pages):
+        raise Unreadable(f'cannot read {what}: unexpected shape')
+    items = [item for page in pages for item in page]
+    if not all(isinstance(item, dict) for item in items):
+        raise Unreadable(f'cannot read {what}: unexpected shape')
+    return items
+
+
+def ticket_rest(repo, n):
+    data = gh_json(['api', f'repos/{repo}/issues/{n}'], f'ticket #{n}', pool='core')
+    if (not isinstance(data, dict) or 'pull_request' in data
+            or not isinstance(data.get('number'), int)
+            or not isinstance(data.get('title'), str)
+            or not isinstance(data.get('state'), str)
+            or not isinstance(data.get('body'), str)
+            or not isinstance(data.get('labels'), list)):
+        raise Unreadable(f'cannot read ticket #{n}: unexpected shape')
+    labels = [{'name': l['name']} for l in data['labels']
+              if isinstance(l, dict) and isinstance(l.get('name'), str)]
+    blocked_nodes = []
+    for item in rest_pages(f'repos/{repo}/issues/{n}/dependencies/blocked_by', f'blockers on #{n}'):
+        if (not isinstance(item.get('number'), int)
+                or not isinstance(item.get('state'), str)
+                or not isinstance(item.get('html_url'), str)):
+            raise Unreadable(f'cannot read blockers on #{n}: unexpected shape')
+        blocked_nodes.append({'number': item['number'], 'state': item['state'].upper(),
+                              'stateReason': rest_state_reason(item.get('state_reason')),
+                              'url': item['html_url']})
+    blocking_nodes = []
+    for item in rest_pages(f'repos/{repo}/issues/{n}/dependencies/blocking', f'blocking links on #{n}'):
+        if not isinstance(item.get('number'), int) or not isinstance(item.get('state'), str):
+            raise Unreadable(f'cannot read blocking links on #{n}: unexpected shape')
+        blocking_nodes.append({'number': item['number'], 'state': item['state'].upper()})
+    try:
+        parent_data = gh_json(['api', f'repos/{repo}/issues/{n}/parent'], f'parent of #{n}', pool='core')
+    except Unreadable as e:
+        if not e.not_found:
+            raise
+        parent = None
+    else:
+        if not isinstance(parent_data, dict) or not isinstance(parent_data.get('number'), int):
+            raise Unreadable(f'cannot read parent of #{n}: unexpected shape')
+        parent = {'number': parent_data['number']}
+    return {'number': data['number'], 'title': data['title'], 'state': data['state'].upper(),
+            'labels': labels, 'body': data['body'], 'parent': parent,
+            'blockedBy': {'nodes': blocked_nodes, 'totalCount': len(blocked_nodes)},
+            'blocking': {'nodes': blocking_nodes, 'totalCount': len(blocking_nodes)}}
+
+
 def ticket(repo, n):
-    data = gh_json(['issue', 'view', str(n), '--repo', repo, '--json',
-                    'number,title,state,labels,body,blockedBy,blocking,parent'], f'ticket #{n}')
+    try:
+        data = gh_json(['issue', 'view', str(n), '--repo', repo, '--json',
+                        'number,title,state,labels,body,blockedBy,blocking,parent'], f'ticket #{n}', pool='graphql')
+    except RateLimited as limited:
+        try:
+            return ticket_rest(repo, n)
+        except Unreadable as e:
+            if e.not_found:
+                raise
+            raise limited
     if not isinstance(data, dict) or not isinstance(data.get('body'), str):
         raise Unreadable(f'cannot read ticket #{n}: unexpected shape')
     return data
 
 
-def links(data, key):
+LINK_ENDPOINTS = {'blockedBy': 'blocked_by', 'blocking': 'blocking'}
+
+
+def rest_links(repo, n, key):
+    endpoint = LINK_ENDPOINTS.get(key)
+    if not endpoint:
+        return None
+    items = rest_pages(f'repos/{repo}/issues/{n}/dependencies/{endpoint}',
+                       f'ticket links ({key}) on #{n}')
+    out = []
+    for item in items:
+        if type(item.get('number')) is not int or not isinstance(item.get('state'), str):
+            raise Unreadable(f'cannot read ticket links: unexpected shape in {key}')
+        node = {'number': item['number'], 'state': item['state'].upper()}
+        if key == 'blockedBy':
+            if not isinstance(item.get('html_url'), str):
+                raise Unreadable(f'cannot read ticket links: unexpected shape in {key}')
+            node['url'] = item['html_url']
+            node['stateReason'] = rest_state_reason(item.get('state_reason'))
+        out.append(node)
+    return out
+
+
+def links(data, key, repo=None, n=None):
     value = data.get(key)
     nodes = value.get('nodes') if isinstance(value, dict) else None
+    total = value.get('totalCount') if isinstance(value, dict) else None
     if (not isinstance(nodes, list) or not all(isinstance(x, dict) for x in nodes)
-            or value.get('totalCount') != len(nodes)):
+            or type(total) is not int or total < 0):
         raise Unreadable(f'cannot read ticket links: incomplete blocker data in {key}')
-    return nodes
+    if total == len(nodes):
+        return nodes
+    if total > len(nodes) and repo is not None and n is not None:
+        try:
+            fetched = rest_links(repo, n, key)
+        except Unreadable:
+            fetched = None
+        if fetched is not None and len(fetched) >= total:
+            return fetched
+    raise Unreadable(f'cannot read ticket links: incomplete blocker data in {key}')
 
 
 def blocker_reason(node):
+    if 'stateReason' in node:
+        return node.get('state'), node.get('stateReason')
     m = re.match(r'https://github\.com/([^/]+/[^/]+)/issues/\d+$', str(node.get('url', '')))
     if not m:
         raise Unreadable(f'cannot read blocker #{node.get("number")}: no repository')
-    data = gh_json(['issue', 'view', str(node['number']), '--repo', m.group(1), '--json',
-                    'state,stateReason'], f'blocker #{node["number"]}')
+    try:
+        data = gh_json(['issue', 'view', str(node['number']), '--repo', m.group(1), '--json',
+                        'state,stateReason'], f'blocker #{node["number"]}', pool='graphql')
+    except RateLimited as limited:
+        try:
+            rest = gh_json(['api', f'repos/{m.group(1)}/issues/{node["number"]}'],
+                           f'blocker #{node["number"]}', pool='core')
+        except Unreadable as e:
+            if e.not_found:
+                raise
+            raise limited
+        if not isinstance(rest, dict) or not isinstance(rest.get('state'), str):
+            raise Unreadable(f'cannot read blocker #{node["number"]}: unexpected shape')
+        return rest['state'].upper(), rest_state_reason(rest.get('state_reason'))
     return data.get('state'), data.get('stateReason')
 
 
-def record_authors(ref):
-    text = run(['git', 'show', f'{ref}:docs/agents/fleet.md'], f'docs/agents/fleet.md at {ref}')
+def local_fleet(ref):
+    what = f'docs/agents/fleet.md at {ref}'
+    commit = run(['git', 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{ref}^{{commit}}'], what).strip()
+    listed = run(['git', 'ls-tree', '--name-only', commit, '--', 'docs/agents/fleet.md'], what).strip()
+    if not listed:
+        return None
+    return run(['git', 'show', f'{commit}:docs/agents/fleet.md'], what)
+
+
+def remote_fleet(repo):
+    what = f'docs/agents/fleet.md in {repo}'
+    if not isinstance(repo, str) or not REPO_NAME.fullmatch(repo):
+        raise Unreadable(f'cannot read {what}')
+    info = gh_json(['api', f'repos/{repo}'], what, pool='core')
+    branch = info.get('default_branch') if isinstance(info, dict) else None
+    if not isinstance(branch, str) or not branch:
+        raise Unreadable(f'cannot read {what}: unexpected shape')
+    blob = gh_json(['api', f'repos/{repo}/contents/docs/agents/fleet.md?ref={quote(branch, safe="")}'],
+                   what, pool='core')
+    if not isinstance(blob, dict) or blob.get('encoding') != 'base64' or not isinstance(blob.get('content'), str):
+        raise Unreadable(f'cannot read {what}: unexpected shape')
+    try:
+        return base64.b64decode(''.join(blob['content'].split()), validate=True).decode('utf-8')
+    except (ValueError, UnicodeDecodeError):
+        raise Unreadable(f'cannot read {what}: invalid encoding')
+
+
+def record_authors(ref, repo=None):
+    text = local_fleet(ref)
+    if text is None:
+        if repo is None:
+            raise Unreadable(f'cannot read docs/agents/fleet.md at {ref}')
+        text = remote_fleet(repo)
     rows = [l for l in section(text, 'github identity') if re.match(r'\|\s*Record authors\s*\|', l)]
     if len(rows) != 1:
         raise Unreadable('no single Record authors row in the GitHub identity table: trust nobody')
@@ -141,7 +329,7 @@ def first_line(comment):
 
 def cmd_read(repo, n, ref):
     t = ticket(repo, n)
-    blockers, blocking = links(t, 'blockedBy'), links(t, 'blocking')
+    blockers, blocking = links(t, 'blockedBy', repo, n), links(t, 'blocking', repo, n)
     labels = sorted(l.get('name', '') for l in t.get('labels', []))
     print(f'ticket #{t["number"]}: {t["title"]}')
     print(f'state: {t["state"]}; labels: {", ".join(labels) or "none"}')
@@ -167,7 +355,7 @@ def cmd_read(repo, n, ref):
         print(f'blocked by: #{b.get("number")} {" ".join(x for x in reasons[b.get("number")] if x)}')
     for b in blocking:
         print(f'blocks: #{b.get("number")} {b.get("state")}')
-    authors = record_authors(ref)
+    authors = record_authors(ref, repo)
     starts = [c for c in comments(repo, n) if author_of(c) in authors and START.match(first_line(c))]
     if starts:
         print(f'start: comment {starts[-1].get("id")} by {author_of(starts[-1])}: {first_line(starts[-1])}')
@@ -178,8 +366,16 @@ def cmd_read(repo, n, ref):
         why = f'the ticket is {t["state"]}'
     elif 'ready-for-agent' not in labels:
         why = 'no ready-for-agent label'
+    elif 'held' in labels:
+        why = 'ticket is held'
     elif 'needs-info' in labels:
         why = 'needs-info is open'
+    elif 'needs-triage' in labels:
+        why = 'needs-triage is open'
+    elif 'ready-for-human' in labels:
+        why = 'ticket is ready-for-human'
+    elif 'wontfix' in labels:
+        why = 'ticket is wontfix'
     elif open_blockers:
         why = ', '.join(f'#{b.get("number")}' for b in open_blockers) + ' is open'
     elif unfinished:
@@ -327,7 +523,7 @@ def binding(c, at, verdict, head):
 
 
 def cmd_records(repo, n, ref, on_ticket, named):
-    authors = record_authors(ref)
+    authors = record_authors(ref, repo)
     items = comments(repo, n)
     trusted = [c for c in items if author_of(c) in authors]
     print('authors: ' + ', '.join(authors))
@@ -395,7 +591,7 @@ def cmd_author():
     return 0
 
 
-def push_reach(command):
+def push_reach(command, seed=False):
     args, env = list(command), dict(os.environ)
     if args[:1] == ['env']:
         args.pop(0)
@@ -419,11 +615,15 @@ def push_reach(command):
             break
         if positional or not item.startswith('-'):
             positional.append(item)
+        elif seed and (item in ('-f', '--no-verify') or item.startswith('--force')):
+            return None
         elif item in ('-o', '--push-option') and args:
             args.pop(0)
         elif not item.startswith(('--push-option=', '--force-with-lease=')) and item not in PUSH_OPTIONS:
             return None
     if len(positional) < 2 or positional[0] != 'origin':
+        return None
+    if seed and len(positional) != 2:
         return None
 
     def same(*argv):
@@ -436,15 +636,17 @@ def push_reach(command):
     head = same('rev-parse', '--verify', '-q', 'HEAD^{commit}')
     for spec in positional[1:]:
         src, _, dst = spec.removeprefix('+').partition(':')
+        if seed and (src != 'HEAD' or spec.startswith('+') or (dst and not dst.startswith('refs/heads/'))):
+            return None
         if not src or '*' in spec or (':' in spec and not dst):
             return None
         if not head or same('rev-parse', '--verify', '-q', '--end-of-options', src + '^{commit}') != head:
             return None
-    return env, git
+    return env, git, head
 
 
-def origin_tips(env, git):
-    what = "origin's branches and tags: nothing pushed"
+def origin_tips(env, git, *, all_refs=False):
+    what = "origin's refs: nothing pushed" if all_refs else "origin's branches and tags: nothing pushed"
 
     def reach(*argv):
         try:
@@ -460,7 +662,8 @@ def origin_tips(env, git):
         raise Unreadable('origin has more than one push URL: nothing pushed')
     url = urls[0]
     tips = {}
-    for line in reach('ls-remote', '--heads', '--tags', '--end-of-options', url).splitlines():
+    selectors = ('--refs',) if all_refs else ('--heads', '--tags')
+    for line in reach('ls-remote', *selectors, '--end-of-options', url).splitlines():
         sha, _, ref = line.partition('\t')
         if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', sha) or not ref:
             raise Unreadable(f'cannot read {what}')
@@ -471,17 +674,17 @@ def origin_tips(env, git):
         return [ref for ref, sha in tips.items()
                 if subprocess.run([*git, 'cat-file', '-e', sha], capture_output=True, env=env).returncode]
 
-    if lacking():
+    if not all_refs and lacking():
         reach('fetch', '-q', '--no-tags', '--no-write-fetch-head', '--end-of-options', url, *lacking())
         if lacking():
             raise Unreadable(f'cannot read {what}')
     return sorted(set(tips.values()))
 
 
-def first_identity_violation(env, git):
+def first_identity_violation(env, git, tips, head='HEAD'):
     try:
-        r = subprocess.run([*git, 'log', '--format=%H%x00%an%x00%ae%x00%cn%x00%ce', '--stdin', 'HEAD'],
-                           input=''.join(f'^{sha}\n' for sha in origin_tips(env, git)),
+        r = subprocess.run([*git, 'log', '--format=%H%x00%an%x00%ae%x00%cn%x00%ce', '--stdin', head],
+                           input=''.join(f'^{sha}\n' for sha in tips),
                            capture_output=True, text=True, env=env, timeout=120)
     except (OSError, subprocess.TimeoutExpired):
         raise Unreadable('cannot read the outgoing commits: nothing pushed')
@@ -497,6 +700,72 @@ def first_identity_violation(env, git):
                 return sha, f'{who} is not a GitHub noreply address'
             if name != got[1]:
                 return sha, f"{who} name is not its noreply address's login"
+    return None
+
+
+def is_ancestor(env, git, ancestor, tip):
+    what = 'cannot read seed ancestry: nothing pushed'
+    try:
+        result = subprocess.run([*git, 'merge-base', '--is-ancestor', ancestor, tip],
+                                capture_output=True, env=env, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Unreadable(what)
+    if result.returncode not in (0, 1):
+        raise Unreadable(what)
+    return result.returncode == 0
+
+
+def public_split(env, git, source):
+    found = SEED_FROM.fullmatch(source)
+    if not found or {'.', '..'} & set(found[3].split('/')):
+        raise Unreadable('seed source needs OWNER/REPO@COMMIT:PREFIX: nothing pushed')
+    repo, commit, prefix = found.groups()
+    repository = gh_json(['api', f'repos/{repo}'], 'the seed source repository: nothing pushed')
+    if not (isinstance(repository, dict) and isinstance(repository.get('full_name'), str)
+            and repository['full_name'].lower() == repo.lower() and repository.get('visibility') == 'public'
+            and repository.get('private') is False):
+        raise Unreadable('the seed source is not a verified public repository: nothing pushed')
+    branch = repository.get('default_branch')
+    if not isinstance(branch, str) or not branch:
+        raise Unreadable('cannot read the seed source default branch: nothing pushed')
+    ref = gh_json(['api', f'repos/{repo}/git/ref/heads/{quote(branch, safe="/")}'],
+                  'the seed source default branch: nothing pushed')
+    obj = ref.get('object') if isinstance(ref, dict) and ref.get('ref') == f'refs/heads/{branch}' else None
+    tip = obj.get('sha') if isinstance(obj, dict) and obj.get('type') == 'commit' else None
+    if not isinstance(tip, str) or not GITHUB_SHA.fullmatch(tip):
+        raise Unreadable('cannot read the seed source default branch: nothing pushed')
+    shallow = run([*git, 'rev-parse', '--is-shallow-repository'], 'the seed checkout: nothing pushed', env=env)
+    if shallow.strip() != 'false':
+        raise Unreadable('seed history needs a complete checkout: nothing pushed')
+    try:
+        run([*git, 'cat-file', '-e', f'{tip}^{{commit}}'], 'the seed source tip', env=env)
+    except Unreadable:
+        run([*git, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', '--end-of-options',
+             f'https://github.com/{repo}.git', tip], 'the seed source tip: nothing pushed', env=env)
+    if not is_ancestor(env, git, commit, tip):
+        raise Unreadable('the seed pin is not on the public default branch: nothing pushed')
+    split = run([*git, 'subtree', 'split', '--ignore-joins', '--prefix', prefix, commit],
+                'the public history split: nothing pushed', env=env).strip()
+    if not GITHUB_SHA.fullmatch(split):
+        raise Unreadable('cannot read the public history split: nothing pushed')
+    return split
+
+
+def first_seed_identity_violation(env, git, split):
+    commits = run([*git, 'rev-list', split], 'the seed commits: nothing pushed', env=env).splitlines()
+    if not commits:
+        raise Unreadable('cannot read the seed commits: nothing pushed')
+    for sha in commits:
+        raw = run([*git, 'cat-file', 'commit', sha], 'a seed commit: nothing pushed', env=env)
+        headers, sep, _ = raw.partition('\n\n')
+        if not sep:
+            raise Unreadable('cannot read a seed commit: nothing pushed')
+        for role in ('author', 'committer'):
+            rows = [line for line in headers.splitlines() if line.startswith(role + ' ')]
+            identity = IDENTITY.fullmatch(rows[0]) if len(rows) == 1 else None
+            if not identity or not (C3_EMAIL.fullmatch(identity[1])
+                                    or (role == 'committer' and identity[1] == 'noreply@github.com')):
+                return sha, f'{role} is not a GitHub noreply address'
     return None
 
 
@@ -526,20 +795,41 @@ def earlier_push(branch):
     return base.returncode == 1 if base.returncode in (0, 1) else None
 
 
-def cmd_push(receipt, command):
+def cmd_push(receipt, command, seed_from=None):
     target = outside_checkout(receipt)
     if not command:
         raise Unreadable('no push command after --')
     branch = run(['git', 'symbolic-ref', '--short', 'HEAD'], 'the current branch').strip()
-    reach = push_reach(command)
+    reach = push_reach(command, seed=seed_from is not None)
     if reach is None:
         print(PUSH_REFUSED)
         return 1
-    bad = first_identity_violation(*reach)
+    env, git, checked_head = reach
+    if seed_from is None:
+        bad = first_identity_violation(env, git, origin_tips(env, git))
+    else:
+        env['GIT_NO_REPLACE_OBJECTS'] = '1'
+        if origin_tips(env, git, all_refs=True):
+            print('push refused: seed history requires an empty origin; nothing pushed')
+            return 1
+        split = public_split(env, git, seed_from)
+        if not is_ancestor(env, git, split, checked_head):
+            print('push refused: the public split is not in HEAD; nothing pushed')
+            return 1
+        bad = first_seed_identity_violation(env, git, split) or first_identity_violation(env, git, [split], checked_head)
     if bad:
         print(f'push refused: commit {bad[0][:12]} {bad[1]}; nothing pushed')
         return 1
-    earlier = None if target.exists() else earlier_push(branch)
+    if seed_from is not None:
+        _, _, dest = command[-1].partition(':')
+        dest = dest or run([*git, 'symbolic-ref', 'HEAD'], 'the seed destination: nothing pushed', env=env).strip()
+        if not dest.startswith('refs/heads/') or origin_tips(env, git, all_refs=True):
+            print('push refused: seed history needs a branch in an empty origin; nothing pushed')
+            return 1
+        command = [*command[:-1], f'{checked_head}:{dest}']
+    earlier = None
+    if not target.exists():
+        earlier = False if seed_from is not None else earlier_push(branch)
     if subprocess.run(command).returncode:
         print('push failed: no receipt')
         return 1
@@ -552,7 +842,7 @@ def cmd_push(receipt, command):
         print(f'receipt unknown: {why}; record none')
         return 0
     at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-    head = run(['git', 'rev-parse', 'HEAD'], 'HEAD').strip()
+    head = checked_head if seed_from is not None else run(['git', 'rev-parse', 'HEAD'], 'HEAD').strip()
     line = f'First successful push: {head} at {at}\n'
     target.parent.mkdir(parents=True, exist_ok=True)
     with open(target, 'x', encoding='utf-8') as f:
@@ -568,7 +858,7 @@ def cmd_post_receipt(repo, pr, receipt, ref):
         raise Unreadable('cannot read the receipt file')
     if not re.fullmatch(r'First successful push: [0-9a-f]{40} at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n', body):
         raise Unreadable('the receipt file is not one receipt line')
-    authors = record_authors(ref)
+    authors = record_authors(ref, repo)
 
     def existing():
         return next((c for c in comments(repo, pr)
@@ -607,10 +897,14 @@ USAGE = (
     '                                            --comment checks that one named comment on N is trusted\n'
     "  ticket.py author                          set this clone's git identity to the GitHub user's\n"
     '                                            noreply address; refuse if anything still overrides it\n'
-    '  ticket.py push RECEIPT -- PUSH-COMMAND... refuse unless the command pushes only HEAD to origin and\n'
-    '                                            every commit origin does not hold yet has a noreply\n'
+    '  ticket.py push RECEIPT [--seed-from OWNER/REPO@COMMIT:PREFIX] -- PUSH-COMMAND...\n'
+    '                                            Push only HEAD to origin and require every outgoing commit\n'
+    '                                            to have a noreply\n'
     '                                            author and committer named as its login; then run the\n'
     "                                            push and keep the first success's receipt\n"
+    '                                            With --seed-from, require an empty origin and one non-forced\n'
+    '                                            branch push. Recreate the published directory split with\n'
+    '                                            git subtree split --ignore-joins and check C3 on its history.\n'
     '  ticket.py post-receipt REPO PR RECEIPT    post the receipt once as a record author, read back'
 )
 
@@ -618,7 +912,7 @@ USAGE = (
 def main(argv):
     try:
         args, flags = [], {'--base': [], '--supporting': [], '--owned': [], '--fleet-ref': [],
-                           '--comment': []}
+                           '--comment': [], '--seed-from': []}
         ticket_mode, rest = False, list(argv)
         if '--' in rest:
             rest, command = rest[:rest.index('--')], rest[rest.index('--') + 1:]
@@ -636,7 +930,8 @@ def main(argv):
                 args.append(item)
         ref = flags['--fleet-ref'][-1] if flags['--fleet-ref'] else 'origin/main'
         name = args[:1]
-        if command is not None and name != ['push']:
+        seeds = flags['--seed-from']
+        if (command is not None or seeds) and name != ['push']:
             raise ValueError
         if name == ['read'] and len(args) == 3 and not ticket_mode:
             return cmd_read(args[1], int(args[2]), ref)
@@ -652,14 +947,17 @@ def main(argv):
             return cmd_records(args[1], int(args[2]), ref, ticket_mode, named)
         if name == ['author'] and len(args) == 1:
             return cmd_author()
-        if name == ['push'] and len(args) == 2 and command:
-            return cmd_push(args[1], command)
+        if name == ['push'] and len(args) == 2 and command and len(seeds) <= 1:
+            return cmd_push(args[1], command, seeds[0] if seeds else None)
         if name == ['post-receipt'] and len(args) == 4:
             return cmd_post_receipt(args[1], int(args[2]), args[3], ref)
         raise ValueError
     except ValueError:
         print(USAGE, file=sys.stderr)
         return 2
+    except RateLimited as e:
+        print(f'ticket.py: {e}', file=sys.stderr)
+        return 3
     except Unreadable as e:
         print(f'ticket.py: {e}', file=sys.stderr)
         return 2

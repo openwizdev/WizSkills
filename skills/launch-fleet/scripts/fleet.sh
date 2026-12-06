@@ -227,7 +227,7 @@ TICKET='number
                       pageInfo { hasNextPage endCursor }
                       nodes {
                         __typename
-                        ... on CheckRun { id name status conclusion databaseId checkSuite { workflowRun { createdAt databaseId } } }
+                        ... on CheckRun { id name status conclusion completedAt databaseId checkSuite { workflowRun { createdAt databaseId } } }
                         ... on StatusContext { id context state createdAt }
                       }
                     }
@@ -321,6 +321,18 @@ query() {
     }
   }
 }' ;;
+    ClaimPull) printf '%s\n' 'query ClaimPull($owner: String!, $name: String!, $number: Int!, $size: Int!, $cursor: String) {
+  rateLimit { cost remaining limit resetAt }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number state
+      closingIssuesReferences(first: $size, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { number repository { nameWithOwner } }
+      }
+    }
+  }
+}' ;;
     Checks) printf '%s\n' 'query Checks($owner: String!, $name: String!, $oid: GitObjectID!, $cursor: String!) {
   rateLimit { cost remaining limit resetAt }
   repository(owner: $owner, name: $name) {
@@ -332,7 +344,7 @@ query() {
           pageInfo { hasNextPage endCursor }
           nodes {
             __typename
-            ... on CheckRun { id name status conclusion databaseId checkSuite { workflowRun { createdAt databaseId } } }
+            ... on CheckRun { id name status conclusion completedAt databaseId checkSuite { workflowRun { createdAt databaseId } } }
             ... on StatusContext { id context state createdAt }
           }
         }
@@ -401,7 +413,7 @@ gql() {
   [ "$op" != Spec ] || query_name="Spec #$spec_number"
   case $op in
     Blockers | Nodes | Checks | Search | Facts | Comments) ;;
-    Merged) [ "${1:-}" = -F ] || set -- -F owner="$OWNER" -F name="$NAME" "$@" ;;
+    Merged | ClaimPull) [ "${1:-}" = -F ] || set -- -F owner="$OWNER" -F name="$NAME" "$@" ;;
     *) set -- -F owner="$OWNER" -F name="$NAME" "$@" ;;
   esac
   key=$(printf '%s\n' 'launch-fleet GraphQL v1' "$op" "$@" | hash) && [ ${#key} = 64 ] || die "can't hash the GitHub query $query_name"
@@ -418,6 +430,9 @@ gql() {
     # 2026-11-01), and nothing is due on it.
     if [ "$op" = Item ] && [ -s "$out" ] && jq -e '.data.repository.issueOrPullRequest == null and (.errors | length) > 0
          and all(.errors[]; .type == "NOT_FOUND" and .path == ["repository", "issueOrPullRequest"])' "$out" > /dev/null 2>&1; then
+      jq 'del(.errors)' "$out" > "$out.found" && mv "$out.found" "$out" || die "can't read the GitHub query $query_name"
+    elif [ "$op" = ClaimPull ] && [ -s "$out" ] && jq -e '.data.repository.pullRequest == null and (.errors | length) > 0
+         and all(.errors[]; .type == "NOT_FOUND" and .path == ["repository", "pullRequest"])' "$out" > /dev/null 2>&1; then
       jq 'del(.errors)' "$out" > "$out.found" && mv "$out.found" "$out" || die "can't read the GitHub query $query_name"
     else
       die "the GitHub query $query_name failed: $(head -n 1 "$out.err" | head -c 300)"
@@ -1075,7 +1090,9 @@ specs() {
     wake | spec)
       hydrate "$TMP/specs.json" || die "can't read REST issue facts for the GitHub query Spec" ;;
     claim)
-      [ -n "${CLAIM_REPO:-}" ] || hydrate "$TMP/specs.json" || die "can't read REST issue facts for the GitHub query Spec" ;;
+      if [ -z "${CLAIM_REPO:-}" ] || [ -n "${CLAIM_TARGETED:-}" ]; then
+        hydrate "$TMP/specs.json" || die "can't read REST issue facts for the GitHub query Spec"
+      fi ;;
   esac
 }
 
@@ -1140,6 +1157,37 @@ items() {
   done
 }
 
+claim_pull() {
+  claim_owner=${CLAIM_REPO%%/*}
+  claim_name=${CLAIM_REPO#*/}
+  repo_lc=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
+  : > "$TMP/claim-tickets.txt" || die "can't write"
+  gql ClaimPull "$TMP/claim-pull.json" -F owner="$claim_owner" -F name="$claim_name" -F number="$CLAIM_N" -F size=2
+  [ $reads -gt 1 ] || allowance
+  pages=1
+  while :; do
+    jq -ce '.data.repository.pullRequest
+      | if . == null then true
+        elif (.state | type) == "string" and (.closingIssuesReferences.nodes | type) == "array" then true
+        else false end' "$TMP/claim-pull.json" > /dev/null || die "can't read $CLAIM_REPO#$CLAIM_N"
+    state=$(jq -r '.data.repository.pullRequest.state // empty' "$TMP/claim-pull.json") || die "can't read $CLAIM_REPO#$CLAIM_N"
+    [ "$state" = OPEN ] || die "$CLAIM_REPO#$CLAIM_N is not an open pull request of an approved ticket"
+    jq -r --arg repo "$repo_lc" '.data.repository.pullRequest.closingIssuesReferences.nodes[]
+      | select(((.repository.nameWithOwner // "") | ascii_downcase) == $repo)
+      | .number' "$TMP/claim-pull.json" >> "$TMP/claim-tickets.txt" || die "can't read $CLAIM_REPO#$CLAIM_N"
+    more=$(jq -r '.data.repository.pullRequest.closingIssuesReferences.pageInfo.hasNextPage // false' "$TMP/claim-pull.json") \
+      || die "can't read $CLAIM_REPO#$CLAIM_N"
+    [ "$more" = true ] || break
+    pages=$((pages + 1))
+    [ $pages -le 21 ] || die "$CLAIM_REPO#$CLAIM_N closes more than 100 issues: too many to read"
+    cursor=$(jq -er '.data.repository.pullRequest.closingIssuesReferences.pageInfo.endCursor | strings' "$TMP/claim-pull.json") \
+      || die "can't read the issues $CLAIM_REPO#$CLAIM_N closes"
+    gql ClaimPull "$TMP/claim-pull.json" -F owner="$claim_owner" -F name="$claim_name" -F number="$CLAIM_N" -F size=5 -f cursor="$cursor"
+  done
+  WAKE=$(sort -n -u "$TMP/claim-tickets.txt") || die "can't read the issues $CLAIM_REPO#$CLAIM_N closes"
+  [ -n "$WAKE" ] || die "$CLAIM_REPO#$CLAIM_N is not an open pull request of an approved ticket"
+}
+
 # wake_world: what a wake read, as the check would have it, into specs.json,
 # singles.json and followups.json. An open spec it names is read in full, as
 # the check reads it. A ticket of an open spec goes under its spec, which is
@@ -1151,8 +1199,12 @@ items() {
 # fleets.
 wake_world() {
   label=$(jq -er '."ready-for-agent"' "$TMP/labels.json") || die "can't read the labels"
-  jq -s '[.[] | select(.subIssuesSummary.total > 0 and .state == "OPEN") | .number] | unique | .[]' "$TMP/items.txt" \
-    > "$TMP/full.txt" || die "can't read the issues named"
+  if [ -n "$CLAIM_TARGETED" ]; then
+    : > "$TMP/full.txt" || die "can't write"
+  else
+    jq -s '[.[] | select(.subIssuesSummary.total > 0 and .state == "OPEN") | .number] | unique | .[]' "$TMP/items.txt" \
+      > "$TMP/full.txt" || die "can't read the issues named"
+  fi
   jq -s --slurpfile full "$TMP/full.txt" '[.[] | select(.subIssuesSummary.total == 0 and .parent != null and .parent.state == "OPEN")
       | select(.parent.number as $p | any($full[]; . == $p) | not)]
     | group_by(.parent.number)
@@ -1363,6 +1415,7 @@ def latest_check:
   elif all(.[]; .__typename == "StatusContext" and (.createdAt | type) == "string") then
     group_by(.createdAt) | last | unique | if length == 1 then .[0] else null end
   else null end;
+def ci_failed: among(["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
 def required_ci:
   . as $r
   | [$W.checks[] as $n
@@ -1371,7 +1424,7 @@ def required_ci:
        elif .__typename == "CheckRun" and .status != "COMPLETED" then "pending"
        else (.conclusion // .state) as $s
          | if $s == "SUCCESS" then "green"
-           elif ($s | among(["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"])) then "failed"
+           elif ($s | ci_failed) then "failed"
            else "pending" end end] as $states
   | if any($states[]; . == "failed") then "failed"
     elif all($states[]; . == "green") then "green"
@@ -1644,8 +1697,15 @@ def ordering_open_claims: . as $t
      | {id: $c.databaseId, hold: $id, at: $c.createdAt, edited: ($c.updatedAt // $c.createdAt), r: $r}];
 def ordering_inflight: (ordering_open_claims | length) > 0;
 # An existing contract hold needs a newer approval, exclusive hold ownership,
-# and no unresolved release claim. The plan fingerprint is checked for each candidate.
-def release_candidate($s): labelled_held and released($s) and (ordering_inflight | not);
+# no conflicting triage/state label, no unapproved post-approval edit on a
+# standalone ticket (KN13), and no unresolved release claim. The plan
+# fingerprint is checked for each planned candidate.
+def release_labels_clear($s):
+  ([has_role("needs-info"), has_role("needs-triage"), has_role("wontfix"),
+    (if is_person($s) then has_role("ready-for-agent") else has_role("ready-for-human") end)] | any | not);
+def release_candidate($s): labelled_held and released($s) and (ordering_inflight | not)
+  and release_labels_clear($s)
+  and ($s != null or (.lastEditedAt == null or .lastEditedAt < own));
 def release_due($s): release_candidate($s)
   and ($s == null or (current($s) and $W.fingerprint_agreement["\($s.number)"] == true));
 # F6 (#1353): only a hard blocker holds a start. A native blocker is context,
@@ -1655,18 +1715,21 @@ def release_due($s): release_candidate($s)
 # nor the line'"'"'s files hold an input the ticket relies on, and the two
 # tickets'"'"' owned paths don'"'"'t clash. Anything else is hard.
 def scope_tickets: [$W.specs[].subIssues.nodes[], $W.singles[], ($W.active // [])[]];
-def owned_read: ((.body // "") | split("\n")) as $l
+def owned_read:
+  def drop_notes: gsub("(?<code>`[^`]*`)|\\((?:`[^`]*`|[^()`])*\\)"; .code // "");
+  ((.body // "") | split("\n")) as $l
   | ([range(0; $l | length) | select($l[.] | rtrimstr("\r") | test("^## Owned paths\\s*$"))] | first) as $h
   | if $h == null then [] else
       ([$l[$h + 1:][] | rtrimstr("\r")] | (([to_entries[] | select(.value | startswith("## ")) | .key] | first) // length) as $e | .[:$e]
        | map(select(startswith("- ")) | .[2:])) as $bullets
       | if ($bullets | length) == 0 then [{bad: true}] else
           [$bullets[] | . as $b | [scan("\\bin `([^`]+)`") | .[0]] as $ins
-           | ([$ins[] | select(test("^[A-Za-z0-9-]+/[A-Za-z0-9_-]+$"))] | unique_by(ascii_downcase)) as $named
-           | (if ($ins | length) > 0 and ($ins | last | test("^[A-Za-z0-9-]+/[A-Za-z0-9_-]+$")) then $ins | last
+           | ([$ins[] | select(test("^[A-Za-z0-9-]+/(?:\\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)$"))] | unique_by(ascii_downcase)) as $named
+           | (if ($ins | length) > 0 and ($ins | last | test("^[A-Za-z0-9-]+/(?:\\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)$")) then $ins | last
               elif ($named | length) == 1 then $named[0] else null end) as $repo
            | if $repo == null and ($named | length) > 1 then {bad: $b}
-             else ([scan("`([^`]+)`") | .[0] | select(. != $repo)]) as $ps
+             else ($b | until(. == drop_notes; drop_notes)) as $outside
+               | ([$outside | scan("`([^`]+)`") | .[0] | select(. != $repo)]) as $ps
                | if ($ps | length) == 0 then {bad: $b}
                  else $ps[] | (rtrimstr("/") | split("/")) as $parts
                    | if startswith("/") or any($parts[]; . == "" or . == "." or . == "..") or contains(" ") then {bad: $b}
@@ -1923,6 +1986,44 @@ def retry_parked_review($n; $at; $head; $v; $d; $rs):
         elif ($sent | age) >= 1800 then review_retry_line($at; $d.databaseId)
         else empty end
     end;
+def failing_checks($c): [$W.checks[] as $n
+  | ([$c.statusCheckRollup.contexts.nodes[]? | select((.name // .context) == $n)] | latest_check) as $l
+  | select($l != null and ($l.__typename != "CheckRun" or $l.status == "COMPLETED") and (($l.conclusion // $l.state) | ci_failed))
+  | {name: $n, completed: ($l.completedAt // $l.createdAt)}];
+def base_state($n): $W.base.checks[$n].state // "unknown";
+def base_fix_clause:
+  [$W.checks[] | select(base_state(.) == "red")] as $red
+  | $W.base.fix as $fix
+  | if $fix.opened then ""
+    elif $fix.pending != null then
+      if $fix.pending.at == null or ($W.now - $fix.pending.at) >= 600
+      then "; reconcile fix issue claim \($fix.pending.id)" else "" end
+    elif $W.base.issues == null or any($red[]; "Main is red: \(.)" | among($W.base.issues)) then ""
+    else "; open issue \"Main is red: \($red[0])\" labelled ready-for-agent, naming \($red | join(", ")) and its first red run \($W.base.checks[$red[0]].url)" end;
+def base_pause($head):
+  . as $record
+  | (.r | capture("^paused, base red (?<base>[0-9a-f]{40}) (?<checks>.+); head \($head)$"))
+  | $record + {base, held: (.checks | split(", "))};
+def base_lines($at; $rs; $head; $c; $tell):
+  failing_checks($c) as $fails
+  | ([$rs[] | base_pause($head)] | max_by(.id)) as $pause
+  | ([$rs[] | select(.r | test("^resumed \($head), base green [0-9a-f]{40}$"))] | max_by(.id)) as $resume
+  | ($pause.held // []) as $held
+  | (all($fails[]; .name | among($held))) as $only_held
+  | ($pause != null and ($resume == null or $pause.id > $resume.id)) as $paused
+  | if ($paused | not) and $resume != null and $only_held
+       and all($fails[]; (.completed | type) == "string" and .completed < $resume.at) then empty
+    elif ($fails | length) > 0 and all($fails[]; base_state(.name) == "red") then
+      base_fix_clause as $issue
+      | if $paused and $pause.base == $W.base.sha then
+          if $issue == "" then empty else "base red \($at): pause already recorded at \($W.base.sha)" + $issue end
+        else ($fails | map(.name) | join(", ")) as $names
+          | "base red \($at): \($names) fail\(if ($fails | length) == 1 then "s" else "" end) on \($W.default) at \($W.base.sha) too; record paused, base red \($W.base.sha) \($names); head \($head), and leave its builder be" + $issue
+        end
+    elif $paused and $only_held and all($held[]; base_state(.) == "green") then
+      "resume \($at): \($W.default) is green again at \($W.base.sha) (\($held | join(", "))); tell its builder to merge \($W.default) in and re-run CI\($tell); record resumed \($head), base green \($W.base.sha)"
+    elif $paused and $only_held and all($fails[]; base_state(.name) != "green") then empty
+    else "CI failed \($at): tell its builder\($tell)" end;
 def ticket_lines_now($s): . as $t
   | if .comments.pageInfo.hasPreviousPage then look(.number; []; history_why)
     elif .state == "CLOSED" and any(.closedByPullRequestsReferences.nodes[]; .comments.pageInfo.hasPreviousPage) then
@@ -1938,7 +2039,7 @@ def ticket_lines_now($s): . as $t
     elif (is_planned($s) | not) then empty
     elif (looks | length) > 0 then records as $rs | looks[] | look($t.number; $rs; .)
     elif is_person($s) then
-      (if release_due($s) then "release #\(.number): approved again since its hold; take the held label off" else empty end),
+      (if release_due($s) then "release #\(.number): approved again since its hold; restore \($W.labels["ready-for-human"]) and remove held" else empty end),
       (if has_role("ready-for-human") and (labelled_held | not) and (held($s) | not)
           and all(.blockedBy.nodes[]; blocker_done) and (.blockedBy.pageInfo.hasNextPage | not)
           and (any(records[]; .r | test("^told the user\\b")) | not)
@@ -1946,7 +2047,7 @@ def ticket_lines_now($s): . as $t
     else
       ref_looks,
       ordering_lines($s),
-      (if release_due($s) and (ordering_hold == null) then "release #\(.number): approved again since its hold; take the held label off" else empty end),
+      (if release_due($s) and (ordering_hold == null) then "release #\(.number): approved again since its hold; restore \($W.labels["ready-for-agent"]) and remove held" else empty end),
       (if building then due_notes($s)[]
         | "note #\($t.number): \(.files | join(", ")) changed in #\(.pr); tell its builder\($t | bthread)"
         else empty end),
@@ -2009,10 +2110,18 @@ def ticket_lines_now($s): . as $t
            ($c.statusCheckRollup | required_ci) as $ci
            | ([$p.comments.nodes[] | select(.body | startswith("VERDICT: "))] | max_by(.databaseId)) as $v
            | ([$v.body // "" | first_line | capture("^VERDICT: (?<verdict>APPROVE|CHANGES) at (?<commit>[0-9a-f]{40})\\s*$")] | first) as $verdict
-           | if $ci == "failed" then
-               (if any($rs[]; (.r | test("^CI failure sent\\b")) and (.r | names($head))) then empty
-                else "CI failed \($at): tell its builder\($t | bthread)" end)
-             elif $ci != "green" then empty
+           | if $ci != "green" then
+               (if $ci == "failed" and (any($rs[]; (.r | test("^CI failure sent\\b")) and (.r | names($head))) | not) then
+                 # Another repository has another base: its builder is told, as before.
+                 if ($p | pr_ref | startswith("#") | not) then "CI failed \($at): tell its builder\($t | bthread)"
+                 elif $W.base == null then "base read"
+                 else base_lines($at; $rs; $head; $c; $t | bthread) end
+                else empty end),
+               (if $p.isMergeQueueEnabled == true and $verdict.verdict == "APPROVE" and $verdict.commit == $head
+                   and any($p.comments.nodes[]; .body | split("\n")[0] | test("^launch-fleet: merge queued " + $head + "\\b"))
+                   and (any($rs[]; kind("merge blocked") | .r | names($head)) | not) then
+                  "merge \($at): exact-head queue receipt; run merge.py merge to read the drop, skipping merge.py admit"
+                else empty end)
              elif $v != null and $verdict == null then look($p.number; $rs; "its latest VERDICT line is not \"VERDICT: APPROVE|CHANGES at <the full commit>\"")
              elif $verdict != null and $verdict.commit == $head then
                (if $verdict.verdict == "APPROVE" then
@@ -2295,7 +2404,7 @@ def claim: $W.claim.n as $n | $W.claim.id as $id | $W.claim.repo as $crepo
                   ($cm.body | review_retry_claim) as $decision
                   | if any($x.t | ticket_lines($x.s); . == review_retry_line("\($due_ref) for #\($x.t.number) at \($sha)"; $decision))
                     then "go \($ref)" else "withdraw \($ref): that decision retry is no longer due" end
-                else ([$x.p | records[] | select((.r | test("^(review starting|review started|re-check sent)\\b")) and (.r | names($sha)))]
+                else ([$x.p | records[] | select((.r | test("^(review starting|review started|re-check sent)\\b")) and (.closed | not) and (.r | names($sha)))]
                       | min_by(.id)) as $older
                   | if $older != null then "withdraw \($ref): an older review claim: \"\($older.r)\""
                     else ($x.t | open_prs | map(select(.isDraft | not)) | first) as $first
@@ -2694,6 +2803,50 @@ foreign_merges() {
     && mv "$TMP/w2.json" "$TMP/world.json"
 }
 
+base_read() {
+  branch=$(jq -rn --arg b "$DEFAULT" '$b | @uri') || die "can't encode the default branch"
+  endpoint="repos/$REPO/commits/$branch/check-runs?per_page=100"
+  printf '%s\n' "$endpoint" >> "$TMP/fact-probes" || die "can't write"
+  rest_pages "$endpoint" "$TMP/base-runs.raw" || die "can't read the checks on $DEFAULT"
+  jq -se '
+    def positive: type == "number" and . > 0 and . == floor;
+    select(length > 0 and all(.[]; type == "object" and (.total_count | type) == "number" and (.check_runs | type) == "array"))
+    | [.[].check_runs[]] as $runs
+    | select(($runs | length) == .[0].total_count
+        and all($runs[]; type == "object" and (.id | positive) and (.name | type) == "string" and (.status | type) == "string"
+          and (.head_sha | type == "string" and test("^[0-9a-f]{40}$"))))
+    | ([$runs[].head_sha] | unique) as $shas | select(($shas | length) <= 1)
+    | {sha: $shas[0], issues: null, checks: ([$runs[] | select(.status == "completed")] | group_by(.name)
+        | map(max_by(.id) | {key: .name, value: {url: (.html_url // "" | if test("^https://\\S+$") then . else "(no link)" end),
+            state: (if .conclusion == "success" then "green"
+              elif (.conclusion | IN("failure", "timed_out", "startup_failure")) then "red" else "unknown" end)}})
+        | from_entries)}' "$TMP/base-runs.raw" > "$TMP/base.json" || die "invalid checks on $DEFAULT"
+  if jq -e 'any(.checks[]; .state == "red")' "$TMP/base.json" > /dev/null; then
+    base_sha=$(jq -er '.sha' "$TMP/base.json") || die "invalid checks on $DEFAULT"
+    rest_pages "repos/$REPO/commits/$base_sha/comments?per_page=100" "$TMP/base-claims.raw" \
+      || die "can't read base fix claims"
+    jq -se --arg s "$base_sha" --slurpfile a "$TMP/authors.json" "$AUTHORED"'
+      select(length > 0 and all(.[]; type == "array")) | add
+      | select(all(.[]; type == "object" and (.id | type) == "number" and .id > 0 and .id == (.id | floor)
+          and .commit_id == $s and (.body | type) == "string"))
+      | authored($a[0])
+      | {opened: any(.[]; .body | test("^launch-fleet: base fix opened #[1-9][0-9]*$")),
+         pending: ([.[] | select(.body == "launch-fleet: base fix opening")
+           | {id, at: (.created_at | try fromdateiso8601 catch null)}] | min_by(.id))}' \
+      "$TMP/base-claims.raw" > "$TMP/base-fix.json" || die "invalid base fix claims"
+    q=$(jq -rn --arg r "$REPO" '"repo:\($r) is:issue is:open in:title \"Main is red\"" | @uri') || die "can't write the search"
+    rest "search/issues?q=$q&per_page=100" "$TMP/base-issues.json" || die "can't search for the Main is red issues"
+    jq -e --slurpfile b "$TMP/base.json" --slurpfile f "$TMP/base-fix.json" '
+      select(type == "object" and (.items | type) == "array" and (.incomplete_results | type) == "boolean" and (.total_count | type) == "number")
+      | $b[0] + {fix: $f[0], issues: (if .incomplete_results == false and .total_count == (.items | length)
+          then [.items[] | select(.state == "open" and (.title | type) == "string" and (.title | startswith("Main is red: "))) | .title]
+          else null end)}' "$TMP/base-issues.json" > "$TMP/base.next" && mv "$TMP/base.next" "$TMP/base.json" \
+      || die "invalid search for the Main is red issues"
+  fi
+  jq --slurpfile b "$TMP/base.json" '.base = $b[0]' "$TMP/world.json" > "$TMP/w2.json" && mv "$TMP/w2.json" "$TMP/world.json" \
+    || die "can't record the checks on $DEFAULT"
+}
+
 # ---- The unchanged probe (GI1, #2543) ----
 #
 # GraphQL has no conditional reads, so a fleet thread's check (`spec S`) asks
@@ -2889,6 +3042,15 @@ keep_read() {
   else rm -f "$pending"; fi
 }
 
+CLAIM_TARGETED=''
+if [ "$cmd" = claim ] && [ -n "${CLAIM_REPO:-}" ]; then
+  claim_owner_lc=$(printf '%s' "${CLAIM_REPO%%/*}" | tr '[:upper:]' '[:lower:]')
+  owner_lc=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
+  if [ "$claim_owner_lc" = "$owner_lc" ]; then
+    CLAIM_TARGETED=1
+  fi
+fi
+
 if [ "$cmd" = wake ] || { [ "$cmd" = claim ] && [ -z "${CLAIM_REPO:-}" ]; }; then
   items
   settings
@@ -2897,6 +3059,11 @@ if [ "$cmd" = wake ] || { [ "$cmd" = claim ] && [ -z "${CLAIM_REPO:-}" ]; }; the
   if [ "$cmd" = claim ] && jq -se --argjson n "$CLAIM_N" 'any(.[]; .number == $n and .subIssuesSummary != null)' "$TMP/items.txt" > /dev/null; then
     active
   fi
+elif [ "$cmd" = claim ] && [ -n "$CLAIM_TARGETED" ]; then
+  claim_pull
+  items
+  settings
+  wake_world
 elif [ "$cmd" = spec ]; then
   [ -n "$REPLAY" ] || unchanged
   specs_list
@@ -2940,6 +3107,11 @@ links_read
 selection
 jqw "$cmd" > "$TMP/out.txt" || die "can't work out what is due"
 case $(head -n 1 "$TMP/out.txt") in error\ *) die "$(head -n 1 "$TMP/out.txt" | cut -c7-)" ;; esac
+if grep -qx 'base read' "$TMP/out.txt"; then
+  base_read
+  jqw "$cmd" > "$TMP/out.txt" || die "can't work out what is due"
+  ! grep -qx 'base read' "$TMP/out.txt" || die "the checks on $DEFAULT could not be read"
+fi
 if grep -q '^guard ' "$TMP/out.txt"; then
   guard
   jqw "$cmd" > "$TMP/out.txt" || die "can't work out what is due"
@@ -2952,6 +3124,15 @@ elif [ "$cmd" = spec ]; then
   quiet
   [ -z "$RECORD" ] || keep_read
 fi
+awk '/^base red / {
+  i = match($0, /; (open issue "Main is red: |reconcile fix issue claim )/)
+  if (i && asked) {
+    if ($0 ~ /: pause already recorded at /) next
+    $0 = substr($0, 1, i - 1)
+  }
+  if (i) asked = 1
+} { print }' \
+  "$TMP/out.txt" > "$TMP/out.next" && mv "$TMP/out.next" "$TMP/out.txt" || die "can't write"
 [ -z "$REPLAY" ] || [ ! -e "$TMP/changed" ] || die "an answer changed since the saved full read"
 [ -z "$REPLAY" ] || ! grep -q '^spec done ' "$TMP/out.txt" || die "a spec done line names the follow-ups open now, so it is read in full"
 cat "$TMP/out.txt"

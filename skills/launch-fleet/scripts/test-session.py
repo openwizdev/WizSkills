@@ -121,6 +121,8 @@ with world() as w:
         if rest[1] in w.get('incomplete_threads', []):
             out([page, None])
         out([page] if '--slurp' in args else page)
+    if rest[0] == 'issues' and len(rest) == 2 and method == 'GET':
+        out({'number': int(rest[1]), 'body': ''})
     if rest[:2] == ['issues', 'comments']:
         c = next(c for items in w['comments'].values() for c in items if c['id'] == int(rest[2]))
         if method == 'PATCH':

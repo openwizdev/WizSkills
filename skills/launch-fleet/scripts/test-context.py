@@ -164,6 +164,42 @@ class ContextTests(unittest.TestCase):
         result = self.run_cli('check', 'comment.md')
         self.assertEqual((result.stdout, result.returncode, result.stderr), ('check: ok\n', 0, ''))
 
+    def test_closedwiz_comment_pointers(self):
+        repo = 'https://github.com/jparker2006/ClosedWiz'
+        cases = [
+            ('issue pointer', f'({repo}/issues/12#issuecomment-34).', None),
+            ('pull request pointer', f'({repo}/pull/12#issuecomment-34).', None),
+            ('bare pull request', f'{repo}/pull/12', 'non-pointer ClosedWiz URL'),
+            ('review comment', f'{repo}/pull/12#discussion_r34', 'non-pointer ClosedWiz URL'),
+            ('leading zero', f'{repo}/pull/12#issuecomment-034', 'non-pointer ClosedWiz URL'),
+        ]
+        for description, body, kind in cases:
+            with self.subTest(case=description):
+                self.assert_public_text(body, kind)
+
+    def test_grill_path_references(self):
+        cases = [
+            ('current directory', 'See ./docs/grills/synthetic.md.', 'private grill path'),
+            ('parent directory', 'See ../docs/grills/synthetic.md.', 'private grill path'),
+            ('nested parent directory', 'See ../../docs/grills/synthetic.md.', 'private grill path'),
+            ('sentence-final README', 'See docs/grills/README.md.', None),
+            ('relative README', 'See [the README](./docs/grills/README.md).', None),
+            ('parent-relative README', 'See ../docs/grills/README.md.', None),
+            ('directory mention', 'See docs/grills/.', None),
+            ('nested README', 'See docs/grills/synthetic/README.md.', 'private grill path'),
+            ('README as path prefix', 'See docs/grills/README.md/synthetic.md.', 'private grill path'),
+            ('README filename prefix', 'See docs/grills/README.md-synthetic.', 'private grill path'),
+        ]
+        for description, body, kind in cases:
+            with self.subTest(case=description):
+                self.assert_public_text(body, kind)
+
+    def assert_public_text(self, body, kind):
+        self.put('fixture.md', body)
+        result = self.run_cli('check', 'fixture.md')
+        expected = (f'fixture.md:1: {kind}\ncheck: refused (1)\n', 1, '') if kind else ('check: ok\n', 0, '')
+        self.assertEqual((result.stdout, result.returncode, result.stderr), expected)
+
     def test_delegate_is_read_only_and_fails_closed(self):
         self.put('tools/privacy-check/check.py', """import argparse
 from pathlib import Path

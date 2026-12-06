@@ -353,6 +353,19 @@ class Doctor(unittest.TestCase):
                          "again with them (the install skill's Prepare step, 2. Connect), then python3 -I -B "
                          '%s/runtime/setup/setup.py check --state-dir %s' % (self.s.build, self.s.state))
 
+    def test_missing_harness_executable_gets_install_and_path_advice(self):
+        self.s.observations['harness'] = 'harness_not_installed'
+        for host in ('local', 'boat'):
+            for harness, program in (('claude-code', 'claude'), ('codex', 'codex'), ([], 'the chosen harness executable')):
+                with self.subTest(host=host, harness=harness):
+                    self.s.project.update(host=host, harness=harness, project=None, answer_thread=None)
+                    self.s.save()
+                    self.assertEqual(self.only(self.s.run()),
+                                     '4. Harness: not verified (harness_not_installed). '
+                                     'Fix: install %s and put it on PATH, then python3 -I -B '
+                                     '%s/runtime/setup/setup.py check --state-dir %s'
+                                     % (program, self.s.build, self.s.state))
+
     def test_local_host_setup_for_another_repository_passes_host_and_omits_cloudroom_ids(self):
         self.s.project.update(repository='synthetic-owner/other', host='local', project=None, answer_thread=None)
         self.s.save()

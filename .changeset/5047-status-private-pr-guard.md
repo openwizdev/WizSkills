@@ -2,4 +2,4 @@
 "launch-fleet": patch
 ---
 
-Refuse cross-repository `--pr` URLs pointing to private or unverified repositories when `status.py` writes a status note on a public ticket.
+Refuse non-public cross-repository pull request links when writing a status note on a public or internal ticket. Refuse the write if either repository’s visibility cannot be verified.

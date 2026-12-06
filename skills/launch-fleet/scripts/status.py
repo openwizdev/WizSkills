@@ -81,6 +81,10 @@ class Failed(Exception):
     pass
 
 
+class PrVisibilityReadFailed(Exception):
+    pass
+
+
 class Stop(Exception):
     pass
 
@@ -237,21 +241,32 @@ def get(path):
         raise Failed(str(error)) from None
 
 
-def repo_is_private(repo):
-    data = get(f'repos/{repo}')
-    if not isinstance(data, dict) or not isinstance(data.get('private'), bool):
-        raise Failed(f'GET repos/{repo}: repository visibility could not be verified')
-    return data['private']
+def repo_visibility(repo):
+    try:
+        data = get(f'repos/{repo}')
+    except Failed:
+        raise PrVisibilityReadFailed from None
+    if not isinstance(data, dict):
+        raise PrVisibilityReadFailed
+    visibility = data.get('visibility')
+    if visibility not in ('public', 'private', 'internal'):
+        raise PrVisibilityReadFailed
+    if data.get('private') is not (visibility != 'public'):
+        raise PrVisibilityReadFailed
+    return visibility
 
 
 def check_pr_visibility(repo, pr_url):
     pr_repo = '/'.join(pr_url.removeprefix('https://github.com/').split('/')[:2])
     if pr_repo.lower() == repo.lower():
         return
-    if repo_is_private(repo):
+    ticket_visibility = repo_visibility(repo)
+    pr_visibility = repo_visibility(pr_repo)
+    if ticket_visibility == 'private' or pr_visibility == 'public':
         return
-    if repo_is_private(pr_repo):
+    if ticket_visibility == 'public' and pr_visibility == 'private':
         refuse('pr', 'links a private repository on a public ticket')
+    refuse('pr', 'links a non-public repository on a public or internal ticket')
 
 
 def pages(path):
@@ -999,6 +1014,9 @@ def main(argv):
         except (KeyError, TypeError, IndexError, ValueError) as error:
             raise Failed(f'unexpected GitHub answer: {error!r}')
         return 0
+    except PrVisibilityReadFailed:
+        print('status.py: pr: repository visibility could not be verified', file=sys.stderr)
+        return 1
     except Refused as error:
         print(f'status.py: refused: {error}', file=sys.stderr)
         return 2

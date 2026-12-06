@@ -355,8 +355,9 @@ class Doctor(unittest.TestCase):
 
     def test_missing_harness_executable_gets_install_and_path_advice(self):
         self.s.observations['harness'] = 'harness_not_installed'
-        for host in ('local', 'boat'):
-            for harness, program in (('claude-code', 'claude'), ('codex', 'codex'), ([], 'the chosen harness executable')):
+        executables = (('claude-code', 'claude'), ('codex', 'codex'), ([], 'the chosen harness executable'))
+        for host in ('local', 'boat', 'synthetic-driver'):
+            for harness, program in executables:
                 with self.subTest(host=host, harness=harness):
                     self.s.project.update(host=host, harness=harness, project=None, answer_thread=None)
                     self.s.save()

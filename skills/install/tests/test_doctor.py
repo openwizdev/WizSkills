@@ -419,6 +419,46 @@ class Doctor(unittest.TestCase):
                 self.assertIn(expected, line)
                 self.assertEqual('CloudRoom' in line, mentions_cloudroom, line)
 
+    def test_blank_or_non_scalar_fields_fall_back_to_guided_prepare(self):
+        cases = (
+            {'host': '', 'project': None, 'answer_thread': None},
+            {'host': '   ', 'project': None, 'answer_thread': None},
+            {'host': 'local', 'harness': '', 'project': None, 'answer_thread': None},
+            {'host': 'local', 'effort': ['high'], 'project': None, 'answer_thread': None},
+        )
+        for fields in cases:
+            with self.subTest(fields=fields):
+                self.s.project.update(repository='synthetic-owner/other', operator='synthetic-owner',
+                                      service_issue=7, harness='syn-harness', model='syn-model',
+                                      effort='high')
+                self.s.project.update(fields)
+                self.s.save()
+                lines = self.lines(self.s.run())
+                self.assertEqual(lines, ['2. GitHub App: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         '4. Harness: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         'Doctor: 2 problems.'])
+
+    def test_harness_sign_in_advice_sanitizes_missing_or_unsafe_harness(self):
+        self.s.observations['harness'] = 'harness_unauthenticated'
+        for harness in (None, '', '   ', [], LEAK):
+            with self.subTest(harness=harness):
+                self.s.project.update(host='local', harness=harness, project=None, answer_thread=None)
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertNotIn(LEAK, line)
+                self.assertIn('sign in to the chosen harness on this computer', line)
+
+    def test_harness_sign_in_advice_handles_blank_or_unsafe_non_cloud_host(self):
+        self.s.observations['harness'] = 'harness_unauthenticated'
+        for host in ('', '   ', [], LEAK, 'bad\nhost'):
+            with self.subTest(host=host):
+                self.s.project.update(host=host, harness='syn-harness', project=None, answer_thread=None)
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertNotIn(LEAK, line)
+                self.assertNotIn('CloudRoom', line)
+                self.assertIn('sign in to syn-harness on the prepared host', line)
+
     def test_driver_does_not_answer_version(self):
         write(self.s.driver, BAD_DRIVER, 0o755)
         self.assertEqual(self.only(self.s.run()),

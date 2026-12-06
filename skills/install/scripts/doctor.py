@@ -101,7 +101,7 @@ def recorded(args, value, why, component):
              ('--effort', 'effort'))
         )
         raw = [(flag, project.get(key)) for flag, key in fields]
-        if any(val is None for _, val in raw):
+        if any(val is None or isinstance(val, (bool, dict, list)) or not str(val).strip() for _, val in raw):
             return 'setup is prepared for %s' % project['repository'], guided
         flags = [('--state-dir', args.state_dir), ('--repository', args.repo)] + [
             (flag, str(val)) for flag, val in raw]
@@ -154,19 +154,25 @@ def recorded(args, value, why, component):
         return ('%s is not offered (%s)' % ('the saved harness, model or effort' if unsafe(chosen) else chosen, code),
                 'choose a harness, model and effort that openwiz models --json offers and prepare setup again '
                 'with them (%s), then %s' % (step, check))
+    harness = project.get('harness')
     if code == 'harness_not_installed':
-        harness = project.get('harness')
         program = first_fleet.PROGRAMS.get(harness) if isinstance(harness, str) else None
         return ('not verified (%s)' % code,
                 'install %s and put it on PATH, then %s' % (program or 'the chosen harness executable', check))
+    chosen_harness = (
+        harness if isinstance(harness, str) and harness.strip() and not unsafe(harness)
+        and not any(ord(ch) < 32 for ch in harness) else 'the chosen harness'
+    )
     if host == 'local':
-        sign_in = 'sign in to %s on this computer' % project.get('harness')
+        sign_in = 'sign in to %s on this computer' % chosen_harness
     elif host == 'boat':
-        sign_in = "connect %s in boat.dev's dashboard" % project.get('harness')
-    elif non_cloud and not unsafe(host):
-        sign_in = 'sign in to %s on %s' % (project.get('harness'), host)
+        sign_in = "connect %s in boat.dev's dashboard" % chosen_harness
+    elif host in (None, 'cloud'):
+        sign_in = 'sign in to %s in CloudRoom' % chosen_harness
+    elif isinstance(host, str) and host.strip() and not unsafe(host) and not any(ord(ch) < 32 for ch in host):
+        sign_in = 'sign in to %s on %s' % (chosen_harness, host)
     else:
-        sign_in = 'sign in to %s in CloudRoom' % project.get('harness')
+        sign_in = 'sign in to %s on the prepared host' % chosen_harness
     return 'not verified (%s)' % code, '%s, then %s' % (sign_in, check)
 
 

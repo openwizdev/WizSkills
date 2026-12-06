@@ -30,6 +30,7 @@ SUITES = {
     'triage': [['python3', '-I', 'skills/triage/test/test_find_work.py'],
                ['python3', '-I', 'skills/triage/test/test_public_records.py']],
     'feedback': [['python3', '-I', 'skills/feedback/test/test_feedback.py']],
+    'persona': [['python3', '-I', 'skills/persona/test/local/test_create.py']],
     'ghost': [['python3', '-I', '-m', 'unittest', 'discover', '-s', 'skills/ghost/tests']],
     'install': [['python3', '-I', 'skills/install/tests/test_first_fleet.py'],
                 ['python3', '-I', 'skills/install/tests/test_doctor.py'],
@@ -37,7 +38,8 @@ SUITES = {
                 ['python3', '-I', 'skills/install/scripts/test-demo.py']],
     'huntr': [['sh', 'skills/huntr/scripts/test.sh']],
     'grill': [['sh', 'skills/grill/scripts/test.sh'],
-              ['python3', '-I', 'skills/grill/scripts/test_records.py']],
+              ['python3', '-I', 'skills/grill/scripts/test_records.py'], ['python3', '-I', 'skills/grill/scripts/test_answer.py'],
+              ['python3', '-I', 'skills/grill/scripts/test-quick.py']],
     'role-call': [['python3', '-I', 'skills/role-call/scripts/test_channel.py']],
     'diagnose': [['node', '--test', 'skills/diagnose/tests/hitl-loop.test.mjs'],
                  ['python3', '-I', 'skills/diagnose/scripts/test_loop.py']],
@@ -47,6 +49,7 @@ SUITES = {
                     ['python3', '-I', 'skills/dream-cycle/test/test_links.py']],
     'where-are-we': [['python3', '-I', 'skills/where-are-we/test/test_read_github.py']],
     'handoff': [['python3', '-I', 'skills/handoff/test/test_handoff.py']],
+    'home': [['python3', '-I', 'skills/home/tests/test_home.py']],
     'agent-issue': [['python3', '-I', 'skills/agent-issue/test/test_lint.py']],
     'agent-pr': [['python3', '-I', 'skills/agent-pr/test/test_pr.py']],
     'ask-wiz': [['python3', '-I', 'skills/ask-wiz/test/test_routes.py'],
@@ -138,10 +141,12 @@ SOURCE_LINES = {
     'feedback': ORIGINAL,
     'ghost': ORIGINAL,
     'hill-climb': ORIGINAL,
+    'home': ORIGINAL,
     'huntr': ORIGINAL,
     'image': ORIGINAL,
     'install': ORIGINAL,
     'jev': ORIGINAL,
+    'persona': ORIGINAL,
     'son-of-anton': ORIGINAL,
     'write-driver': ORIGINAL,
     'where-are-we': "**Source:** dot-context's written plan. Not adapted from Matt Pocock's skills.",
@@ -823,6 +828,7 @@ def main(argv):
     findings = []
     if 'rules' in selected:
         findings = rules(ROOT)
+        if subprocess.run([sys.executable, '-I', 'tools/egress-audit/prove.py'], cwd=Path(__file__).resolve().parents[1], env=clean_env()).returncode: findings.add('egress', 'tools/egress-audit/allowed.json', 'audit failed')
         for rule, file, line, message in findings:
             print(f'rules: {rule} {file}{f":{line}" if line else ""}: {message}', flush=True)
         print(f'rules: {"pass" if not findings else f"fail ({len(findings)})"}', flush=True)

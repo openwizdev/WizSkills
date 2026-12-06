@@ -657,7 +657,9 @@ def follow_up(a):
     if PRIVATE.search(title + body):
         raise Refusal("private material: a token or thread id")
     url = f"repos/{repo}/issues?state=all&per_page=100"
+    labeled_url = f"{url}&labels={quote(found[0], safe='')}"
     recent_url = f"{url}&sort=created&direction=desc"
+    labeled_recent_url = f"{labeled_url}&sort=created&direction=desc"
     needles = ([title, f"(follow-up for #{a.ticket}, {a.id})"]
                if a.logged else [f"(polish for #{a.ticket}, {a.id})"])
 
@@ -685,7 +687,9 @@ def follow_up(a):
         return None, True
 
     def existing(*, recovering=False):
-        code, recent = gh(recent_url)
+        first_url = labeled_recent_url if recovering else recent_url
+        page_url = labeled_url if recovering else url
+        code, recent = gh(first_url)
         if code == 0 and isinstance(recent, list):
             for issue in recent:
                 if matches(issue):
@@ -693,7 +697,7 @@ def follow_up(a):
             found_issue, complete = search_existing()
             if found_issue is not None or (complete and not recovering):
                 return found_issue
-        for issue in pages(url):
+        for issue in pages(page_url):
             if matches(issue):
                 return issue
         return None

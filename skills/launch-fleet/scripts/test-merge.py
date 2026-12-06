@@ -317,6 +317,71 @@ class Admit(unittest.TestCase):
             with self.subTest(want=want):
                 self.assertEqual(World(self, pr=value).run('merge.py', 'admit', REPO, 7, HEAD, checks), (0, want))
 
+    def test_admission_uses_latest_run_per_check_name_and_fails_closed(self):
+        cancelled_then_green = pr(isMergeQueueEnabled=True, checks=[
+            {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'check', 'status': 'COMPLETED',
+             'conclusion': 'CANCELLED', 'startedAt': '2026-11-29T01:18:49Z'},
+            {'__typename': 'CheckRun', 'databaseId': 102, 'name': 'check', 'status': 'COMPLETED',
+             'conclusion': 'SUCCESS', 'startedAt': '2026-11-29T01:19:01Z'},
+        ])
+        green_then_failed = pr(isMergeQueueEnabled=True, checks=[
+            {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'check', 'status': 'COMPLETED',
+             'conclusion': 'SUCCESS', 'startedAt': '2026-11-29T01:18:49Z'},
+            {'__typename': 'CheckRun', 'databaseId': 102, 'name': 'check', 'status': 'COMPLETED',
+             'conclusion': 'FAILURE', 'startedAt': '2026-11-29T01:19:01Z'},
+        ])
+        green_then_queued = pr(isMergeQueueEnabled=True, checks=[
+            {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'check', 'status': 'COMPLETED',
+             'conclusion': 'SUCCESS', 'startedAt': '2026-11-29T01:18:49Z'},
+            {'__typename': 'CheckRun', 'databaseId': 102, 'name': 'check', 'status': 'QUEUED',
+             'conclusion': None, 'startedAt': None},
+        ])
+        status_green_then_failed = pr(isMergeQueueEnabled=True, checks=[
+            {'__typename': 'StatusContext', 'context': 'privacy', 'state': 'SUCCESS',
+             'createdAt': '2026-11-29T01:18:00Z'},
+            {'__typename': 'StatusContext', 'context': 'privacy', 'state': 'FAILURE',
+             'createdAt': '2026-11-29T01:19:00Z'},
+        ])
+        unordered_duplicate = pr(isMergeQueueEnabled=True, checks=[
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'},
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'FAILURE'},
+        ])
+        cases = [
+            (cancelled_then_green, 'check', 'admit: the merge queue re-tests it on the latest main'),
+            (green_then_failed, 'check', 'wait: not every required check is green on it: check'),
+            (green_then_queued, 'check', 'wait: not every required check is green on it: check'),
+            (status_green_then_failed, 'privacy', 'wait: not every required check is green on it: privacy'),
+            (unordered_duplicate, 'check', 'wait: not every required check is green on it: check'),
+        ]
+        for value, checks, want in cases:
+            with self.subTest(want=want):
+                self.assertEqual(World(self, pr=value).run('merge.py', 'admit', REPO, 7, HEAD, checks), (0, want))
+
+    def test_snapshot_paginates_check_contexts_across_pages_and_refuses_head_movement(self):
+        page1 = [{'__typename': 'CheckRun', 'databaseId': i, 'name': f'shard-{i}',
+                  'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'startedAt': '2026-11-29T01:18:00Z'}
+                 for i in range(1, 51)]
+        page2 = [
+            {'__typename': 'CheckRun', 'databaseId': 51, 'name': 'check',
+             'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'startedAt': '2026-11-29T01:19:00Z'},
+            {'__typename': 'StatusContext', 'context': 'privacy',
+             'state': 'SUCCESS', 'createdAt': '2026-11-29T01:19:05Z'},
+        ]
+        paginated = pr(isMergeQueueEnabled=True, check_pages=[
+            {'nodes': page1, 'hasNextPage': True, 'endCursor': 'cursor-1'},
+            {'nodes': page2, 'hasNextPage': False, 'endCursor': None},
+        ])
+        self.assertEqual(World(self, pr=paginated).run('merge.py', 'admit', REPO, 7, HEAD, 'check,privacy'),
+                         (0, 'admit: the merge queue re-tests it on the latest main'))
+
+        moved = pr(isMergeQueueEnabled=True, check_pages=[
+            {'nodes': page1, 'hasNextPage': True, 'endCursor': 'cursor-1'},
+            {'nodes': page2, 'hasNextPage': False, 'endCursor': None, 'headRefOid': OTHER, 'oid': OTHER},
+        ])
+        code, out = World(self, pr=moved).run('merge.py', 'admit', REPO, 7, HEAD, 'check,privacy')
+        self.assertEqual(code, 1)
+        self.assertTrue(out.startswith('stop: '), out)
+
 
 class Merge(unittest.TestCase):
     def merge(self, w, *extra):

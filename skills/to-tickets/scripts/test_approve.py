@@ -90,6 +90,37 @@ class SizeLimit(unittest.TestCase):
         self.assertEqual(out.stderr, '')
         self.assertIn('Checks: 3 tickets; links 0; relies 3; sizes S 1, M 1, L 1;', out.stdout)
 
+    def test_owned_paths_ignore_backticked_prose_in_parenthetical_notes(self):
+        t1 = ticket(9301, 'Size: S.', 'app/one.py')
+        t1['body'] = t1['body'].replace(
+            '- `app/one.py`',
+            '- `app/one.py` (shared: only the `openwiz update --hot` dispatch line)')
+        t2 = ticket(9302, 'Size: S.', 'app/two.py')
+        t2['body'] = t2['body'].replace(
+            '- `app/two.py`',
+            '- `app/two.py` (shared: references `app/one.py` only)')
+        t3 = ticket(9303, 'Size: S.', 'profile/README.md')
+        t3['body'] = t3['body'].replace(
+            '- `profile/README.md`',
+            '- `profile/README.md` in `synthetic-owner/.github`')
+        t4 = ticket(9304, 'Size: S.', 'profile/README.md')
+        out = self.approve(SINCE, [t1, t2, t3, t4])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('Checks: 4 tickets; links 0; relies 4; sizes S 4, M 0, L 0;', out.stdout)
+
+    def test_owned_paths_preserve_parentheses_in_paths(self):
+        t1 = ticket(9301, 'Size: S.', 'app/(marketing)/page.tsx')
+        t2 = ticket(9302, 'Size: S.', 'app/panel(support)/page.tsx')
+        t3 = ticket(9303, 'Size: S.', 'app/panel/page.tsx')
+        t2['body'] = t2['body'].replace(
+            '- `app/panel(support)/page.tsx`',
+            '- `app/panel(support)/page.tsx` (shared: the `format(value)` check)')
+        for plan in ([t1], [t2, t3]):
+            with self.subTest(path=plan[0]['body']):
+                out = self.approve(SINCE, plan)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn(f'Checks: {len(plan)} tickets;', out.stdout)
+
 
 SECOND = 'synthetic-owner/second-repo'
 CONTRACT = 'contracts/shared.v1.md'

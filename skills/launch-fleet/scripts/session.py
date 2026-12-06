@@ -30,10 +30,13 @@ REVIEW = re.compile(r'review (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) 
 RECHECK = re.compile(r're-check (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) for #([1-9][0-9]*) at '
                      r'([0-9a-f]{40}): .+')
 MERGE = re.compile(r'merge #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): APPROVE and CI green')
-LEFT = re.compile(r'archive #[1-9][0-9]*: ')
+LEFT = re.compile(r'archive #([1-9][0-9]*): ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
 ASSIGNED = ('launch-fleet: review started ', 'launch-fleet: re-check sent ')
 BUILT = ('launch-fleet: starting', 'launch-fleet: started', 'launch-fleet: start checked, branch ')
+STARTED = ('launch-fleet: starting', 'launch-fleet: started')
+STOPPED_START = ('launch-fleet: start refused:', 'launch-fleet: start withdrawn', 'launch-fleet: start failed',
+                 'launch-fleet: old builder archived')
 DRIVERS = {
     'claude code': 'claude', 'claude-code': 'claude', 'claude': 'claude',
     'codex': 'codex', 'openai codex': 'codex',
@@ -345,19 +348,47 @@ class Session:
             self.prs[key] = number
         return True
 
+    def release(self, number, pr=None):
+        self.live.pop(('builder', number), None)
+        if pr is not None:
+            self.live.pop(('reviewer', pr), None)
+        else:
+            for key in [k for k, (_, n) in self.live.items() if k[0] == 'reviewer' and n == number]:
+                del self.live[key]
+
+    def reap(self, agent=None):
+        done = [key for key, (since, number) in sorted(self.live.items())
+                if (agent is None or key[0] == agent) and self.ended(*key, since, number)]
+        for key in done:
+            del self.live[key]
+        return bool(done)
+
+    def attempt_start(self, comments):
+        ordered = sorted(comments, key=lambda c: c['id'])
+        starts = [c for c in ordered if first(c).startswith(BUILT)]
+        if not starts:
+            return None
+        latest = starts[-1]
+        if first(latest).startswith('launch-fleet: start checked, branch '):
+            earlier = [c for c in ordered if c['id'] < latest['id'] and first(c).startswith(STARTED)]
+            if earlier and not any(earlier[-1]['id'] < c['id'] < latest['id']
+                                   and first(c).startswith(STOPPED_START) for c in ordered):
+                return earlier[-1]
+        return latest
+
     def restore(self):
         for item in self.tickets():
             if item.get('state') == 'closed':
                 continue
             n = str(item['number'])
             comments = self.thread(n)
-            starts = [c for c in comments if first(c).startswith(BUILT)]
             for f in (status.parse(c['body']) for c in comments):
                 key = self.pr_key(f.get('pr', '')) if f and f['agent'] == 'builder' else None
                 if key:
                     self.prs[key] = n
-            if starts:
-                since = stamp(max(starts, key=lambda c: c['id']).get('created_at'))
+            started = self.attempt_start(comments)
+            if started is not None:
+                since = stamp(started.get('created_at'))
                 notes = self.notes('builder', n, since)
                 if not notes or notes[-1]['state'] == 'working':
                     self.live[('builder', n)] = (since, n)
@@ -745,6 +776,10 @@ class Session:
             raise NeedsYou('spec #%s is not an open spec, but its tickets are not all closed: %s'
                            % (self.spec, lines[0]))
         finished = [line for line in lines if FINISHED.match(line) and FINISHED.match(line)[1] == self.spec]
+        for line in lines:
+            closed = LEFT.match(line)
+            if closed:
+                self.release(closed[1])
         todo = [line for line in lines if not LEFT.match(line) and line not in finished]
         if finished and not todo:
             raise Done(finished[0])
@@ -767,6 +802,8 @@ class Session:
                 did.append('checked #%s' % found[1])
         starts = {START.match(line)[1]: line for line in todo if START.match(line)}
         ready = list(starts)
+        if len(ready) > max(0, self.a.max - self.builders()):
+            self.reap('builder')
         room = max(0, self.a.max - self.builders())
         if ready[:room]:
             started = self.start(ready[:room])
@@ -1001,6 +1038,7 @@ class Session:
             line = script('merge.py', 'read', self.repo, p, head).stdout.strip().split('\n')[0]
             if line.startswith('merged '):
                 del self.queued[p]
+                self.release(n, p)
                 self.landed.append('merged: #%s for #%s at %s' % (p, n, head))
                 did.append('#%s merged' % p)
                 moved = True
@@ -1055,6 +1093,7 @@ class Session:
             r = script('merge.py', 'merge', self.repo, p, head, ','.join(checks), body, '--ticket', n, *extra)
             line = r.stdout.strip().split('\n')[0]
             if r.returncode == 0 and line.startswith('merged '):
+                self.release(n, p)
                 self.landed.append('merged: #%s for #%s at %s' % (p, n, head))
                 self.acted.add(found[0])
                 did.append('#%s merged' % p)
@@ -1103,11 +1142,9 @@ class Session:
                 time.sleep(self.a.ci_poll)
                 return
             if self.live or self.queued or self.held:
-                for key, (since, number) in sorted(self.live.items()):
-                    if self.ended(*key, since, number):
-                        del self.live[key]
-                        self.moved = time.monotonic()
-                        return
+                if self.reap():
+                    self.moved = time.monotonic()
+                    return
                 if time.monotonic() >= self.next_ci:
                     self.next_ci = time.monotonic() + self.a.ci_poll
                     if self.landings(self.reconciled) or self.ci_moved():

@@ -461,20 +461,27 @@ class Session:
         r = run(['sh', str(HERE / 'fleet.sh'), 'claim', number, claim])
         reply = r.stdout.strip()
         if r.returncode:
-            self.edit(claim, withdrawn)
             detail = (reply or r.stderr.strip()).split('\n')[0]
-            raise Unreadable('fleet.sh claim #%s failed (exit %d)%s'
-                             % (number, r.returncode, ': ' + detail if detail else ''))
+            raise Unreadable('fleet.sh claim #%s failed (exit %d)%s%s'
+                             % (number, r.returncode, ': ' + detail if detail else '',
+                                self.withdraw(number, claim, withdrawn)))
         if reply == 'go #%s' % number:
             return claim
-        self.edit(claim, withdrawn)
         if not reply.startswith('withdraw #%s:' % number):
             detail = reply.split('\n')[0]
-            raise Unreadable('fleet.sh claim #%s gave an unexpected answer%s'
-                             % (number, ': ' + detail if detail else ''))
+            raise Unreadable('fleet.sh claim #%s gave an unexpected answer%s%s'
+                             % (number, ': ' + detail if detail else '', self.withdraw(number, claim, withdrawn)))
+        self.edit(claim, withdrawn)
         if line is not None:
             self.withdrawn[line] = reply
         return None
+
+    def withdraw(self, number, claim, body):
+        try:
+            self.edit(claim, body)
+        except NeedsYou as e:
+            return '; the claim on #%s was not withdrawn: %s' % (number, e)
+        return ''
 
     def edit(self, claim, body):
         try:
@@ -511,9 +518,10 @@ class Session:
                                    line=(lines or {}).get(n))
                     if c:
                         claims.append((n, c))
-            except (NeedsYou, Unreadable):
-                for _, c in claims:
-                    self.edit(c, 'launch-fleet: start withdrawn')
+            except (NeedsYou, Unreadable) as e:
+                left = ''.join(self.withdraw(n, c, 'launch-fleet: start withdrawn') for n, c in claims)
+                if left:
+                    raise type(e)(str(e) + left) from e
                 raise
             jobs = [self.detached("#%s's start" % n, 'host.py', 'start', self.repo, n, self.a.harness, self.a.model,
                                   *row)

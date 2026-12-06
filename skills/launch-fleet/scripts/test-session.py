@@ -1780,7 +1780,6 @@ class Session(unittest.TestCase):
                 w.setdefault('on_read', {}).setdefault('1', {}).setdefault(str(n), []).append(
                     {'id': w['next_id'], 'body': body, 'user': {'login': 'synthetic-owner'},
                      'created_at': stamp(), 'updated_at': stamp()})
-        # Both notes land on the next read of #1, which a reap makes before #2, so one reap sees both.
         self.change(finish_both)
         self.until(lambda: all(self.records(n) == ['launch-fleet: started'] for n in (3, 4)), 'next two', process)
         out = self.ended(process, 3)

@@ -135,6 +135,9 @@ PATTERNS = (
 HOME = re.compile(r'''/(?:Users|home)/([^/\s"'\x60>:;,()\[\]{}]+)''')
 EMAIL = re.compile(r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,})')
 EXAMPLE_DOMAINS = {'example.com', 'example.org', 'example.net', 'example.invalid', 'users.noreply.github.com'}
+CLOSEDWIZ_URL = re.compile(r'''https?://github\.com/jparker2006/ClosedWiz/[^\s"'\x60<>)\]]+''', re.I)
+CLOSEDWIZ_POINTER = re.compile(r'^https://github\.com/jparker2006/ClosedWiz/issues/[1-9][0-9]*#issuecomment-[1-9][0-9]*$')
+GRILL_FILE = re.compile(r'(?<![A-Za-z0-9._/-])docs/grills/([A-Za-z0-9._-]+)')
 
 
 def private_kinds(line):
@@ -147,6 +150,10 @@ def private_kinds(line):
     if any(m[1].lower() not in EXAMPLE_DOMAINS and not m[1].lower().endswith('.example')
            and m[0].lower() != 'noreply@github.com' for m in EMAIL.finditer(line)):
         yield 'email address'
+    if any(not CLOSEDWIZ_POINTER.fullmatch(url.rstrip('.,;:!?')) for url in CLOSEDWIZ_URL.findall(line)):
+        yield 'non-pointer ClosedWiz URL'
+    if any(name != 'README.md' for name in GRILL_FILE.findall(line)):
+        yield 'private grill path'
 
 
 def file_label(path, index):

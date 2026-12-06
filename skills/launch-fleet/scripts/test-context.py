@@ -130,7 +130,13 @@ class ContextTests(unittest.TestCase):
                    ('AKIA' + '0' * 16, 'token shape'), ('sk-' + 'X' * 16, 'token shape'),
                    ('xoxb-' + 'X' * 16, 'token shape'),
                    ('**Synthetic decision:** \\"Fixture words"', 'quoted decision words'),
-                   ('**Synthetic decision:** “Fixture words”', 'quoted decision words')]
+                   ('**Synthetic decision:** “Fixture words”', 'quoted decision words'),
+                   ('https://github.com/jparker2006/ClosedWiz/blob/main/private/synthetic-note.md', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/tree/main/private', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/pull/1', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/commit/1234567', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/issues/12', 'non-pointer ClosedWiz URL'),
+                   ('See docs/grills/synthetic-grill.md for details.', 'private grill path')]
         self.put('comment.md', '\n'.join(value for value, _ in planted))
         self.put('other.md', 'Plain text\n' + planted[0][0])
         result = self.run_cli('check', 'comment.md', 'other.md')
@@ -149,6 +155,11 @@ class ContextTests(unittest.TestCase):
             'fixture@two.host.example 123+fixture@users.noreply.github.com noreply@github.com',
             'Ordinary prose:** "A quotation without a bold lead."',
             '**Ordinary emphasis** followed by prose:** "An unrelated quotation."',
+            'https://github.com/jparker2006/ClosedWiz/issues/12#issuecomment-34',
+            '(https://github.com/jparker2006/ClosedWiz/issues/12#issuecomment-34).',
+            'https://github.com/jparker2006/ClosedWiz',
+            'docs/grills/README.md',
+            'any file under docs/grills/ (bar its README)',
         ]))
         result = self.run_cli('check', 'comment.md')
         self.assertEqual((result.stdout, result.returncode, result.stderr), ('check: ok\n', 0, ''))

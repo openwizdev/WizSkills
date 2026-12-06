@@ -1383,6 +1383,20 @@ def short: gsub(long_ref; if (.o | ascii_downcase) == $W.repo then "#\(.n)" else
 def foreign: [scan(long_ref) | select((.[0] | ascii_downcase) != $W.repo) | "\(.[0])#\(.[1])"] | unique;
 def first_text: ([lines[] | select(test("\\S"))] | first) // "";
 def first_line: first_text | short;
+def unfenced_lines:
+  foreach lines[] as $line
+    (null;
+     . as $open
+     | ([$line | capture("^ {0,3}(?<fence>`{3,}|~{3,})(?<tail>.*)$")] | first) as $mark
+     | if $open == null then $mark.fence
+       elif ($mark.fence // "" | startswith($open)) and ($mark.tail | test("^\\s*$")) then null
+       else $open end;
+     if . == null then $line else empty end);
+def has_head_verdict($head):
+  test("VERDICT:"; "i") and any(
+    unfenced_lines
+    | capture("^ {0,3}(?:[-*] +)?(?:\\*\\*|`)?VERDICT:(?:\\*\\*)? +(?:APPROVE|CHANGES)(?:\\*\\*)? +at +`?(?<commit>[0-9a-f]{7,40})`?(?:\\*\\*|`)?\\s*$"; "i");
+    (.commit | ascii_downcase) as $prefix | $head | ascii_downcase | startswith($prefix));
 def rec: (first_line | sub("^\\s+"; "")) as $l
   | if ($l | startswith("launch-fleet:")) then ($l | ltrimstr("launch-fleet:") | sub("^\\s+"; "") | sub("\\s+$"; "")) else null end;
 def review_retry_claim:
@@ -2108,8 +2122,11 @@ def ticket_lines_now($s): . as $t
          elif (($c.message // "" | split("\n")[0] // "") | test("\\bgreen\\b"; "i") | not) then empty
          else
            ($c.statusCheckRollup | required_ci) as $ci
-           | ([$p.comments.nodes[] | select(.body | startswith("VERDICT: "))] | max_by(.databaseId)) as $v
+           | ([$p.comments.nodes[] | select(.body | startswith("VERDICT: "))
+                | select(.body | first_line | test("^VERDICT: (APPROVE|CHANGES) at [0-9a-f]{7,39}\\s*$"; "i") | not)]
+              | max_by(.databaseId)) as $v
            | ([$v.body // "" | first_line | capture("^VERDICT: (?<verdict>APPROVE|CHANGES) at (?<commit>[0-9a-f]{40})\\s*$")] | first) as $verdict
+           | [$p.comments.nodes[] | select(.body | has_head_verdict($head)) | .databaseId] as $reported
            | if $ci != "green" then
                (if $ci == "failed" and (any($rs[]; (.r | test("^CI failure sent\\b")) and (.r | names($head))) | not) then
                  # Another repository has another base: its builder is told, as before.
@@ -2133,12 +2150,15 @@ def ticket_lines_now($s): . as $t
                      else guard($p; $at; $rs; $head; $c) end)
                 else
                   ([$p.comments.nodes[] | select([.body | first_line | capture("^\\*\\*Orchestrator decision:\\*\\* (?:fix once more|log and merge): R[0-9]+(?:(?:, R[0-9]+)* and R[0-9]+)? at (?<c>[0-9a-f]{40})\\. ") | .c] == [$head])] | max_by(.databaseId)) as $d
-                  | (if $d != null and $d.databaseId > $v.databaseId and all($rs[]; .id < $d.databaseId)
+                  | (if ($d.body // "" | startswith("**Orchestrator decision:** log and merge:"))
+                        and any($reported[]; . != $v.databaseId) then empty
+                     elif $d != null and $d.databaseId > $v.databaseId and all($rs[]; .id < $d.databaseId)
                         and ($v.body | test("(^|\n)Next: park [^\n]* as a decision for Jake\\.\\s*$")) then
                        decision_line($at; $d.databaseId) + "; act on it as references/reviews.md says"
                      elif any($rs[]; (.r | test("^findings sent\\b")) and (.r | names($head))) then
                        if $d != null and $d.databaseId > $v.databaseId then retry_parked_review($p.number; $at; $head; $v; $d; $rs) else empty end
                      else "findings \($at): tell its builder\($t | bthread)" end) end)
+             elif ($reported | length) > 0 then empty
              else
                [$rs[] | select(.r | names($head))] as $here
                | ([$here[] | kind("review started|re-check sent") | select(.closed | not)] | max_by(.id)) as $live

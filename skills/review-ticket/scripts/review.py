@@ -13,6 +13,10 @@ from urllib.parse import quote
 
 SHA = re.compile(r"[0-9a-f]{40}")
 VERDICT = re.compile(r"VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})")
+VERDICT_LINE = re.compile(
+    r"^ {0,3}(?:[-*] +)?(?:\*\*|`)?VERDICT:(?:\*\*)? +(APPROVE|CHANGES)(?:\*\*)? +at +`?([0-9a-f]{7,40})`?(?:\*\*|`)?\s*$",
+    re.I,
+)
 FINDING = re.compile(r"- \*\*(R[1-9][0-9]*) \[([a-z-]+)\]\*\* (.*)")
 NEW = re.compile(r"`[^`\s]+:[1-9][0-9]*` \((?:Standards|Spec|Sweep)\) \S")
 STATUSES = ("resolved at ", "withdrawn: ", "still open after the ", "disputed, kept: ", "Polish issue: #",
@@ -375,6 +379,10 @@ def require_green(repo, head, names):
         raise Stop(f"stop: {', '.join(bad)} is not green at {head}")
 
 
+def verdict_heads(text):
+    return [m[2].lower() for _, line in unfenced(text.replace("\r\n", "\n")) if (m := VERDICT_LINE.fullmatch(line))]
+
+
 def admit(repo, number, assigned, skip=None, ticket=None):
     pr, ticket = pull_snapshot(repo, number, assigned, ticket)
     head = pr["head"]["sha"]
@@ -384,7 +392,12 @@ def admit(repo, number, assigned, skip=None, ticket=None):
     comments = pages(f"repos/{repo}/issues/{number}/comments?per_page=100")
     records = [c for c in comments if authored(c, authors)]
     reports = [(n, parse(c["body"].replace("\r\n", "\n"))) for n, c in enumerate(records)
-               if (c.get("body") or "").startswith("VERDICT: ") and not (skip and same(c, skip))]
+               if VERDICT.fullmatch((c.get("body") or "").partition("\n")[0].rstrip())
+               and not (skip and same(c, skip))]
+    head_lower = head.lower()
+    existing_at_head = [n for n, c in enumerate(records)
+                        if not (skip and same(c, skip))
+                        and any(head_lower.startswith(sha) for sha in verdict_heads(c.get("body") or ""))]
     at, last = reports[-1] if reports else (None, None)
     decision, mode = None, "full"
     if last is not None and last["state"] == "park":
@@ -401,11 +414,17 @@ def admit(repo, number, assigned, skip=None, ticket=None):
             mode = "log-and-merge"
         else:
             mode = "final"
-    elif last is not None and last["state"] is None:
-        raise Stop("stop: the last report has no Next: line; ask the orchestrator")
-    elif last is not None:
-        mode = "final" if last["state"] == "fresh" else "re-check"
-    if last is not None and last["head"] == head and mode != "log-and-merge":
+    else:
+        if existing_at_head or (last is not None and last["head"] == head):
+            raise Stop(f"stop: already reported at {head}")
+        if last is not None and last["state"] is None:
+            raise Stop("stop: the last report has no Next: line; ask the orchestrator")
+        if last is not None:
+            mode = "final" if last["state"] == "fresh" else "re-check"
+    if mode == "log-and-merge":
+        if any(n != at for n in existing_at_head):
+            raise Stop(f"stop: already reported at {head}")
+    elif existing_at_head or (last is not None and last["head"] == head):
         raise Stop(f"stop: already reported at {head}")
     return {"pr": pr, "head": head, "ticket": ticket, "checks": names, "authors": authors,
             "comments": comments, "last": last, "first": reports[0][1] if reports else None, "mode": mode,

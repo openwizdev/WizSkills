@@ -124,8 +124,10 @@ with world() as w:
             out([page, None])
         out([page] if '--slurp' in args else page)
     if rest[:2] == ['issues', 'comments']:
-        c = next(c for items in w['comments'].values() for c in items if c['id'] == int(rest[2]))
+        n, c = next((n, c) for n, items in w['comments'].items() for c in items if c['id'] == int(rest[2]))
         if method == 'PATCH':
+            if n in w.get('failed_edits', []):
+                print('synthetic edit failure', file=sys.stderr); sys.exit(1)
             c.update(body=flag('body'), updated_at=now())
         out(c)
 print('unexpected gh call: %s' % ' '.join(args), file=sys.stderr)
@@ -2273,6 +2275,36 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.assertEqual(self.records(6), ['launch-fleet: start withdrawn'])
         self.assertEqual(self.records(7), ['launch-fleet: start withdrawn'])
         self.assertEqual([s['ticket'] for s in self.starts()], [5])
+
+    def test_a_failed_withdrawal_edit_still_withdraws_the_other_unlaunched_claims_and_keeps_the_claim_error(self):
+        self.tickets(5, 6, 7, 8)
+        self.change(lambda w: w.update(claim_replies={'8': [{'rc': 2, 'err': 'fleet.sh: temporary failure'}]},
+                                       failed_edits=['6']))
+        process = self.session('--max', '4', '--idle', '5')
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 2, out + err)
+        self.assertIn('fleet.sh claim #8 failed (exit 2): fleet.sh: temporary failure', err)
+        self.assertIn('the claim on #6 was not withdrawn', err)
+        self.assertEqual(self.records(5), ['launch-fleet: started'])
+        self.assertEqual(self.records(6), ['launch-fleet: starting'])
+        self.assertEqual(self.records(7), ['launch-fleet: start withdrawn'])
+        self.assertEqual(self.records(8), ['launch-fleet: start withdrawn'])
+        self.assertEqual([s['ticket'] for s in self.starts()], [5])
+
+    def test_a_failed_withdrawal_edit_of_the_failing_claim_keeps_the_claim_error(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12)
+        self.green(12, 5)
+        self.change(lambda w: w.update(claim_replies={'12': [{'rc': 2, 'err': 'fleet.sh: unreadable repository'}]},
+                                       failed_edits=['12']))
+        process = self.session('--idle', '5')
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 2, out + err)
+        self.assertIn('fleet.sh claim #12 failed (exit 2): fleet.sh: unreadable repository', err)
+        self.assertIn('the claim on #12 was not withdrawn', err)
+        self.assertEqual(self.records(12), ['launch-fleet: review starting ' + HEAD])
+        self.assertEqual(self.starts(), [])
 
 
 if __name__ == '__main__':

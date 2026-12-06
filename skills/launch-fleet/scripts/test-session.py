@@ -117,6 +117,8 @@ with world() as w:
         w['comments'].setdefault(rest[1], []).append(c)
         out(c)
     if rest[0] == 'issues' and rest[2:] == ['comments']:
+        for n, items in w.get('on_read', {}).pop(rest[1], {}).items():
+            w['comments'].setdefault(n, []).extend(items)
         page = w['comments'].get(rest[1], []) if 'page=2' not in path else []
         if rest[1] in w.get('incomplete_threads', []):
             out([page, None])
@@ -1775,9 +1777,10 @@ class Session(unittest.TestCase):
                 body = status.body({'agent': 'builder', 'state': 'done', 'harness': 'Claude Code',
                                     'model': 'Opus 5.5', 'skills': 'build-ticket@0.2.1', 'step': 'handed back',
                                     'time': stamp()})
-                w['comments'].setdefault(str(n), []).append(
+                w.setdefault('on_read', {}).setdefault('1', {}).setdefault(str(n), []).append(
                     {'id': w['next_id'], 'body': body, 'user': {'login': 'synthetic-owner'},
                      'created_at': stamp(), 'updated_at': stamp()})
+        # Both notes land on the next read of #1, which a reap makes before #2, so one reap sees both.
         self.change(finish_both)
         self.until(lambda: all(self.records(n) == ['launch-fleet: started'] for n in (3, 4)), 'next two', process)
         out = self.ended(process, 3)

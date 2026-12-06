@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1110
+CASES=1129
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -450,7 +450,7 @@ take() {
 
 # only_reads LOG...: every gh call in these logs was one of fleet.sh's reads.
 only_reads() {
-  grep -h -v -E '^(repo view|nightly runs branch=[^ ]+|commit comments [0-9a-f]{40}|contents docs/agents/(fleet|triage-labels)\.md|graphql (Specs|Merged) cursor=[0-9a-z]+|graphql Spec number=[0-9]+( size=[0-9]+)?|graphql (Singles|Search) cursor=[0-9a-z]+|files [0-9]+|refs heads/room/[0-9]+-|graphql (Nodes|Blockers) count=[0-9]+|graphql Writer login=[a-z0-9-]+|graphql Facts count=[0-9]+|graphql Comments number=[0-9]+ before=[0-9a-zA-Z=+/_-]+|rate limit|graphql Checks oid=[0-9a-f]{40} cursor=[0-9]+|graphql Item number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|issue view [0-9]+ (subIssues|body|number,title,blockedBy)|issues page=[0-9]+|search issues page=[0-9]+|issue comments [0-9]+ page=[0-9]+|detail [0-9]+|dependencies [0-9]+ page=[0-9]+|repo clone|repository|user|installation repositories|sub issues [0-9]+ page=[0-9]+|timeline [0-9]+ page=[0-9]+|(check runs|status) [0-9a-f]{40}|check runs [^ ]+|ref heads/[A-Za-z0-9._/-]+)$' "$@" 2> /dev/null \
+  grep -h -v -E '^(repo view|nightly runs branch=[^ ]+|commit comments [0-9a-f]{40}|contents docs/agents/(fleet|triage-labels)\.md|graphql (Specs|Merged) cursor=[0-9a-z]+|graphql Spec number=[0-9]+( size=[0-9]+)?|graphql (Singles|Search) cursor=[0-9a-z]+|files [0-9]+|refs heads/room/[0-9]+-|graphql (Nodes|Blockers) count=[0-9]+|graphql Writer login=[a-z0-9-]+|graphql Facts count=[0-9]+|graphql Comments number=[0-9]+ before=[0-9a-zA-Z=+/_-]+|rate limit|graphql Checks oid=[0-9a-f]{40} cursor=[0-9]+|graphql Item number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|graphql ClaimPull repo=[A-Za-z0-9._/-]+ number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|issue view [0-9]+ (subIssues|body|number,title,blockedBy)|issues page=[0-9]+|search issues page=[0-9]+|issue comments [0-9]+ page=[0-9]+|detail [0-9]+|dependencies [0-9]+ page=[0-9]+|repo clone|repository|user|installation repositories|sub issues [0-9]+ page=[0-9]+|timeline [0-9]+ page=[0-9]+|(check runs|status) [0-9a-f]{40}|check runs [^ ]+|ref heads/[A-Za-z0-9._/-]+)$' "$@" 2> /dev/null \
     | sed 's/^/    /' > "$tmp/odd-calls"
   if [ -s "$tmp/odd-calls" ]; then bad 'only reads' "unexpected gh calls:"; cat "$tmp/odd-calls"; else echo "ok   every gh call was one of fleet.sh's reads"; fi
 }
@@ -1596,6 +1596,21 @@ EOF
 expect 'F6 claim: a running ticket with no owned-path bullet withdraws, saying so (#2197 R2)' 0 check.json "$OWN13"' claim13 | issue(70; .body = "## Owned paths\n\n`src/page/`\n") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 withdraw #13: #70's Owned paths section has no bullet, and #70 is running or claimed first
 EOF
+expect 'F6 claim: parenthesized path and backticked command in its note allow a claim (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`app/(marketing)/page.tsx` (shared: only the `openwiz update --hot` dispatch line)")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: running ticket with a parenthesized path and backticked note does not block unrelated starts (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(70; "`app/(marketing)/page.tsx` (shared: only the `openwiz update --hot` dispatch line)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: backticked path inside a shared note does not fabricate a collision (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(70; "`src/other/` (shared: references `src/page/` only)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: dot-prefixed repository name binds the bullet to that repository (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | own(13; "profile/README.md") | ownb(70; "`profile/README.md` in `synthetic-owner/.github`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: dot-prefixed repository still collides inside that same repository (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`profile/README.md` in `synthetic-owner/.github`") | ownb(70; "`profile/README.md` in `synthetic-owner/.github`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
 expect 'needs-info: a new question after the last one was asked' 0 check.json 'issue(12; .labels += ["needs-answer"]) | say(12; 1202; "11:00"; "Which store?") | say(12; 1203; "11:05"; "launch-fleet: asked the orchestrator") | say(12; 1204; "11:30"; "And one more thing?")' -- check <<EOF
 needs-info #12: a question for the orchestrator
 EOF
@@ -1675,6 +1690,19 @@ EOF
 expect 'contract release: names custom configured ready-for-human label' 0 check.json 'merge12 | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "human-step"], 14]) @@then@@ .files["docs/agents/triage-labels.md"] |= sub("[|] `ready-for-human` [|] `ready-for-human`"; "| `ready-for-human` | `human-step`")' -- check <<EOF
 release #13: approved again since its hold; restore human-step and remove held
 EOF
+expect 'contract release: standalone ticket edited after re-approval stays held (KN13)' 0 check.json 'own_approval(70; 7001; "09:00") | labelled(70; "09:00"; "Synthetic-Owner") | issue(70; .labels = ["held"]) | held_at(70; "10:00") | say(70; 7002; "10:10"; "launch-fleet: held for #23: contract changed, re-approve.") | own_approval(70; 7003; "11:00") | body_edited(70; "11:15"; outsider)' -- check < /dev/null
+expect 'contract release: standalone ticket edited the same second as re-approval stays held (KN13)' 0 check.json 'own_approval(70; 7001; "09:00") | labelled(70; "09:00"; "Synthetic-Owner") | issue(70; .labels = ["held"]) | held_at(70; "10:00") | say(70; 7002; "10:10"; "launch-fleet: held for #23: contract changed, re-approve.") | own_approval(70; 7003; "11:00") | body_edited(70; "11:00"; outsider)' -- check < /dev/null
+expect 'contract release: standalone ticket edited before re-approval releases' 0 check.json 'own_approval(70; 7001; "09:00") | labelled(70; "09:00"; "Synthetic-Owner") | issue(70; .labels = ["held"]) | held_at(70; "10:00") | say(70; 7002; "10:10"; "launch-fleet: held for #23: contract changed, re-approve.") | body_edited(70; "10:30"; "Synthetic-Owner") | own_approval(70; 7003; "11:00")' -- check <<EOF
+release #70: approved again since its hold; restore ready-for-agent and remove held
+EOF
+expect 'contract release: held agent ticket with needs-info does not restore ready-for-agent' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "needs-answer"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check <<EOF
+needs-info #13: a question for the orchestrator
+EOF
+expect 'contract release: held agent ticket with needs-triage stays held' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "needs-triage"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
+expect 'contract release: held agent ticket with wontfix stays held' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "wontfix"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
+expect 'contract release: held agent ticket with ready-for-human stays held' 0 check.json 'merge12 | contract23 | held_at(13; "11:09") | say(13; 1301; "11:10"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-human"]) | approve(10; 1002; "11:20"; 2; [11, 12, 13, 14])' -- check < /dev/null
+expect 'contract release: held person ticket with wontfix stays held' 0 check.json 'merge12 | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "wontfix"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "ready-for-human"], 14])' -- check < /dev/null
+expect 'contract release: held person ticket with ready-for-agent stays held' 0 check.json 'merge12 | contract23 | held_at(13; "10:29") | say(13; 1301; "10:30"; "launch-fleet: held for #23: contract changed, re-approve.") | issue(13; .labels = ["held", "ready-for-agent"]) | approve(10; 1002; "11:20"; 2; [11, 12, [13, "ready-for-human"], 14])' -- check < /dev/null
 expect 'merged pull requests read across pages, files cached' 0 check.json 'contract23 | merged_pr(24; 98; "10:30"; [changed("README.md"; "modified")]) | merged_pr(25; 97; "10:40"; [changed("docs/widgets/a.md"; "modified"), changed("docs/widgets/b.md"; "modified"), changed("docs/widgets/c.md"; "added")]) | say(13; 1301; "10:50"; "launch-fleet: start checked, thread thr_syn13, branch room/13-widget-cccc")' FAKE_GH_PAGE=1 -- holds <<EOF
 note #12: contracts/widget.v1.md changed in #23; tell its builder, thread thr_syn12
 note #13: contracts/widget.v1.md changed in #23; tell its builder, thread thr_syn13
@@ -2147,6 +2175,34 @@ if selected "cross-repository PR claim: malformed owner/name#N is refused before
 fi
 expect "cross-repository PR claim: bare number refuses a foreign PR without matching it (#2948)" 2 check.json "pr31 | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\") | $TOOLS" -- claim 31 3105 <<EOF
 #31 is neither a ticket nor an open pull request of an approved ticket
+EOF
+expect "cross-repository PR claim: same-owner claim reads only the linked ticket without scanning unrelated specs or singles" 0 check.json "pr31 | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\") | $TOOLS | .issues += [{number: 20, title: \"Unrelated spec\", state: \"OPEN\", parent: null, labels: [], blockedBy: [], body: \"\", comments: []}, {number: 21, title: \"Unrelated ticket\", state: \"OPEN\", parent: 20, labels: [\"ready-for-agent\"], blockedBy: [], body: \"\", comments: []}, {number: 90, title: \"Unrelated single\", state: \"OPEN\", parent: null, labels: [\"ready-for-agent\"], blockedBy: [], body: \"\", comments: []}]" -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
+go synthetic-owner/synthetic-tools#31
+EOF
+log_has "cross-repository PR claim: same-owner claim reads only the linked ticket without scanning unrelated specs or singles" 0 'graphql Specs'
+log_has "cross-repository PR claim: same-owner claim reads only the linked ticket without scanning unrelated specs or singles" 0 'graphql Spec number=20'
+log_has "cross-repository PR claim: same-owner claim reads only the linked ticket without scanning unrelated specs or singles" 0 'graphql Search'
+expect "cross-repository PR claim: same-owner PR closing no ticket fails closed without scanning specs or singles" 2 check.json "pr31 | pull(31; .closes = []) | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\") | $TOOLS" -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
+synthetic-owner/synthetic-tools#31 is not an open pull request of an approved ticket
+EOF
+log_has "cross-repository PR claim: same-owner PR closing no ticket fails closed without scanning specs or singles" 0 'graphql Specs'
+log_has "cross-repository PR claim: same-owner PR closing no ticket fails closed without scanning specs or singles" 0 'graphql Search'
+
+TOOLS_CLAIM='pr31 | pull(31; .repo = "synthetic-owner/synthetic-tools") | pr_say(31; 3105; "11:59"; "launch-fleet: review starting \(sha(31))")'
+TRACKER='ticket(20; "Tracking issue"; []; []) | ticket(21; "Tracked issue"; []; []) | issue(21; .parent = 20)'
+MIXED_CLAIM="$TOOLS_CLAIM | $TRACKER | pull(31; .closes = [12, 20])"
+expect 'cross-repository PR claim: mixed links skip an unrelated tracking issue with children' 0 check.json "$MIXED_CLAIM" FAKE_GH_FAIL=graphql_Specs -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
+go synthetic-owner/synthetic-tools#31
+EOF
+log_has 'cross-repository PR claim: mixed links skip an unrelated tracking issue with children' 0 '^graphql Specs'
+log_has 'cross-repository PR claim: mixed links skip an unrelated tracking issue with children' 0 '^graphql Spec number=20 '
+log_has 'cross-repository PR claim: mixed links skip an unrelated tracking issue with children' 0 '^graphql Search'
+expect 'cross-repository PR claim: mixed links retain the linked ticket when its parent is also linked' 0 check.json "$TOOLS_CLAIM | pull(31; .closes = [10, 12])" FAKE_GH_FAIL=graphql_Specs -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
+go synthetic-owner/synthetic-tools#31
+EOF
+log_has 'cross-repository PR claim: mixed links retain the linked ticket when its parent is also linked' 0 '^graphql Specs'
+expect 'cross-repository PR claim: mixed links with an unreadable linked issue cannot authorize review' 2 check.json "$MIXED_CLAIM" FAKE_GH_FAIL=graphql_Item_number=20 -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
+fleet.sh: the GitHub query Item failed
 EOF
 
 ### #1340: a machine plan approval starts the fleet; the video's comments steer it

@@ -25,13 +25,18 @@ NUMBER = re.compile(r'[1-9][0-9]{0,8}')
 WORD = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,119}')
 START = re.compile(r'start #([1-9][0-9]*): ')
 CHECKED = re.compile(r'check start #([1-9][0-9]*): thread run:\1, branch ([^ ,;]+)')
-REVIEW = re.compile(r'review #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): (?:first review|a fresh reviewer)'
-                    r'(?: \(retry after .*\))?')
+REVIEW = re.compile(r'review (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) for #([1-9][0-9]*) at '
+                    r'([0-9a-f]{40}): (?:first review|a fresh reviewer)(?: \(retry after .*\))?')
+RECHECK = re.compile(r're-check (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) for #([1-9][0-9]*) at '
+                     r'([0-9a-f]{40}): .+')
 MERGE = re.compile(r'merge #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): APPROVE and CI green')
-LEFT = re.compile(r'archive #[1-9][0-9]*: ')
+LEFT = re.compile(r'archive #([1-9][0-9]*): ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
 ASSIGNED = ('launch-fleet: review started ', 'launch-fleet: re-check sent ')
 BUILT = ('launch-fleet: starting', 'launch-fleet: started', 'launch-fleet: start checked, branch ')
+STARTED = ('launch-fleet: starting', 'launch-fleet: started')
+STOPPED_START = ('launch-fleet: start refused:', 'launch-fleet: start withdrawn', 'launch-fleet: start failed',
+                 'launch-fleet: old builder archived')
 DRIVERS = {
     'claude code': 'claude', 'claude-code': 'claude', 'claude': 'claude',
     'codex': 'codex', 'openai codex': 'codex',
@@ -47,13 +52,102 @@ def driver(harness):
 REVIEWS = {'claude': 'review_of_claude_built', 'codex': 'review_of_gpt_built', 'gemini': 'review_of_gemini_built'}
 WORKERS = ('Builder', 'Small builder', 'Fixer', 'Reviewer')
 FLAGS = re.compile(r'--provider (\S+) --model (\S+) --reasoning-level \S+')
-PR = re.compile(r'https://github\.com/[^/]+/[^/]+/pull/([1-9][0-9]*)')
+PR = re.compile(r'https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)')
 STATE = Path.home() / '.local/state/openwiz-heartbeat'
 TIMEOUT = 1000
 VERDICT = re.compile(r'VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})')
 FAMILY = re.compile(r'Driver review: (other-family|same-family)')
 GREEN = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 RUNS = ('queued', 'in_progress', 'waiting', 'pending', 'requested')
+ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
+GH_CLI_ZERO_TIME = '0001-01-01T00:00:00Z'
+ACTION_JOB = re.compile(r'^https://github\.com/[^/]+/[^/]+/actions/runs/[1-9][0-9]*/job/([1-9][0-9]*)$')
+
+
+def check_kind(item):
+    if not isinstance(item, dict):
+        return None
+    kind = item.get('__typename')
+    if kind in ('CheckRun', 'StatusContext'):
+        return kind
+    if kind is None:
+        if 'name' in item and 'context' not in item:
+            return 'CheckRun'
+        if 'context' in item and 'name' not in item:
+            return 'StatusContext'
+    return None
+
+
+def iso_stamp(value):
+    if not isinstance(value, str) or value == GH_CLI_ZERO_TIME or not ISO_TIME.fullmatch(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+        return parsed.astimezone(timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def action_job_id(item):
+    url = item.get('detailsUrl')
+    if not isinstance(url, str):
+        return None
+    found = ACTION_JOB.fullmatch(url)
+    return int(found.group(1)) if found else None
+
+
+def group_checks(items):
+    groups = {}
+    for c in items:
+        if isinstance(c, dict):
+            name = c.get('name') or c.get('context')
+            if isinstance(name, str) and name:
+                groups.setdefault(name, []).append(c)
+    return groups
+
+
+def latest_check(group):
+    if not group:
+        return None
+    if len(group) == 1:
+        return group[0] if isinstance(group[0], dict) else None
+    kinds = {check_kind(c) for c in group}
+    if len(kinds) != 1 or None in kinds:
+        return None
+    kind = kinds.pop()
+    if kind == 'CheckRun':
+        if all(type(c.get('databaseId')) is int for c in group):
+            keys = [c['databaseId'] for c in group]
+        else:
+            times = [iso_stamp(c.get('startedAt')) for c in group]
+            jobs = [action_job_id(c) for c in group]
+            if all(t is not None for t in times):
+                keys = list(zip(times, jobs)) if all(j is not None for j in jobs) else times
+            elif all(j is not None for j in jobs):
+                keys = jobs
+            else:
+                return None
+        top = max(keys)
+        winners = [c for c, k in zip(group, keys) if k == top]
+        outcomes = {(c.get('status', 'COMPLETED'), c.get('conclusion')) for c in winners}
+        return winners[0] if len(outcomes) == 1 else None
+    times = [iso_stamp(c.get('createdAt') if isinstance(c.get('createdAt'), str) else c.get('startedAt'))
+             for c in group]
+    if any(t is None for t in times):
+        return None
+    top = max(times)
+    winners = [c for c, t in zip(group, times) if t == top]
+    outcomes = {c.get('state') for c in winners}
+    return winners[0] if len(outcomes) == 1 else None
+
+
+def check_running(c):
+    return c.get('status', 'COMPLETED') != 'COMPLETED' or c.get('state') in ('PENDING', 'EXPECTED')
+
+
+def check_green(c):
+    done = c.get('conclusion') if 'conclusion' in c else c.get('state')
+    return c.get('status', 'COMPLETED') == 'COMPLETED' and done in GREEN
 
 
 def sibling(name):
@@ -147,6 +241,27 @@ def stamp(text):
         raise Unreadable('a record has no readable time')
 
 
+def comment_order(comment):
+    try:
+        created = stamp(comment.get('created_at'))
+        updated = stamp(comment.get('updated_at'))
+    except (TypeError, Unreadable):
+        return None, None
+    if updated < created:
+        return None, None
+    number = comment['id']
+    return (created, number), (updated, number if updated == created else None)
+
+
+def precedes(earlier, later):
+    if earlier is None or later is None:
+        return False
+    first_time, first_id = earlier
+    last_time, last_id = later
+    return first_time < last_time or (
+        first_time == last_time and first_id is not None and last_id is not None and first_id < last_id)
+
+
 def first(comment):
     return comment['body'].split('\n')[0]
 
@@ -170,6 +285,13 @@ class Session:
         self.next_ci = 0
         self.reconciled = []
         self.watch = {}
+
+    def valid_repo(self, repo):
+        return not repo or (bool(REPO.fullmatch(repo)) and repo.split('/')[1] not in ('.', '..'))
+
+    def pr_key(self, url):
+        found = PR.fullmatch(url or '')
+        return found[2] if found and found[1].lower() == self.repo.lower() else None
 
     def thread(self, number):
         if self.authors is None:
@@ -213,18 +335,46 @@ class Session:
             note = found[0] if found and found[0] and found[0]['agent'] == agent else None
             if not note or note['state'] == 'working':
                 return False
-            found_pr = PR.fullmatch(note.get('pr', ''))
-            if found_pr:
-                self.prs[found_pr[1]] = number
+            key = self.pr_key(note.get('pr', ''))
+            if key:
+                self.prs[key] = number
             self.watch.pop((agent, target), None)
             return True
         notes = self.notes(agent, number, since)
         if not notes or notes[-1]['state'] == 'working':
             return False
-        found = PR.fullmatch(notes[-1].get('pr', ''))
-        if found:
-            self.prs[found[1]] = number
+        key = self.pr_key(notes[-1].get('pr', ''))
+        if key:
+            self.prs[key] = number
         return True
+
+    def release(self, number, pr=None):
+        self.live.pop(('builder', number), None)
+        if pr is not None:
+            self.live.pop(('reviewer', pr), None)
+        else:
+            for key in [k for k, (_, n) in self.live.items() if k[0] == 'reviewer' and n == number]:
+                del self.live[key]
+
+    def reap(self, agent=None):
+        done = [key for key, (since, number) in sorted(self.live.items())
+                if (agent is None or key[0] == agent) and self.ended(*key, since, number)]
+        for key in done:
+            del self.live[key]
+        return bool(done)
+
+    def attempt_start(self, comments):
+        ordered = sorted(comments, key=lambda c: c['id'])
+        starts = [c for c in ordered if first(c).startswith(BUILT)]
+        if not starts:
+            return None
+        latest = starts[-1]
+        if first(latest).startswith('launch-fleet: start checked, branch '):
+            earlier = [c for c in ordered if c['id'] < latest['id'] and first(c).startswith(STARTED)]
+            if earlier and not any(earlier[-1]['id'] < c['id'] < latest['id']
+                                   and first(c).startswith(STOPPED_START) for c in ordered):
+                return earlier[-1]
+        return latest
 
     def restore(self):
         for item in self.tickets():
@@ -232,13 +382,13 @@ class Session:
                 continue
             n = str(item['number'])
             comments = self.thread(n)
-            starts = [c for c in comments if first(c).startswith(BUILT)]
             for f in (status.parse(c['body']) for c in comments):
-                found = f and f['agent'] == 'builder' and PR.fullmatch(f.get('pr', ''))
-                if found:
-                    self.prs[found[1]] = n
-            if starts:
-                since = stamp(max(starts, key=lambda c: c['id']).get('created_at'))
+                key = self.pr_key(f.get('pr', '')) if f and f['agent'] == 'builder' else None
+                if key:
+                    self.prs[key] = n
+            started = self.attempt_start(comments)
+            if started is not None:
+                since = stamp(started.get('created_at'))
                 notes = self.notes('builder', n, since)
                 if not notes or notes[-1]['state'] == 'working':
                     self.live[('builder', n)] = (since, n)
@@ -266,9 +416,15 @@ class Session:
         for p in sorted(self.prs):
             if self.state(p) != 'OPEN':
                 continue
-            if not self.rollup or any(c.get('status', 'COMPLETED') != 'COMPLETED'
-                                      or c.get('state') in ('PENDING', 'EXPECTED') for c in self.rollup):
+            if not self.rollup:
                 return True
+            groups = group_checks(self.rollup)
+            if not groups:
+                return True
+            for group in groups.values():
+                latest = latest_check(group)
+                if check_running(latest) if latest is not None else any(check_running(c) for c in group):
+                    return True
         return False
 
     def detached(self, label, name, *args):
@@ -430,7 +586,21 @@ class Session:
             effort is not None and note['model'] == default[:-len('default effort')] + effort + ' effort')
 
     def builder_notes(self, n):
-        return [f for c in self.thread(n) for f in [status.parse(c['body'])] if f and f['agent'] == 'builder']
+        comments = sorted(self.thread(n), key=lambda c: c['id'])
+        resets = re.compile(r'launch-fleet: (?:start (?:withdrawn|failed|refused|not tried)|archived)(?:$|[ :,])')
+        checked = [comment_order(c)[0] for c in comments if first(c).startswith('launch-fleet: start checked, branch ')]
+        reset_times = [comment_order(c)[1] for c in comments if resets.match(first(c))]
+        pre_branch_resets = [r for r in reset_times if all(precedes(r, branch) for branch in checked)]
+        notes = []
+        for c in comments:
+            f = status.parse(c['body'])
+            if not (f and f['agent'] == 'builder'):
+                continue
+            if (f['state'] != 'done' and not f.get('pr')
+                    and any(precedes(comment_order(c)[1], reset) for reset in pre_branch_resets)):
+                continue
+            notes.append(f)
+        return notes
 
     def roster_builder_models(self, n, note, roster):
         if roster is None:
@@ -606,11 +776,20 @@ class Session:
             raise NeedsYou('spec #%s is not an open spec, but its tickets are not all closed: %s'
                            % (self.spec, lines[0]))
         finished = [line for line in lines if FINISHED.match(line) and FINISHED.match(line)[1] == self.spec]
+        for line in lines:
+            closed = LEFT.match(line)
+            if closed:
+                self.release(closed[1])
         todo = [line for line in lines if not LEFT.match(line) and line not in finished]
         if finished and not todo:
             raise Done(finished[0])
         for line in todo:
-            if not (START.match(line) or CHECKED.fullmatch(line) or REVIEW.fullmatch(line) or MERGE.fullmatch(line)):
+            review = REVIEW.fullmatch(line)
+            recheck = RECHECK.fullmatch(line)
+            if not (START.match(line) or CHECKED.fullmatch(line)
+                    or (review and self.valid_repo(review[1]))
+                    or (recheck and self.valid_repo(recheck[1]))
+                    or MERGE.fullmatch(line)):
                 raise NeedsYou(line)
             if line in self.acted:
                 raise NeedsYou('still due after this session did it: %s' % line)
@@ -623,6 +802,8 @@ class Session:
                 did.append('checked #%s' % found[1])
         starts = {START.match(line)[1]: line for line in todo if START.match(line)}
         ready = list(starts)
+        if len(ready) > max(0, self.a.max - self.builders()):
+            self.reap('builder')
         room = max(0, self.a.max - self.builders())
         if ready[:room]:
             started = self.start(ready[:room])
@@ -635,21 +816,34 @@ class Session:
                                                        's' if len(ready) - room == 1 else '', self.a.max))
         stops = []
         for line in todo:
+            if RECHECK.fullmatch(line) and line not in stops:
+                stops.append(line)
+        for line in todo:
             review = REVIEW.fullmatch(line)
             if not review:
                 continue
+            pr_repo, p, n, head = review.groups()
+            cross = bool(pr_repo and pr_repo.lower() != self.repo.lower())
             try:
-                if self.review(*review.groups()):
+                if cross:
+                    raise NeedsYou('the review of %s#%s waits: the fleet run map only supports %s'
+                                   % (pr_repo, p, self.repo))
+                if self.review(p, n, head):
                     self.acted.add(line)
-                    did.append('review of #%s started' % review[1])
+                    did.append('review of #%s started' % p)
                     acted = True
             except NeedsYou as e:
                 if str(e) not in stops:
                     stops.append(str(e))
+        merges = [MERGE.fullmatch(line) for line in todo if MERGE.fullmatch(line)]
+        try:
+            acted = self.merge(merges, did) or acted
+        except NeedsYou as e:
+            if str(e) not in stops:
+                stops.append(str(e))
         if stops:
             raise NeedsYou('; '.join(stops))
-        merges = [MERGE.fullmatch(line) for line in todo if MERGE.fullmatch(line)]
-        return self.merge(merges, did) or acted
+        return acted
 
     def checks(self):
         text = self.fleet()
@@ -668,15 +862,12 @@ class Session:
     def green(self, p, checks):
         if self.state(p) != 'OPEN':
             return False
-        seen = {}
-        for c in self.rollup:
-            name = c.get('name') or c.get('context')
-            done = c.get('conclusion') if 'conclusion' in c else c.get('state')
-            if c.get('status', 'COMPLETED') == 'COMPLETED' and done in GREEN:
-                seen.setdefault(name, True)
-            else:
-                seen[name] = False
-        return all(seen.get(name) for name in checks)
+        groups = group_checks(self.rollup)
+        for name in checks:
+            latest = latest_check(groups.get(name, []))
+            if latest is None or not check_green(latest):
+                return False
+        return True
 
     def approval(self, p, n, head):
         comments = sorted(self.thread(p), key=lambda c: c['id'])
@@ -847,6 +1038,7 @@ class Session:
             line = script('merge.py', 'read', self.repo, p, head).stdout.strip().split('\n')[0]
             if line.startswith('merged '):
                 del self.queued[p]
+                self.release(n, p)
                 self.landed.append('merged: #%s for #%s at %s' % (p, n, head))
                 did.append('#%s merged' % p)
                 moved = True
@@ -901,6 +1093,7 @@ class Session:
             r = script('merge.py', 'merge', self.repo, p, head, ','.join(checks), body, '--ticket', n, *extra)
             line = r.stdout.strip().split('\n')[0]
             if r.returncode == 0 and line.startswith('merged '):
+                self.release(n, p)
                 self.landed.append('merged: #%s for #%s at %s' % (p, n, head))
                 self.acted.add(found[0])
                 did.append('#%s merged' % p)
@@ -931,10 +1124,16 @@ class Session:
 
     def ready(self, p):
         state, rollup = self.ci[p]
-        return state == 'OPEN' and bool(rollup) and all(
-            c.get('status', 'COMPLETED') == 'COMPLETED' and
-            (c.get('conclusion') if 'conclusion' in c else c.get('state')) in GREEN
-            for c in map(json.loads, rollup))
+        if state != 'OPEN' or not rollup:
+            return False
+        groups = group_checks([json.loads(c) for c in rollup])
+        if not groups:
+            return False
+        for group in groups.values():
+            latest = latest_check(group)
+            if latest is None or not check_green(latest):
+                return False
+        return True
 
     def wait(self):
         while time.monotonic() - self.moved < self.a.idle:
@@ -943,11 +1142,9 @@ class Session:
                 time.sleep(self.a.ci_poll)
                 return
             if self.live or self.queued or self.held:
-                for key, (since, number) in sorted(self.live.items()):
-                    if self.ended(*key, since, number):
-                        del self.live[key]
-                        self.moved = time.monotonic()
-                        return
+                if self.reap():
+                    self.moved = time.monotonic()
+                    return
                 if time.monotonic() >= self.next_ci:
                     self.next_ci = time.monotonic() + self.a.ci_poll
                     if self.landings(self.reconciled) or self.ci_moved():

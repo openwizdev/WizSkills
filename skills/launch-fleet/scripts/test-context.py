@@ -202,13 +202,21 @@ class ContextTests(unittest.TestCase):
                    ('AKIA' + '0' * 16, 'token shape'), ('sk-' + 'X' * 16, 'token shape'),
                    ('xoxb-' + 'X' * 16, 'token shape'),
                    ('**Synthetic decision:** \\"Fixture words"', 'quoted decision words'),
-                   ('**Synthetic decision:** “Fixture words”', 'quoted decision words')]
+                   ('**Synthetic decision:** “Fixture words”', 'quoted decision words'),
+                   ('https://github.com/jparker2006/ClosedWiz/blob/main/private/synthetic-note.md', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/tree/main/private', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/pull/1', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/commit/1234567', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/issues/12', 'non-pointer ClosedWiz URL'),
+                   ('See docs/grills/synthetic-grill.md for details.', 'private grill path')]
         self.put('comment.md', '\n'.join(value for value, _ in planted))
         self.put('other.md', 'Plain text\n' + planted[0][0])
-        result = self.run_cli('check', 'comment.md', 'other.md')
+        private_filename = 'ClosedWiz/docs/grills/synthetic-input.md'
+        self.put(private_filename, planted[0][0])
+        result = self.run_cli('check', 'comment.md', 'other.md', private_filename)
         self.assertEqual(result.stdout.splitlines(), [
             *(f'comment.md:{i}: {kind}' for i, (_, kind) in enumerate(planted, 1)),
-            'other.md:2: thread id', f'check: refused ({len(planted) + 1})'])
+            'other.md:2: thread id', 'file 3:1: thread id', f'check: refused ({len(planted) + 2})'])
         self.assertEqual((result.returncode, result.stderr), (1, ''))
 
     def test_allows_synthetic_forms(self):
@@ -221,9 +229,59 @@ class ContextTests(unittest.TestCase):
             'fixture@two.host.example 123+fixture@users.noreply.github.com noreply@github.com',
             'Ordinary prose:** "A quotation without a bold lead."',
             '**Ordinary emphasis** followed by prose:** "An unrelated quotation."',
+            'https://github.com/jparker2006/ClosedWiz/issues/12#issuecomment-34',
+            '(https://github.com/jparker2006/ClosedWiz/issues/12#issuecomment-34).',
+            'https://github.com/jparker2006/ClosedWiz',
+            'docs/grills/README.md',
+            'any file under docs/grills/ (bar its README)',
         ]))
         result = self.run_cli('check', 'comment.md')
         self.assertEqual((result.stdout, result.returncode, result.stderr), ('check: ok\n', 0, ''))
+
+    def test_closedwiz_comment_pointers(self):
+        repo = 'https://github.com/jparker2006/ClosedWiz'
+        cases = [
+            ('issue pointer', f'({repo}/issues/12#issuecomment-34).', None),
+            ('pull request pointer', f'({repo}/pull/12#issuecomment-34).', None),
+            ('bare pull request', f'{repo}/pull/12', 'non-pointer ClosedWiz URL'),
+            ('review comment', f'{repo}/pull/12#discussion_r34', 'non-pointer ClosedWiz URL'),
+            ('leading zero', f'{repo}/pull/12#issuecomment-034', 'non-pointer ClosedWiz URL'),
+        ]
+        for description, body, kind in cases:
+            with self.subTest(case=description):
+                self.assert_public_text(body, kind)
+
+    def test_grill_path_references(self):
+        cases = [
+            ('current directory', 'See ./docs/grills/synthetic.md.', 'private grill path'),
+            ('parent directory', 'See ../docs/grills/synthetic.md.', 'private grill path'),
+            ('nested parent directory', 'See ../../docs/grills/synthetic.md.', 'private grill path'),
+            ('home directory', 'See ~/ClosedWiz/docs/grills/synthetic.md.', 'private grill path'),
+            ('repository directory', 'See ClosedWiz/docs/grills/synthetic.md.', 'private grill path'),
+            ('absolute path', 'See /docs/grills/synthetic.md.', 'private grill path'),
+            ('nested directories', 'See synthetic/work/docs/grills/synthetic.md.', 'private grill path'),
+            ('prefixed README', 'See ClosedWiz/docs/grills/README.md.', None),
+            ('prefixed directory mention', 'See ClosedWiz/docs/grills/.', None),
+            ('other directory component', 'See synthetic/notdocs/grills/synthetic.md.', None),
+            ('README fragment', 'See docs/grills/README.md#scope.', None),
+            ('private file fragment', 'See docs/grills/synthetic.md#scope.', 'private grill path'),
+            ('sentence-final README', 'See docs/grills/README.md.', None),
+            ('relative README', 'See [the README](./docs/grills/README.md).', None),
+            ('parent-relative README', 'See ../docs/grills/README.md.', None),
+            ('directory mention', 'See docs/grills/.', None),
+            ('nested README', 'See docs/grills/synthetic/README.md.', 'private grill path'),
+            ('README as path prefix', 'See docs/grills/README.md/synthetic.md.', 'private grill path'),
+            ('README filename prefix', 'See docs/grills/README.md-synthetic.', 'private grill path'),
+        ]
+        for description, body, kind in cases:
+            with self.subTest(case=description):
+                self.assert_public_text(body, kind)
+
+    def assert_public_text(self, body, kind):
+        self.put('fixture.md', body)
+        result = self.run_cli('check', 'fixture.md')
+        expected = (f'fixture.md:1: {kind}\ncheck: refused (1)\n', 1, '') if kind else ('check: ok\n', 0, '')
+        self.assertEqual((result.stdout, result.returncode, result.stderr), expected)
 
     def test_delegate_is_read_only_and_fails_closed(self):
         self.put('tools/privacy-check/check.py', """import argparse

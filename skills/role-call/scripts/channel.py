@@ -15,23 +15,43 @@ def fail(reason):
     raise SystemExit("channel: " + reason)
 
 
-def load(path):
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        fail("config has repeated keys")
+    return fields
+
+
+def load(path, *, optional):
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if optional and not path.is_symlink():
+            return None
+        fail("config is unreadable")
+    except (OSError, UnicodeError):
+        fail("config is unreadable")
+    try:
+        data = json.loads(text, object_pairs_hook=unique_fields)
+    except json.JSONDecodeError:
         fail("config is unreadable")
     if not isinstance(data, dict):
         fail("config is not an object")
-    channel = data.get("channel_id")
-    mentions = data.get("mentions")
+    if set(data) not in ({"channel_id", "mentions"}, {"channel_id", "mentions", "channel_name"}):
+        fail("config fields are invalid")
+    if "channel_name" in data and not isinstance(data["channel_name"], str):
+        fail("channel_name is invalid")
+    channel, mentions = data["channel_id"], data["mentions"]
+    if channel is None and mentions == []:
+        return None
     if not isinstance(channel, str) or not re.fullmatch(r"C[A-Z0-9]+", channel):
         fail("channel_id is missing")
     if not isinstance(mentions, list) or not mentions:
         fail("mentions are missing")
     ids = []
     for item in mentions:
-        if not isinstance(item, dict):
-            fail("a mention is not an object")
+        if not isinstance(item, dict) or set(item) != {"id", "name"}:
+            fail("a mention needs id and name")
         uid, name = item.get("id"), item.get("name")
         if not isinstance(uid, str) or not re.fullmatch(r"U[A-Z0-9]+", uid):
             fail("a mention id is missing")
@@ -110,9 +130,8 @@ def roster(ids, path):
 
 
 def main(argv):
-    here = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(prog="channel.py")
-    parser.add_argument("--config", default=str(here.parent / "channel.json"))
+    parser.add_argument("--config", type=Path)
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("role-call")
     ask = sub.add_parser("question")
@@ -124,7 +143,12 @@ def main(argv):
     listed = sub.add_parser("roster")
     listed.add_argument("--replies", required=True)
     args = parser.parse_args(argv)
-    channel, ids = load(args.config)
+    config = load(args.config or Path(".openwiz/role-call.json"), optional=args.config is None)
+    if config is None:
+        if args.cmd == "role-call":
+            return 0
+        fail("channel is not configured")
+    channel, ids = config
     if args.cmd == "role-call":
         role_call(channel, ids)
     elif args.cmd == "question":

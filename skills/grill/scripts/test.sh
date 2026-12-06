@@ -2,7 +2,7 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 INDEX=${INDEX_SH:-$HERE/index.sh}
-CASES=31
+CASES=33
 fails=0
 cases=0
 
@@ -178,6 +178,35 @@ grill 2026-01-02-alpha.md '# Grill: alpha (2026-01-02)' "$P Status: **open**. Fe
 printf '\n## Decision tree\n\n- G1 depends on nothing.\n\n## Glossary\n\n- Draft: the private file.\n\n## Parked\n\n- none\n' >> "$tmp/g/2026-01-02-alpha.md"
 expect sections 0 "$HEAD
 | [alpha](2026-01-02-alpha.md) | **open** | the alpha spec |"
+
+expect_role_call() {
+  cases=$((cases + 1))
+  posting="$HERE/../references/posting.md"
+  command=$(sed -n 's/^From the project root, run `\(python3 -I "<installed-role-call>\/scripts\/channel\.py" role-call\)` before the first question\.$/\1/p' "$posting")
+  if [ -z "$command" ]; then
+    fails=$((fails + 1))
+    echo "FAIL $1: the first-question instructions have no project role-call command"
+    return
+  fi
+  ROLE_CALL="$HERE/../../role-call"
+  command=$(printf '%s\n' "$command" | sed 's|<installed-role-call>|$ROLE_CALL|')
+  out=$(cd "$tmp/p" && ROLE_CALL="$ROLE_CALL" sh -c "$command" 2> "$tmp/err")
+  code=$?
+  err=$(cat "$tmp/err")
+  if [ "$code" != 0 ] || [ "$out" != "$2" ] || [ -n "$err" ]; then
+    fails=$((fails + 1))
+    echo "FAIL $1: unexpected first-question routing"
+  else
+    echo "ok $1"
+  fi
+}
+
+expect_role_call no-slack-destination ''
+mkdir -p "$tmp/p/.openwiz" || { echo "FAIL setup"; exit 1; }
+printf '%s\n' '{"channel_id":"C0000000001","mentions":[{"id":"U0000000001","name":"First"}]}' \
+  > "$tmp/p/.openwiz/role-call.json" || { echo "FAIL setup"; exit 1; }
+expect_role_call configured-slack-destination \
+  '{"schema":"openwiz.channel-post.v1","kind":"role-call","channel":"C0000000001","text":"<@U0000000001>\nRole call. Reply to this message with present."}'
 
 if [ "$cases" -ne "$CASES" ]; then
   echo "FAIL ran $cases cases, want $CASES"

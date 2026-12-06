@@ -31,7 +31,7 @@ Done when the user has one named recommendation with its start words, and nothin
 | Skill | Use it to |
 | --- | --- |
 | `grill` | Settle a design with the user, ending in a confirmed summary |
-| `role-call` | Record who replies present before a grill |
+| `role-call` | Use the project’s Slack roster if set |
 | `to-spec` | Turn a confirmed grill into a spec and its narrated video |
 | `to-tickets` | Turn a confirmed spec into tickets and their blocking edges |
 | `launch-fleet` | Run an approved plan through its fleet and merge rules, between sessions too |
@@ -49,10 +49,12 @@ Done when the user has one named recommendation with its start words, and nothin
 | `wayfind` | Map an effort too big or unclear for one grill, then hand it to `to-spec` |
 | `hill-climb` | Improve an outcome through judged candidates and human checkpoints |
 | `image` | Make a picture, a UI target or evidence from a real page |
+| `persona` | Preview and save a custom Wiz persona and theme locally |
 | `research` | Answer a factual question from primary sources before deciding |
 | `install` | Install OpenWiz from its one install line and get to the first fleet |
 | `setup` | Configure a project's issue tracker, labels and fleet settings |
 | `handoff` | Give a fresh orchestrator the project's durable state |
+| `home` | Boot Wiz in its T3 home and read the handoff and loop status |
 | `write-driver` | Write and prove an OpenWiz driver for your own host, from one pasted line |
 | `dream-cycle` | Run an organization-wide read-only review into a private report and confirmed tickets |
 | `ghost` | Set up ghost text and keep a phrase change only when the bench does not drop |

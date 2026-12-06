@@ -28,6 +28,8 @@ Take them from that line to setup, then down the onboarding road to their first 
 
 ## Where your agents run
 
+Follow [teach.md](teach.md)'s step-by-step rule from the first reply, including install. Say its opening and ask how much detail to show before offering a host. Carry the answer through Resume.
+
 For a new install, start step 1 by reading the release you install, GitHub's Latest:
 
 ```sh
@@ -51,11 +53,11 @@ For `cloudroom-only`, offer only CloudRoom. Say:
 
 Offer to follow the [0.1.0 install instructions](https://github.com/openwizdev/WizSkills/blob/maint/0.2/skills/install/SKILL.md) (WizSkills v0.2.x), with its hand-started fleets at the end, or wait for 0.1.1. In those instructions, when 0.1.0 is the release you install, always take the pinned `v0.1.0` fetch in step 2, never its `download`. Stop this skill here.
 
-For `choose-host` (OpenWiz 0.1.1 or later), ask in [teach.md](teach.md)'s "Where agents run" words, recommending **this computer** when you are Claude Code or Codex running on it (the person needs nothing new), otherwise **CloudRoom** when `room-cli` is on `PATH`, otherwise **this computer**; the person's answer always wins:
+For `choose-host` (OpenWiz 0.1.1 or later), ask in [teach.md](teach.md)'s "Where agents run" words, recommending **this computer** when you are Claude Code or Codex running on it (the person needs nothing new), otherwise **CloudRoom** when `room-cli` is on `PATH`, otherwise **this computer**. For every choice, the person's answer always wins.
 
 > Where should your AI helpers work? I recommend `<recommended place>`, because `<why, in a few plain words>`. The choices are this computer (with the Claude Code or Codex you already use), boat.dev (a service that runs them online) or CloudRoom (an app that runs them for you). Shall I go with `<recommended place>`?
 
-Keep the answer for the whole install: it is the host the onboarding road's step 1 records. **This computer** and **boat.dev** skip every CloudRoom step: CloudRoom's install and sign-in, and its rows in step 3. **CloudRoom** runs them all, exactly as written. Carry that answer in step 4's restart message. In a resumed session, recover the choice as Resume says. Moving to CloudRoom later runs step 3's CloudRoom rows, then continues where the user was.
+Keep the answer for the whole install: it is the host the onboarding road's step 1 records. **This computer** and **boat.dev** skip every CloudRoom step: CloudRoom's install and sign-in, and its rows in step 3. **CloudRoom** runs them all, exactly as written. Carry the host and any saved chat detail choice in step 4's restart message. In a resumed session, recover the choice as Resume says. Moving to CloudRoom later runs step 3's CloudRoom rows, then continues where the user was.
 
 Keep `<root>` (default `$HOME/.local/lib/openwiz`), and the `build` and `state_root` paths `install` prints as `<build>` (also `build=<build>` in the shell) and `<state>`, all absolute and owner-only. Run runtime tools with `python3 -I -B` and `OPENWIZ_STATE_DIR=<state>`, and pass `--state-dir <state>`. After a restart, read them from the installed files, as Resume says.
 
@@ -74,6 +76,8 @@ If `<root>/current` exists, read the installed build before choosing a host:
 If the continuation message has no `release <tag>`, read Latest in **Where your agents run** to get the release you will install. Run the release check there with that release's `<version>`. On `cloudroom-only`, follow that path and stop. On `choose-host`, recover or ask for the host below.
 
 Read the host from the continuation message: `local` means this computer, `boat` means boat.dev, and `cloud` means CloudRoom. Use that choice for the setup checks below and carry it to step 6.1. If the message has no host, reuse the answer from this chat or `host.agents` if it is already recorded in the owner-only first-fleet state. Ask the host question only if you have none of those.
+
+Read `with detail <results-first|under-the-hood>` from the continuation and carry that choice to steps 5 and 6. Once the first-fleet state is available, a saved `Detail:` from `first_fleet.py next` takes precedence over the continuation. If the read fails, resolve it before asking again or saving. With no saved or recovered choice, ask once as teach.md says.
 
 No `<root>/current`, or `--build-identity` does not read the `<version>` of the release you install: resume at step 1. For a matching installed build, run the setup checks:
 
@@ -244,7 +248,7 @@ Give the user their host's continuation message all the same, for a later sessio
 - boat.dev: `continue the OpenWiz install with host boat and release <tag>`
 - CloudRoom: `continue the OpenWiz install with host cloud and release <tag>`
 
-Keep the full message. "continue the OpenWiz install" names the skill, the host carries the user's answer into Resume, and `release <tag>` (step 1's, filled in) keeps the chosen release after GitHub's Latest moves.
+Keep the full message. "continue the OpenWiz install" names this skill. If the user chose a detail level, append `with detail <results-first|under-the-hood>` and save it in step 6.
 
 **The restart is the fallback,** only when this agent cannot read that file and follow it in this session: its tools can't open a file outside the project, or it can follow only the skills it loaded at start. Then the user restarts the agent and pastes that message into the new session, which starts at Resume. Any installed copy whose `version:` line is older than this file's is older than this one; if you are told to install again, follow this skill (https://github.com/openwizdev/WizSkills/blob/v<version of this skill>/skills/install/SKILL.md) and resume at the first unfinished step, as Resume says.
 
@@ -252,13 +256,13 @@ Done when the reader printed `installed` or `partial` for the running agent with
 
 ## 5. Teach
 
-From here the agent is a teacher. At each moment named in **bold** below, say that moment's line from [teach.md](teach.md), filling each `<...>` from what just happened and keeping the rest of its words. Say **Up front**'s three lines once, then **Install done**.
+At each moment in **bold**, follow [teach.md](teach.md) and fill each `<...>` from what just happened. If the opening was missed, say **Up front** now. Say **Install done** after verifying the install. Reuse the saved or recovered detail choice before asking.
 
 Done when the user has heard both.
 
 ## 6. The onboarding road
 
-Continue only if the user wants their first build; otherwise finish with the install and any outstanding setup steps. Pass one owner-only `--state <file>` outside the project to every `first_fleet.py` command (`python3 <this skill's folder>/scripts/first_fleet.py`), from the project's clone once there is one. To resume, run `first_fleet.py next --state <file> --setup-state <state>`: it reads only that file and the repository setup prepared, and prints the first unfinished step and its command. Exits: 0 done, 1 read failure, 2 usage, 5 refused, 6 uncertain, 7 busy, 10 state unavailable, 12 preview awaiting `--yes`.
+Continue only if the user wants their first build; otherwise finish with outstanding install steps. Pass one owner-only `--state <file>` outside the project to every `first_fleet.py` command (`python3 <this skill's folder>/scripts/first_fleet.py`), from the project's clone once there is one. Read the saved step and choice with `first_fleet.py next --state <file> --setup-state <state>`. On entering this step, if a successful read has no `Detail:` line, save the explicit choice from chat or Resume with `first_fleet.py detail --level <results-first|under-the-hood>`. Use the same command for a change the user asks for. Exits: 0 done, 1 read failure, 2 usage, 5 refused, 6 uncertain, 7 busy, 10 state unavailable, 12 preview awaiting `--yes`.
 
 ### 1. Where agents run
 
@@ -282,13 +286,15 @@ Done when the idea and one repository are chosen and read back.
 
 ### 3. Connect
 
-For that repository, each tool previews and applies only on the yes (`--yes`, or `--yes --operation <id>` from its preview). Setup takes one yes for the defaults, one pick of the permission mode and one setup pull request:
+The choices preview commits to preferences only. Get a fresh yes for each effect in order, using that preview's `--yes` or `--yes --operation <id>`.
+
+Use **Project settings** when showing the proposed assignments and again after reading them back in Agents.
 
 1. **Sign-in:** run the read-only `github_login.py status --repository <owner>/<name> --state-dir <state>`. Only its account and push-access read-back count. Signed out, or without push access, follow Guards' sign-in rule as in step 2 (after their clear yes, run `github_login.py sign-in --repository <owner>/<name> --state-dir <state> --yes` in the background and give them the code and `https://github.com/login/device`, or without their yes they run it in their own terminal); then run `status` again.
-2. **One block of defaults:** save `<root>/current/openwiz models --json --host cloud` privately with CloudRoom; with a driver host, `<root>/current/openwiz models --json --host <its name>` (on this machine it offers only the harnesses `where` found). Then run `first_fleet.py defaults --options <saved file>`. It prints the recommended setup as one block: the user's GitHub login as operator, a new service issue, the current builder and reviewer models, and the user's own login instead of the GitHub App for the first fleet, on every host (step 3). Under it, it lists the five numbered steps that one yes covers: the service issue, `setup.py prepare`, the acting identity, `openwiz init` (its missing labels and the brain's pull request) and `setting` (the files it adds to that pull request, including setup's four files for a new repository). For a repository `create-repo` made, those files name the passing test and the CI check, `check`, it added. An existing repository with no `docs/agents/fleet.md` has no test command or CI check OpenWiz can name, and OpenWiz's setup check needs one of each, so `defaults` refuses and names that gap with its one-line fix: the user's agent adds one passing test and a CI workflow with a job named check, then runs the `setup` skill, and the user merges that. Say it as printed; never add a test or workflow yourself. Show the block and its steps as printed and ask its one question. One yes accepts all of it: run it again with `--yes --confirm <the digest it printed>`; if anything changed since, it refuses and prints the new block to ask again. To change a line instead, add its flag (`--operator <login>`, `--service-issue <N>`, `--harness <h> --model <m> --effort <e>` or `--reviewer-harness <h> --reviewer-model <m> --reviewer-effort <e>` from the saved options, or `--app`), show the new block and take the yes to that. The permission mode is never in the block. With CloudRoom also ask, one question each, for the two CloudRoom ids below.
+2. **Setup choices:** save `<root>/current/openwiz models --json --host <its name>` privately (`cloud` for CloudRoom). Run `first_fleet.py defaults --options <saved file>`. Show the proposed operator, service issue, models and acting identity. Explain the five effects in preview order as a roadmap. Ask about one choice at a time, with a recommendation. Use the flags the preview prints to revise the choices. A yes to those choices lets you run `--yes --confirm <digest>` to save them. An existing repository missing `docs/agents/fleet.md` needs a passing test and a CI check: give the fix `defaults` prints, without adding a test or workflow yourself.
 
-   Then apply it on that yes, the block's steps in order, each tool's preview then its `--yes --operation <id>`, without asking again while the preview shows only what its step said; anything else it shows is asked first. `first_fleet.py next --setup-state <state>` names the first step not applied yet, so a new session resumes there:
-   - For a new service issue, run `first_fleet.py service-issue --yes`. It saves a pending record first, reuses your open issue titled "OpenWiz service records" in that repository when there is one, and otherwise opens one (an issue, not a pull request). Exit 6 means the reply was lost: run it again, and it reads the open issues back before it opens anything. It prints the issue's number, and `next` names that number for `prepare`.
+   Apply only the next effect after its own yes. `first_fleet.py next --setup-state <state>` resumes at the first unfinished effect.
+   - For a new service issue, say you will find or open the project’s service issue. On its yes, run `first_fleet.py service-issue --yes`. It saves a pending record first, reuses your open issue titled "OpenWiz service records" in that repository when there is one, and otherwise opens one (an issue, not a pull request). Exit 6 means the reply was lost: run it again, and it reads the open issues back before it opens anything. It prints the issue's number, and `next` names that number for `prepare`.
    - `setup.py prepare --state-dir <state> --repository <owner>/<name> --operator <login> --service-issue <N> --harness <harness> --model <model> --effort <effort>`, from the block, with `<N>` the issue `service-issue` printed. For this computer add `--host local`, for boat.dev `--host boat`, and for another driver `--host <its name>`; the default is `cloud`. With any host but `cloud`, give no `--project` or `--answer-thread`: `prepare` refuses them ([setup v1](https://github.com/openwizdev/OpenWiz/blob/main/contracts/setup.v1.md), the host-aware report).
      - `--project`, only with CloudRoom: the CloudRoom project the fleet runs in, by id (`<root>/current/openwiz ls --json` groups threads by project).
      - `--answer-thread`, only with CloudRoom: the user's CloudRoom thread in that project that gets the fleet's answers, from the same `ls`; another project's thread reads `project_answer_refused`.
@@ -297,16 +303,16 @@ For that repository, each tool previews and applies only on the yes (`--yes`, or
    - **On every host, for the first fleet:** recommend the personal GitHub login, the verified path: the installed `github_login.py skip-app` (preview, then `--yes --operation <id>`), so the login `status` read back acts. This holds with CloudRoom too.
    - **The App, offered instead:** when the user asks for it, add `--app` to the block: the App, set up with the installed `"$build"/runtime/github-app/setup.py` as the `setup` skill's "The App" says. Without CloudRoom, say in one line that the App needs CloudRoom today.
 
-   Only the user's answer selects `github_login.py skip-app`; an App failure never becomes a skip. The block's yes is that answer when its acting identity line names the user's own login.
-4. **The brain:** `<root>/current/openwiz init --repository <owner>/<name> --state-dir <state> --json`. Say in one line where it went, and do not ask for a merge yet: in the repository its pull request becomes the one setup pull request. For a public repository's private companion, run `first_fleet.py decisions --setup-state <state>`, then `--yes`.
-5. **The permission mode and the setup pull request:** on this machine ask the permission mode once, as **Host setting** says. Then run `first_fleet.py setting --setup-state <state> --build "$build"` (the block's step 5): it refuses until the block's steps 1 to 4 are applied. While the brain's pull request is open in the repository it adds the Models table, the host setting and the mode rows (and, for a new repository, setup's four files) to that same pull request; for a companion brain it opens one settings pull request in the repository. Show its effect; when it shows only what the block's step 5 said, with the mode rows of the user's pick, run it with `--yes` on the block's yes, without asking again. Offer to merge that one setup pull request for them: "I'll add the setup to your project now. OK?" On their yes, merge it with `gh pr merge <number> --merge` as their own signed-in login and read the merge back; if they'd rather press Merge on GitHub themselves, give them the link. A brain pull request that is already merged (in a companion, `openwiz init` may merge it itself) is done and never asked for; `setting` names one that still waits.
+   Only the user's answer selects `github_login.py skip-app`; an App failure never becomes a skip. Ask separately which login to use before applying the matching preview.
+4. **The brain:** `<root>/current/openwiz init --repository <owner>/<name> --state-dir <state> --json`. Confirm its preview before applying it, including any private companion repository or merge it names. Read it back and say where it went, and do not ask for a merge yet: in the repository its pull request becomes the one setup pull request. For a public repository's private companion, preview `first_fleet.py decisions --setup-state <state>` and apply with `--yes` after its own confirmation.
+5. **The permission mode and the setup pull request:** on this machine ask the permission mode once, as **Host setting** says. Then run `first_fleet.py setting --setup-state <state> --build "$build"` (the block's step 5): it refuses until the block's steps 1 to 4 are applied. While the brain's pull request is open in the repository it adds the Models table, the host setting and the mode rows (and, for a new repository, setup's four files) to that same pull request; for a companion brain it opens one settings pull request in the repository. Show its effect and apply with `--yes` only on a fresh yes. Offer to merge that one setup pull request for them: "I'll add the setup to your project now. OK?" On their yes, merge it with `gh pr merge <number> --merge` as their own signed-in login and read the merge back; if they'd rather press Merge on GitHub themselves, give them the link. A brain pull request that is already merged (in a companion, `openwiz init` may merge it itself) is done and never asked for; `setting` names one that still waits.
 6. **Carry it:** after the merge, `setup.py check --state-dir <state>`, then `first_fleet.py continue --setup-state <state> --explained`. It refuses, naming each component that is missing, refused, unknown or stale, and withdraws what it carried before; follow that `next` step and run both again.
 
 Done when `continue` prints the carried setup and the acting identity. Nothing else asks for a merge before the grill.
 
 ### 4. Grill
 
-Say **The grill**'s first line, then run `grill` in one short round: at most three questions, each with a recommendation, steered to about three small tickets, each one a single builder finishes fast, with no blockers between them and no shared owned paths, so all three build in parallel. Anything bigger waits for the closing offer's keep building, after the first merge. When its summary is ready, show it and say **The grill**'s second line. Only the user's yes here confirms it; anything else is a change to make. Save the yes as `grill` says, then run `first_fleet.py grill --confirmed <its private comment URL>`.
+Say **The grill**'s first line, then run `grill` in one short round: at most three questions, each with a recommendation. Use **Your business** as one of them when their business and its terms haven't come up. Steer to about three small tickets, each one a single builder finishes fast, with no blockers between them and no shared owned paths, so all three build in parallel. Anything bigger waits for the closing offer's keep building, after the first merge. When its summary is ready, show it and say **The grill**'s second line. Only the user's yes here confirms it; anything else is a change to make. Save the yes as `grill` says, then run `first_fleet.py grill --confirmed <its private comment URL>`.
 
 Done when `grill` recorded the confirmation.
 
@@ -326,7 +332,7 @@ Done when both settings match the answers, or their pull request is open.
 
 ### 7. Plan
 
-The plan checks itself. Run `to-spec` with the confirmed grill and say it is the install's first fleet: it writes the spec and runs `to-tickets`, whose checks record the machine plan approval, then goes straight to the launch with no video (to-spec skips its video step for this fleet only; a later spec, from keep building or anywhere else, gets its video as usual). A reset or change of this spec or plan, before or after the launch, gets a new machine approval and still no video. Say **The spec and its video** with the spec link. Without Node on `PATH` nothing changes: you skip the video step all the same, and the fleet still starts. Ask nothing here: no spec or plan approval. For now the owner steers through the orchestrator: what they want changed goes to this chat, never a comment on the spec, which steers nothing until OpenWiz #1402. launch-fleet's one-time notice saying so is normal, not a hold. When a check refuses, re-cut the plan; never ask the user to approve it instead. Then run `first_fleet.py spec --spec <N> --repo <owner>/<name>`.
+Ask before writing the plan. On that yes, run `to-spec` with the confirmed grill as the install's first fleet: write the spec, run `to-tickets` for machine approval, and stop before launch with no video (to-spec skips its video for this fleet only; a later spec gets its video). A reset or change of this spec or plan, before or after the launch, gets a new machine approval and still no video. Without Node, skip the video as usual. After its own preview and yes, the fleet still starts. No spec or plan approval is asked. For now the owner steers through the orchestrator: what they want changed goes to this chat, never a comment on the spec, which steers nothing until OpenWiz #1402. launch-fleet's one-time notice saying so is normal, not a hold. When a check refuses, re-cut the plan; never ask the user to approve it instead. Then run `first_fleet.py spec --spec <N> --repo <owner>/<name>`; on success say **The spec and its video** with the spec link.
 
 Done when the machine plan approval is on the spec and `spec` saved it.
 
@@ -345,7 +351,7 @@ Done when this machine's session has run and stopped, `launch` reads back the Cl
 
 ### 9. Watch
 
-Run `first_fleet.py progress --spec <N> --openwiz <root>/current/openwiz` when the user asks or a moment may have happened, and say each moment's line once: **A pull request opened**, then **Reviewed**. On this machine it first says where this chat's session last stopped (after a carry-on, where that one stopped), with the session's own stop lines and onboarding's `launch --spec <N> --carry-on`, and whether the heartbeat is installed. A count is never a merge. When a pull request merges, run `first_fleet.py first-merge --pr <number>`: it reads the merge back from GitHub and prints **Merged** and the closing offer; say **Merged** first.
+Run `first_fleet.py progress --spec <N> --openwiz <root>/current/openwiz` when a milestone may have happened or the user asks. Give short linked updates as [teach.md](teach.md) says, including while building. Say each verified moment's line once: **A pull request opened**, then **Reviewed**. On this machine it first says where this chat's session last stopped (after a carry-on, where that one stopped), with the session's own stop lines and onboarding's `launch --spec <N> --carry-on`, and whether the heartbeat is installed. A count is never a merge. When a pull request merges, run `first_fleet.py first-merge --pr <number>`: it reads the merge back from GitHub and prints **Merged** and the closing offer; say **Merged** first.
 
 Next, before the closing offer, when the project's default branch has an `index.html` at its root or in `docs/` (the two folders GitHub Pages can publish from a branch), offer once, in plain words with the recommendation first: "I can put it online for free with GitHub Pages, so you get a link you can open on your phone. Shall I?" On the yes:
 
@@ -354,6 +360,8 @@ Next, before the closing offer, when the project's default branch has an `index.
 3. A private repository on a free GitHub plan can't use Pages: say that in one plain sentence, offer nothing that costs money, and end with the help line from [teach.md](teach.md).
 
 No yes, nothing changes. This is not a gate for the merge or the closing offer.
+
+After the first verified merge, when rented cloud machines run their helpers and a second tool would help, offer **Another AI tool** once before the closing offer. Wait for their answer before helping them connect one.
 
 Then say **The closing offer**. On the answer: stay as the project's orchestrator (launch-fleet), start a new project (this road again, with a new state file), or keep building (the grill again, for the next idea).
 

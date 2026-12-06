@@ -201,6 +201,12 @@ if path == 'graphql':
     if world.get('race_after_scan'):
         races('race_after_scan'); save()
     out(answer)
+if method == 'GET' and len(seg) == 3 and seg[0] == 'repos':
+    target = seg[1] + '/' + seg[2]
+    metadata = world.get('repo_metadata', {}).get(
+        target, {'full_name': target, 'private': False, 'visibility': 'public'})
+    if metadata == 'missing': fail(404, 'Not Found')
+    out(metadata)
 if seg[:3] == ['', 'repositories', '42']:
     seg = seg[3:]
 else:
@@ -2316,6 +2322,82 @@ class Paced(Tracker):
             (2, f'status.py: note {lost_id} posted; retry with --note {lost_id}: note {lost_id} was posted but not read back\n'),
         )
         self.assertEqual(len(self.pacer()['accounts']['shared']), 3)
+
+
+class PrivatePrVisibility(Tracker):
+    OTHER_REPO = 'example/other-repo'
+    OTHER_PR = f'https://github.com/{OTHER_REPO}/pull/86'
+
+    def write_cross_repo(self, ticket_metadata, pr_metadata, *extra):
+        self.world['repo_metadata'] = {REPO: ticket_metadata, self.OTHER_REPO: pr_metadata}
+        self.save()
+        return self.write('done', 'opened the pull request', '2030-01-02T03:00:00Z',
+                          '--pr', self.OTHER_PR, *extra)
+
+    def test_public_ticket_refuses_private_cross_repo_pr_without_writing(self):
+        r = self.write_cross_repo({'visibility': 'public', 'private': False},
+                                  {'visibility': 'private', 'private': True})
+        self.assertEqual(self.writes(), [])
+        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                         (2, '', 'status.py: refused: pr: links a private repository on a public ticket\n'))
+
+    def test_public_and_internal_tickets_refuse_nonpublic_links_on_create_and_edit(self):
+        for ticket_visibility, pr_visibility in (
+            ('internal', 'private'), ('internal', 'internal'), ('public', 'internal'),
+        ):
+            for extra in ((), ('--note', '104')):
+                with self.subTest(ticket=ticket_visibility, pr=pr_visibility, edit=bool(extra)):
+                    self.world['issues'][0]['comments'] = [comment(104, BOT, note())] if extra else []
+                    writes_before = self.writes()
+                    r = self.write_cross_repo(
+                        {'visibility': ticket_visibility, 'private': ticket_visibility == 'internal'},
+                        {'visibility': pr_visibility, 'private': True}, *extra)
+                    self.assertEqual(self.writes(), writes_before)
+                    self.assertEqual((r.returncode, r.stdout, r.stderr),
+                                     (2, '', 'status.py: refused: pr: links a non-public repository '
+                                      'on a public or internal ticket\n'))
+
+    def test_unreadable_or_inconsistent_visibility_refuses_create_and_edit(self):
+        public = {'visibility': 'public', 'private': False}
+        internal = {'visibility': 'internal', 'private': True}
+        private = {'visibility': 'private', 'private': True}
+        for bad in ('missing', None, {'private': True}, {'visibility': None, 'private': False},
+                    {'visibility': [], 'private': False}, {'visibility': 'unknown', 'private': False},
+                    {'visibility': 'public'}, {'visibility': 'public', 'private': 'false'},
+                    {'visibility': 'public', 'private': True},
+                    {'visibility': 'private', 'private': False},
+                    {'visibility': 'internal', 'private': False}):
+            for ticket, pr in ((bad, public), (public, bad), (internal, bad), (private, bad)):
+                for extra in ((), ('--note', '104')):
+                    with self.subTest(ticket=ticket, pr=pr, edit=bool(extra)):
+                        self.world['issues'][0]['comments'] = [comment(104, BOT, note())] if extra else []
+                        writes_before = self.writes()
+                        r = self.write_cross_repo(ticket, pr, *extra)
+                        self.assertEqual(self.writes(), writes_before)
+                        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                                         (1, '', 'status.py: pr: repository visibility could not be verified\n'))
+
+    def test_public_and_internal_tickets_allow_public_cross_repo_pr(self):
+        for visibility, private in (('public', False), ('internal', True)):
+            with self.subTest(visibility=visibility):
+                r = self.write_cross_repo({'visibility': visibility, 'private': private},
+                                          {'visibility': 'public', 'private': False})
+                self.assertEqual((r.returncode, r.stdout, r.stderr),
+                                 (0, '#12: builder done, status note 9001 posted\n', ''))
+
+    def test_private_ticket_allows_private_cross_repo_pr(self):
+        r = self.write_cross_repo({'visibility': 'private', 'private': True},
+                                  {'visibility': 'private', 'private': True})
+        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                         (0, '#12: builder done, status note 9001 posted\n', ''))
+
+    def test_same_repo_pr_skips_visibility_lookup(self):
+        self.world['repo_metadata'] = {REPO: 'missing'}
+        self.save()
+        r = self.write('done', 'opened the pull request', '2030-01-02T03:00:00Z',
+                       '--pr', f'https://github.com/{REPO.upper()}/pull/42')
+        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                         (0, '#12: builder done, status note 9001 posted\n', ''))
 
 
 if __name__ == '__main__':

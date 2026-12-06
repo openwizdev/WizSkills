@@ -139,10 +139,12 @@ class ContextTests(unittest.TestCase):
                    ('See docs/grills/synthetic-grill.md for details.', 'private grill path')]
         self.put('comment.md', '\n'.join(value for value, _ in planted))
         self.put('other.md', 'Plain text\n' + planted[0][0])
-        result = self.run_cli('check', 'comment.md', 'other.md')
+        private_filename = 'ClosedWiz/docs/grills/synthetic-input.md'
+        self.put(private_filename, planted[0][0])
+        result = self.run_cli('check', 'comment.md', 'other.md', private_filename)
         self.assertEqual(result.stdout.splitlines(), [
             *(f'comment.md:{i}: {kind}' for i, (_, kind) in enumerate(planted, 1)),
-            'other.md:2: thread id', f'check: refused ({len(planted) + 1})'])
+            'other.md:2: thread id', 'file 3:1: thread id', f'check: refused ({len(planted) + 2})'])
         self.assertEqual((result.returncode, result.stderr), (1, ''))
 
     def test_allows_synthetic_forms(self):

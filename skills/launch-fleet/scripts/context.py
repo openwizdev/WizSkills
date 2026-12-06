@@ -138,7 +138,7 @@ EXAMPLE_DOMAINS = {'example.com', 'example.org', 'example.net', 'example.invalid
 CLOSEDWIZ_URL = re.compile(r'''https?://github\.com/jparker2006/ClosedWiz/[^\s"'\x60<>)\]]+''', re.I)
 CLOSEDWIZ_POINTER = re.compile(
     r'https://github\.com/jparker2006/ClosedWiz/(?:issues|pull)/[1-9][0-9]*#issuecomment-[1-9][0-9]*')
-GRILL_PATH = re.compile(r'''(?<![A-Za-z0-9._/-])(?:\.{1,2}/)*(docs/grills/[^\s"'\x60<>()\[\]{}]*)''')
+GRILL_PATH = re.compile(r'''(?<![A-Za-z0-9._-])docs/grills/[^\s"'\x60<>()\[\]{}]*''')
 PROSE_PUNCTUATION = '.,;:!?'
 
 
@@ -154,8 +154,9 @@ def private_kinds(line):
         yield 'email address'
     if any(not CLOSEDWIZ_POINTER.fullmatch(url.rstrip(PROSE_PUNCTUATION)) for url in CLOSEDWIZ_URL.findall(line)):
         yield 'non-pointer ClosedWiz URL'
-    if any(path.rstrip(PROSE_PUNCTUATION) not in {'docs/grills/', 'docs/grills/README.md'}
-           for path in GRILL_PATH.findall(line)):
+    grill_paths = (path.rstrip(PROSE_PUNCTUATION) for path in GRILL_PATH.findall(line))
+    if any(path != 'docs/grills/' and path.partition('#')[0] != 'docs/grills/README.md'
+           for path in grill_paths):
         yield 'private grill path'
 
 

@@ -459,6 +459,45 @@ class Doctor(unittest.TestCase):
                 self.assertNotIn('CloudRoom', line)
                 self.assertIn('sign in to syn-harness on the prepared host', line)
 
+    def test_sign_in_advice_drops_unicode_line_breaks_in_harness_or_host(self):
+        self.s.observations['harness'] = 'harness_unauthenticated'
+        for brk in ('\x85', '\u2028', '\u2029', '\x7f', '\u200e'):
+            for field, value, expected in (
+                    ('harness', 'syn' + brk + 'harness', 'sign in to the chosen harness on this computer'),
+                    ('host', 'syn' + brk + 'host', 'sign in to syn-harness on the prepared host')):
+                with self.subTest(field=field, brk=hex(ord(brk))):
+                    self.s.project.update(host='local', harness='syn-harness', project=None, answer_thread=None)
+                    self.s.project[field] = value
+                    self.s.save()
+                    line = self.only(self.s.run())
+                    self.assertNotIn(brk, line)
+                    self.assertIn(expected, line)
+
+    def test_unavailable_harness_line_drops_unicode_line_breaks(self):
+        self.s.observations['harness'] = 'harness_unavailable'
+        for field in ('harness', 'model', 'effort'):
+            with self.subTest(field=field):
+                self.s.project.update(harness='syn-harness', model='syn-model', effort='high')
+                self.s.project[field] = 'syn\x85value'
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertNotIn('\x85', line)
+                self.assertTrue(line.startswith('4. Harness: the saved harness, model or effort is not offered '
+                                                '(harness_unavailable). Fix: '), line)
+
+    def test_prepare_preview_falls_back_on_control_characters(self):
+        for field, value in (('host', 'bad\nhost'), ('harness', 'syn\x85harness'), ('model', 'syn\u2028model')):
+            with self.subTest(field=field):
+                self.s.project.update(repository='synthetic-owner/other', operator='synthetic-owner',
+                                      service_issue=7, host='local', harness='syn-harness', model='syn-model',
+                                      effort='high', project=None, answer_thread=None)
+                self.s.project[field] = value
+                self.s.save()
+                lines = self.lines(self.s.run())
+                self.assertEqual(lines, ['2. GitHub App: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         '4. Harness: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         'Doctor: 2 problems.'])
+
     def test_driver_does_not_answer_version(self):
         write(self.s.driver, BAD_DRIVER, 0o755)
         self.assertEqual(self.only(self.s.run()),

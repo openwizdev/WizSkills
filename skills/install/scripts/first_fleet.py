@@ -102,6 +102,7 @@ OPTIONS = {
     'spec': ({'--state', '--spec', '--repo'}, set(), set()),
     'launch': ({'--state', '--spec'}, {'--yes', '--heartbeat', '--carry-on'}, {'--confirm'}),
     'progress': ({'--state', '--spec', '--openwiz'}, set(), set()),
+    'detail': ({'--state'}, set(), {'--level'}),
     'next': ({'--state'}, set(), {'--setup-state'}),
 }
 FAMILY = {'claude-code': 'claude', 'codex': 'gpt', 'antigravity': 'gemini'}
@@ -113,6 +114,7 @@ RECOMMENDED = {'claude': ('claude-code', 'claude-opus-5-5', 'medium'), 'gpt': ('
 WRITTEN_NAMES = {'claude-code': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity',
                  'claude-opus-5-5': 'Opus 5.5', 'claude-sonnet-5-5': 'Sonnet 5.5', 'gpt-6.2-sol': 'Sol 6.2'}
 STATES = ('ready', 'building', 'in_review', 'changes_requested', 'merged', 'held', 'blocked')
+DETAIL_LEVELS = ('results-first', 'under-the-hood')
 NOTHING = 'nothing started.'
 # setup.v1's current-evidence window and its codes that establish `verified`.
 CURRENT_MS = 60 * 60 * 1000
@@ -178,7 +180,8 @@ def parse(argv):
     if not argv or argv[0] not in OPTIONS:
         raise Exit(2, 'usage: first_fleet.py where|continue|decisions|create-repo|select|defaults|service-issue|mode|setting|grill|'
                       'choose|spec|launch|'
-                      'progress|first-merge|next ... (see its header)')
+                      'progress|first-merge|detail|next ... (see its header for other commands)\n'
+                      '       first_fleet.py detail --state FILE [--level LEVEL]')
     values, switches, optional = OPTIONS[argv[0]]
     got, rest = {}, argv[1:]
     while rest:
@@ -235,6 +238,8 @@ def parse(argv):
         program = got['--openwiz']
         if not os.path.isabs(program) or not os.path.isfile(program) or not os.access(program, os.X_OK):
             raise Exit(2, 'usage: --openwiz takes the installed program by absolute path')
+    if '--level' in got and got['--level'] not in DETAIL_LEVELS:
+        raise Exit(2, 'usage: --level takes results-first or under-the-hood')
     return argv[0], got
 
 
@@ -256,8 +261,15 @@ class State:
         self.value = self.read()
 
     def read(self):
+        return self.read_at(self.path)
+
+    @staticmethod
+    def read_at(path):
+        path = Path(path)
+        if not path.is_absolute():
+            raise Exit(2, 'usage: --state takes an absolute path')
         try:
-            info = os.lstat(self.path)
+            info = os.lstat(path)
         except FileNotFoundError:
             return {}
         except OSError:
@@ -265,13 +277,15 @@ class State:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise Exit(10, 'The onboarding state must be an owner-only regular file; ' + NOTHING)
         try:
-            value = strict(self.path.read_text(encoding='utf-8'))
+            value = strict(path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             raise Exit(10, 'The onboarding state is unreadable; ' + NOTHING)
         known = {'created', 'choices', 'repo', 'spec', 'launch', 'setup', 'host', 'setting', 'grill', 'merge', 'preview', 'mode',
-                 'defaults', 'service'}
+                 'defaults', 'service', 'detail'}
         if not isinstance(value, dict) or set(value) - known:
             raise Exit(10, 'The onboarding state has an unknown shape; ' + NOTHING)
+        if 'detail' in value and value['detail'] not in DETAIL_LEVELS:
+            raise Exit(10, 'The onboarding detail choice is unreadable; ' + NOTHING)
         return value
 
     def save(self):
@@ -1857,10 +1871,9 @@ def defaults(got):
             name, ' and the rows for the mode question that follows this block' if name == 'local' else ''), repo)]
     digest = hashlib.sha256(json.dumps({'repo': repo, 'login': login, 'host': host['agents'], 'record': record,
                                         'block': block, 'effects': effects}, sort_keys=True).encode()).hexdigest()
-    print('Recommended setup for %s; one yes accepts all of it:' % repo)
+    print('Recommended setup choices for %s:' % repo)
     print('\n'.join(block))
-    print('That yes covers these steps, each run from its own preview; anything a preview shows beyond its step is '
-          'asked first:')
+    print('These are the next setup steps. Ask for a fresh yes to each step before applying it:')
     print('\n'.join(effects))
     if not got.get('--yes'):
         print('Use this setup, or change any line?')
@@ -1874,8 +1887,7 @@ def defaults(got):
     state.value['defaults'] = record
     if not state.save():
         raise Exit(10, 'Could not save the setup; nothing recorded.')
-    print('Recorded this setup, as the user said yes to it. Next, on that same yes, run steps 1 to 4 in order; then '
-          'the permission mode (mode, this machine only) and step 5, setting.')
+    print('Recorded the setup choices. Next, describe the first unfinished setup step and ask before applying it.')
     return 0
 
 
@@ -2182,6 +2194,36 @@ def reviewer_of(found, choice, offered, driver):
     return reviewer, None
 
 
+def ensure_routing(directory, repo, existing):
+    folder = Path(directory) / 'fleet-routing'
+    needed = [(key, filename, field) for key, filename, field in (
+        ('LAUNCH_FLEET_STATE', 'threads.json', 'threads'),
+        ('LAUNCH_FLEET_LOOPS', 'loops.json', 'loops'),
+    ) if not existing.get(key)]
+    if not needed:
+        return {}
+    try:
+        folder.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(folder, 0o700)
+    except OSError:
+        raise Exit(10, 'Could not create the private routing files; ' + NOTHING)
+    env = {}
+    for key, filename, field in needed:
+        path = folder / filename
+        if not path.exists():
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                    json.dump({'repo': repo, field: {}}, handle)
+                    handle.write('\n')
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except OSError:
+                raise Exit(10, 'Could not create the private routing files; ' + NOTHING)
+        env[key] = str(path.resolve())
+    return env
+
+
 def repository(recorded):
     """The environment for every read and run, once the checkout is the recorded repository."""
     if not recorded:
@@ -2441,6 +2483,9 @@ def launch(got):
     if not choices or choices.get('agents') != host['agents']:
         raise Exit(5, 'The harness, model and effort are not chosen for where agents run yet (choose); ' + NOTHING)
     env = repository(state.value.get('repo'))
+    for key, value in ensure_routing(state.path.parent, state.value['repo'], env).items():
+        if not env.get(key):
+            env[key] = value
     agents_host = host['agents']
     driver = agents_host != 'cloud'
     local = agents_host == 'local'
@@ -2852,6 +2897,14 @@ def ticket_state(view):
     return 'ready'
 
 
+def progress_links(spec, states, repo):
+    base = 'https://github.com/%s/issues' % repo
+    print('Plan: %s/%d' % (base, spec))
+    for number, known in states:
+        if known in ('building', 'in_review', 'changes_requested'):
+            print('Activity: %s/%d' % (base, number))
+
+
 def github_progress(spec, env):
     try:
         _, members = spec_facts(spec, env)
@@ -2863,6 +2916,7 @@ def github_progress(spec, env):
     except (Exit, AssertionError, KeyError, TypeError, AttributeError):
         print('Progress for spec #%d is unreadable right now.' % spec)
         return 1
+    progress_links(spec, states, env['GH_REPO'])
     for number, known in states:
         print('#%d %s' % (number, known))
     found = [known for _, known in states]
@@ -2880,13 +2934,24 @@ def progress(spec, program, env):
         assert view['schema'] == 'openwiz.fleet.v1' and view['data']['view'] == 'fleet'
         assert view['data']['fleet']['spec'] == spec
         tickets, counts = view['data']['tickets'], view['data']['fleet']['progress']
+        assert isinstance(tickets, list)
+        states = []
+        for ticket in tickets:
+            number, state = ticket['number'], ticket['state']
+            assert type(number) is int and number > 0 and isinstance(state, dict)
+            known = state.get('known')
+            states.append((number, known if known in STATES else 'unknown'))
+        assert len({n for n, _ in states}) == len(states)
+        known = counts.get('known') if isinstance(counts, dict) else None
+        if isinstance(known, dict):
+            assert all(type(known[s]) is int and known[s] >= 0 for s in ('tickets',) + STATES + ('unknown',)
+                       if s in known)
     except (AssertionError, UnicodeDecodeError, ValueError, KeyError, TypeError):
         print('Progress for spec #%d is unreadable right now.' % spec)
         return 1
-    for ticket in tickets:
-        known = ticket['state'].get('known') if isinstance(ticket.get('state'), dict) else None
-        print('#%d %s' % (ticket['number'], known if known in STATES else 'unknown'))
-    known = counts.get('known') if isinstance(counts, dict) else None
+    progress_links(spec, states, env['GH_REPO'])
+    for number, state in states:
+        print('#%d %s' % (number, state))
     if isinstance(known, dict):
         parts = ['%d %s' % (known[s], s.replace('_', ' ')) for s in STATES + ('unknown',) if known.get(s)]
         print('%d tickets: %s' % (known.get('tickets', 0), ', '.join(parts) or 'none yet'))
@@ -2903,6 +2968,7 @@ def first_merge(got):
     if not spec or launched.get('spec') != spec or launched.get('state') != 'started':
         raise Exit(5, "This onboarding's fleet has not started; there is no first merge to read.")
     env = repository(state.value.get('repo'))
+    repo = env['GH_REPO']
     pull = gh_json(['pr', 'view', got['--pr'], '--repo', state.value['repo'], '--json',
                     'number,url,title,state,mergedAt,closingIssuesReferences'], env, 'the pull request')
     try:
@@ -2911,8 +2977,10 @@ def first_merge(got):
                    issue['number']) for issue in pull['closingIssuesReferences']}
         assert all(type(n) is int and isinstance(r, str) for r, n in closes) and type(pull['number']) is int
         assert pull['number'] == int(got['--pr']) and isinstance(pull['url'], str) and isinstance(pull['title'], str)
+        assert pull['url'].lower() == 'https://github.com/%s/pull/%d' % (repo.lower(), pull['number'])
         assert pull['state'] in ('OPEN', 'MERGED', 'CLOSED') and (pull['mergedAt'] is None or isinstance(pull['mergedAt'], str))
-        merged = pull['state'] == 'MERGED' and isinstance(pull['mergedAt'], str)
+        merged = pull['state'] == 'MERGED'
+        assert not merged or bool(pull['mergedAt'])
     except (KeyError, TypeError, AssertionError):
         raise Exit(1, 'The pull request did not read back completely; no merge counted.')
     if not merged:
@@ -2920,10 +2988,15 @@ def first_merge(got):
     _, members = spec_facts(spec, env)
     if not closes & {(state.value['repo'].lower(), n) for n in members}:
         raise Exit(5, "%s closes no ticket of spec #%d, so it is not this fleet's merge." % (pull['url'], spec))
-    state.value['merge'] = pull['url']
-    if not state.save():
-        raise Exit(10, 'Could not save the first merge.')
-    repo = state.value['repo']
+    saved = state.value.get('merge')
+    if saved and not isinstance(saved, str):
+        raise Exit(10, 'The saved merge is unreadable; no merge recorded.')
+    if saved and saved.lower() != pull['url'].lower():
+        raise Exit(5, "The fleet's first verified merge is already recorded: %s" % saved)
+    if not saved:
+        state.value['merge'] = pull['url']
+        if not state.save():
+            raise Exit(10, 'Could not save the first merge.')
     print(teach('Merged', (pull['url'], ' '.join(pull['title'].split()), repo)))
     print(teach('The closing offer', (repo.split('/')[1],)))
     return 0
@@ -3031,11 +3104,7 @@ def prepared(folder):
 
 def resume(got):
     """The first unfinished first-fleet step, from the saved state alone."""
-    state = State.__new__(State)  # read only: no lock, nothing opened for writing
-    state.path = Path(got['--state'])
-    if not state.path.is_absolute():
-        raise Exit(2, 'usage: --state takes an absolute path')
-    value = state.read()
+    value = State.read_at(got['--state'])
     created, launched = value.get('created') or {}, value.get('launch') or {}
     demo = created.get('repo') if created.get('state') != 'absent' else None  # an absent create made nothing
     repo, spec = value.get('repo') or demo, value.get('spec')
@@ -3062,8 +3131,8 @@ def resume(got):
     elif not value.get('setup') and value.get('defaults') and not folder:
         step = ('connect', "Run next again with --setup-state <state>: it reads which of the block's steps setup "
                 'has applied.')
-    elif not value.get('setup') and value.get('defaults') and connect_pending(folder, value)[0]:
-        step = ('connect', connect_step(connect_pending(folder, value)[0], value))
+    elif not value.get('setup') and value.get('defaults') and (pending := connect_pending(folder, value)[0]):
+        step = ('connect', 'Preview this setup step and ask for a fresh yes. ' + connect_step(pending, value))
     elif not value.get('setup') and value.get('defaults') and host['agents'] == 'local' and not value.get('mode'):
         step = ('mode', 'Run mode, explain each permission mode as it prints, pick none for the owner, then run '
                 'mode --mode <their pick>.')
@@ -3073,12 +3142,9 @@ def resume(got):
     elif not value.get('setup') and value.get('defaults'):
         step = ('connect', 'The user merges the one setup pull request (%s); then run setup.py check, then continue.'
                 % setting_.get('pull', 'setting names it'))
-    elif not value.get('setup') and host['agents'] != 'cloud':
-        step = ('connect', 'Show the recommended setup with defaults and take one yes. Prepare %s with setup.py '
-                'prepare --host %s and omit CloudRoom IDs. Run setup.py check, then continue.' % (repo, host['agents']))
     elif not value.get('setup'):
-        step = ('connect', '%sShow the recommended setup with defaults and take one yes. Connect %s with the '
-                'installed tools, then run continue.' % ('Setup already prepared it; ' if candidate == repo else '', repo))
+        step = ('connect', 'Show the recommended setup choices, then get a separate yes before each unfinished '
+                'step in Connect. Run setup.py check, then run continue.')
     elif spec and launched.get('spec') == spec and launched.get('state') in ('authorized', 'pending', 'uncertain') \
             and host['agents'] != 'cloud':
         step = ('launch', 'Run launch --spec %d to read back the heartbeat status and follow the handoff it prints.'
@@ -3110,14 +3176,30 @@ def resume(got):
     elif setting_.get('state') not in ('opened', 'merged'):
         step = ('setting', 'Run setting%s.' % (' again: its pull request is uncertain' if setting_ else ''))
     elif not spec:
-        step = ('plan', 'Run to-spec, which runs to-tickets; no plan approval is asked. Then run spec --spec <N> '
-                '--repo %s.' % repo)
+        step = ('plan', 'Ask before writing the plan, then run to-spec and its machine checks. Then run spec '
+                '--spec <N> --repo %s. Pause before launch.' % repo)
     else:
         step = ('launch', 'Preview with launch --spec %d and ask for a yes to exactly that.' % spec)
     print('Next: %s.' % step[0])
     if repo:
         print('Repository: %s.' % repo)
     print(step[1])
+    if 'detail' in value:
+        print('Detail: %s.' % value['detail'])
+    return 0
+
+
+def detail(got):
+    if '--level' not in got:
+        value = State.read_at(got['--state'])
+    else:
+        state = State(got['--state'])
+        value = state.value
+        if value.get('detail') != got['--level']:
+            value['detail'] = got['--level']
+            if not state.save():
+                raise Exit(10, 'Could not save the detail choice.')
+    print('Detail: %s.' % value.get('detail', 'not chosen'))
     return 0
 
 
@@ -3152,6 +3234,8 @@ def main(argv):
             return record_spec(got)
         if command == 'launch':
             return launch(got)
+        if command == 'detail':
+            return detail(got)
         if command == 'next':
             return resume(got)
         return watch(got)

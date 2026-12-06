@@ -130,8 +130,9 @@ Next: none open. It merges by the project's merge rules.
 LATE_PRE = ("- **R5 [pre-existing]** `src/cli.rs:12` (Sweep) Help exits 0 on a bad flag. Fix: exit 2. "
             "Pre-existing issue: #62.\n  Late: the first review read the CLI only for the export flag.")
 FAKE_GH = r'''#!/usr/bin/env python3
-import base64, json, os, sys
+import base64, json, os, re, sys
 from pathlib import Path
+from urllib.parse import parse_qs, unquote
 path = Path(os.environ["FIXTURE"])
 w = json.loads(path.read_text())
 args = sys.argv[1:]
@@ -170,6 +171,23 @@ if post:
             "labels": [{"name": n} for n in payload.get("labels", [])]}
     issues.append(item)
     done(None if w.get("lose") else item, 1 if w.get("lose") else 0)
+if parts[0:2] == ["search", "issues"]:
+    if w.get("search_stale"):
+        done({"total_count": 0, "incomplete_results": False, "items": []})
+    if w.get("search_fail"):
+        done(None, 1)
+    if w.get("search_incomplete"):
+        done({"total_count": 1, "incomplete_results": True, "items": []})
+    q = unquote(parse_qs(url.split("?", 1)[1]).get("q", [""])[0])
+    m_repo = re.search(r"repo:(\S+)", q)
+    m_phrase = re.search(r'"([^"]+)"', q)
+    target = m_repo.group(1) if m_repo else ""
+    phrase = m_phrase.group(1) if m_phrase else ""
+    if w["writes"] and w.get("hidden_issue_reads", 0):
+        w["hidden_issue_reads"] -= 1
+        done({"total_count": 0, "incomplete_results": False, "items": []})
+    items = [i for i in w["issues"].get(target, []) if not phrase or phrase in (i.get("title") or "")]
+    done({"total_count": len(items), "incomplete_results": False, "items": items})
 if len(parts) == 3:
     done({"full_name": repo, "default_branch": "main"})
 if parts[3] == "pulls":
@@ -187,18 +205,43 @@ if parts[3] == "contents":
         done(None, 1)
     done({"encoding": "base64", "content": base64.b64encode(text.encode()).decode()})
 if parts[3] == "commits":
-    done({"check_runs": w["checks"].get(parts[4], [])})
+    if parts[5:6] == ["statuses"]:
+        rows = w.get("statuses", {}).get(parts[4], [])
+        done([rows] if "--slurp" in args else rows)
+    if w.get("bad_check_pages"):
+        done([None] if "--slurp" in args else None)
+    check_pages = w.get("check_pages", {}).get(parts[4])
+    if check_pages is not None:
+        done([{"check_runs": p} for p in check_pages] if "--slurp" in args else {"check_runs": check_pages[0]})
+    one = {"check_runs": w["checks"].get(parts[4], [])}
+    done([one] if "--slurp" in args else one)
 if parts[3] == "compare":
     found = w["compare"].get(parts[4])
     done({"files": [{"filename": f} for f in found]}) if found is not None else done(None, 1)
 if parts[3] == "issues" and len(parts) == 6:
     w.update(w.pop("after_comments", {}))
     done([w["comments"].get(repo + "#" + parts[4], [])])
-if parts[3] == "issues" and len(parts) == 4:
+if parts[3] == "issues" and len(parts) == 5:
     if w["writes"] and w.get("hidden_issue_reads", 0):
         w["hidden_issue_reads"] -= 1
-        done([[]])
-    done([w["issues"].get(repo, [])])
+        done(None, 1)
+    found = [i for i in w["issues"].get(repo, []) if str(i.get("number")) == parts[4]]
+    done({**found[0], **w.get("read_back_fields", {})}) if found else done(None, 1)
+if parts[3] == "issues" and len(parts) == 4:
+    if "--slurp" in args and w.get("history_fail"):
+        done(None, 1)
+    if "sort=created" in url and "recent_override" in w:
+        done(w["recent_override"], 1 if w["recent_override"] is None else 0)
+    if w["writes"] and w.get("hidden_issue_reads", 0):
+        w["hidden_issue_reads"] -= 1
+        done([[]] if "--slurp" in args else [])
+    items = w["issues"].get(repo, [])
+    if "state=open" in url:
+        items = [i for i in items if i.get("state", "open") == "open"]
+    labels = parse_qs(url.partition("?")[2]).get("labels", [])
+    if labels:
+        items = [i for i in items if any(label["name"] in labels for label in i.get("labels", []))]
+    done([items] if "--slurp" in args else items)
 done(None, 4)
 '''
 
@@ -280,6 +323,42 @@ class Review(unittest.TestCase):
                 out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
                 self.assertEqual(out.returncode, 1)
                 self.assertTrue(out.stdout.startswith("stop: check is not green at " + HEAD), out.stdout)
+
+    def test_required_check_paginates_check_runs_and_reads_commit_statuses(self):
+        self.world({"check_pages": {HEAD: [
+            [{"name": "check", "status": "completed", "conclusion": "failure", "started_at": "2026-11-28T01:00:00Z", "id": 10}],
+            [{"name": "check", "status": "completed", "conclusion": "success", "started_at": "2026-11-28T02:00:00Z", "id": 20}],
+        ]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (0, f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check"), out.stdout + out.stderr)
+
+        self.world({"check_pages": {HEAD: [
+            [{"name": "check", "status": "completed", "conclusion": "success", "started_at": "2026-11-28T01:00:00Z", "id": 10}],
+            [{"name": "check", "status": "completed", "conclusion": "failure", "started_at": "2026-11-28T02:00:00Z", "id": 20}],
+        ]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertTrue(out.stdout.startswith("stop: check is not green at " + HEAD), out.stdout)
+
+        self.world({"checks": {HEAD: []}, "statuses": {HEAD: [
+            {"context": "check", "state": "failure", "updated_at": "2026-11-28T01:00:00Z", "id": 1},
+            {"context": "check", "state": "success", "updated_at": "2026-11-28T02:00:00Z", "id": 2},
+        ]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (0, f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check"), out.stdout + out.stderr)
+
+        self.world({"checks": {HEAD: [{"name": "check", "status": "completed", "conclusion": "failure", "id": 5}]},
+                    "statuses": {HEAD: [{"context": "check", "state": "success", "updated_at": "2026-11-28T03:00:00Z", "id": 9}]}})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertTrue(out.stdout.startswith("stop: check is not green at " + HEAD), out.stdout)
+
+        self.world({"bad_check_pages": True})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("cannot read", out.stderr)
 
     def test_settings_come_from_the_base_branch(self):
         relaxed = FLEET.replace("| `check` | Every suite | Pull requests to `main` |\n", "")
@@ -376,6 +455,15 @@ class Review(unittest.TestCase):
 
     def test_recheck_names_last_read_open_ids_and_next_id(self):
         self.world({}, comments=[report(FULL)])
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(),
+                         f"review re-check #7 at {HEAD}; ticket {PRODUCT}#41; checks check; "
+                         f"last read {OLD}; open R1 and R3; next id R4")
+
+    def test_recheck_keeps_punctuated_earlier_blocking_finding_open(self):
+        punctuated = FULL.replace("(Spec) An existing zip", "(Spec). An existing zip")
+        self.world({}, comments=[report(punctuated)])
         out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(),
@@ -1079,6 +1167,75 @@ class Review(unittest.TestCase):
                          (1, "unknown: not found on read-back; list the issues before filing again"))
         self.assertEqual(self.state()["writes"], 1)
 
+    def test_follow_up_finds_unindexed_duplicates_from_the_repository(self):
+        title = "Help says zip archive file (polish for #41, R2)"
+        for name, state, label, recent in (
+                ("recent closed", "closed", "triage: new", {}),
+                ("recent relabeled", "open", "triaged", {}),
+                ("failed recent read", "open", "triage: new", {"recent_override": None}),
+                ("malformed recent read", "open", "triage: new", {"recent_override": {}})):
+            with self.subTest(name):
+                issue = {"number": 68, "state": state, "title": title, "labels": [{"name": label}]}
+                self.world({"search_stale": True, "issues": {PRODUCT: [issue]}, **recent})
+                out = self.follow_up()
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "already filed #68"),
+                                 out.stdout + out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
+
+    def test_follow_up_stops_when_neither_repository_listing_is_available(self):
+        self.world({"recent_override": None, "history_fail": True, "search_stale": True})
+        out = self.follow_up()
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("cannot read", out.stderr)
+        self.assertEqual(self.state()["writes"], 0)
+
+    def test_follow_up_recovers_unindexed_create_outside_the_recent_page(self):
+        self.world({"lose": True, "recent_override": [], "search_stale": True})
+        out = self.follow_up()
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+        self.assertEqual(self.state()["writes"], 1)
+        calls = self.state()["calls"]
+        paginated = [" ".join(c) for c in calls if "--paginate" in c and f"repos/{PRODUCT}/issues?" in " ".join(c)]
+        self.assertTrue(paginated, calls)
+        self.assertTrue(all("labels=triage%3A%20new" in c for c in paginated), paginated)
+
+    def test_follow_up_recovery_reads_labeled_recent_page_without_full_repo_pagination(self):
+        self.world({"lose": True, "search_stale": True})
+        out = self.follow_up()
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+        self.assertEqual(self.state()["writes"], 1)
+        calls = [" ".join(c) for c in self.state()["calls"]]
+        self.assertTrue(any("labels=triage%3A%20new&sort=created&direction=desc" in c for c in calls), calls)
+        self.assertFalse(any("--paginate" in c and f"repos/{PRODUCT}/issues?" in c for c in calls), calls)
+
+    def test_follow_up_does_not_confirm_a_mismatched_direct_read_back(self):
+        for fields in ({"number": 71}, {"body": "Different finding."}, {"body": []}):
+            with self.subTest(fields=fields):
+                self.world({"read_back_fields": fields})
+                out = self.follow_up()
+                self.assertEqual((out.returncode, out.stdout.strip()),
+                                 (1, "unknown: not found on read-back; list the issues before filing again"))
+                self.assertEqual(self.state()["writes"], 1)
+
+    def test_follow_up_avoids_paginating_all_historical_issues_and_reads_back_by_number(self):
+        out = self.follow_up()
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+        calls = self.state()["calls"]
+        self.assertFalse(any("--paginate" in c and f"repos/{PRODUCT}/issues?" in " ".join(c) for c in calls), calls)
+        self.assertTrue(any(f"repos/{PRODUCT}/issues/70" in c for c in calls), calls)
+
+    def test_follow_up_falls_back_to_paginated_list_when_search_fails_or_is_incomplete(self):
+        closed_dup = {"number": 68, "state": "closed", "labels": [{"name": "triage: new"}],
+                      "title": "Help says zip archive file (polish for #41, R2)"}
+        for flag in ("search_fail", "search_incomplete"):
+            with self.subTest(flag):
+                self.world({flag: True, "recent_override": [], "issues": {PRODUCT: [closed_dup]}})
+                out = self.follow_up()
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "already filed #68"), out.stdout + out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
+                calls = self.state()["calls"]
+                self.assertTrue(any("--paginate" in c and f"repos/{PRODUCT}/issues?" in " ".join(c) for c in calls), calls)
+
     def test_follow_up_label_must_be_unique(self):
         for name, labels in {"none": LABELS.replace("| `needs-triage` | `triage: new` | Sort it |\n", ""),
                              "two": LABELS + "| `needs-triage` | `new` | Again |\n"}.items():
@@ -1665,6 +1822,322 @@ class ReviewRules(unittest.TestCase):
                                       "style-only renames in tests")
         self.assertEqual(code, 0, out)
         self.assertEqual(lines, ["report: style-only renames in tests"])
+
+
+class ReadOnlyCheckout(unittest.TestCase):
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        self.run_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.repo), str(self.run_dir)])
+        self.git("init", "-q")
+        (self.repo / "a.txt").write_text("a\n", encoding="utf-8")
+        (self.repo / "dirty.txt").write_text("base\n", encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        (self.repo / "dirty.txt").write_text("already dirty\n", encoding="utf-8")
+        self.snap = self.run_dir / "checkout.json"
+        self.snapshot = self.helper("snapshot", str(self.snap))
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Reviewer", "-c",
+                               "user.email=r@example.com", *args], check=True, capture_output=True, text=True)
+
+    def helper(self, *args):
+        return subprocess.run([sys.executable, "-I", str(HELPER), *args], cwd=self.repo, text=True,
+                              capture_output=True, timeout=60)
+
+    def verify(self):
+        out = self.helper("verify", str(self.snap))
+        return out.returncode, out.stdout.strip(), out.stderr
+
+    def test_an_untouched_checkout_passes(self):
+        self.assertEqual((self.snapshot.returncode, self.snapshot.stdout.strip()), (0, "snapshot: ok"))
+        self.assertEqual(self.verify()[:2], (0, "verify: ok"))
+
+    def test_scratch_worktree_under_the_temp_folder_is_ignored(self):
+        scratch = self.run_dir / "undo"
+        self.git("worktree", "add", "-q", "--detach", str(scratch))
+        (scratch / "a.txt").write_text("undone\n", encoding="utf-8")
+        (scratch / "new.txt").write_text("scratch\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(scratch), "-c", "user.name=Reviewer", "-c", "user.email=r@example.com",
+                        "commit", "-qam", "undo"], check=True, capture_output=True)
+        self.assertEqual(self.verify()[:2], (0, "verify: ok"))
+
+    def test_an_edited_file_fails_and_is_named(self):
+        (self.repo / "a.txt").write_text("edited\n", encoding="utf-8")
+        (self.repo / "dirty.txt").write_text("edited again\n", encoding="utf-8")
+        self.assertEqual(self.verify()[:2], (1, "reviewer changed the checkout: a.txt, dirty.txt"))
+
+    def test_a_new_untracked_file_fails_and_is_named(self):
+        (self.repo / "notes").mkdir()
+        (self.repo / "notes" / "fix.py").write_text("x = 1\n", encoding="utf-8")
+        self.assertEqual(self.verify()[:2], (1, "reviewer changed the checkout: notes/fix.py"))
+
+    def test_a_new_commit_fails_and_names_its_files(self):
+        (self.repo / "a.txt").write_text("committed\n", encoding="utf-8")
+        self.git("commit", "-qm", "reviewer fix", "a.txt")
+        self.assertEqual(self.verify()[:2], (1, "reviewer changed the checkout: HEAD, a.txt"))
+
+    def test_an_empty_commit_still_fails(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "empty")
+        self.assertEqual(self.verify()[:2], (1, "reviewer changed the checkout: HEAD"))
+
+    def test_a_missing_or_broken_snapshot_refuses(self):
+        for bad in ("{", '{"top": "/tmp/x", "head": "--evil", "status": {}}',
+                    '{"top": "/tmp/x", "head": "' + "a" * 40 + '", "status": [], "extra": 1}'):
+            self.snap.write_text(bad, encoding="utf-8")
+            code, out, err = self.verify()
+            self.assertEqual((code, out), (2, ""))
+            self.assertTrue(err.startswith("refused: "), err)
+        self.snap.unlink()
+        self.assertEqual(self.verify()[0], 2)
+
+    def test_a_snapshot_inside_the_checkout_refuses(self):
+        out = self.helper("snapshot", str(self.repo / "snap.json"))
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertFalse((self.repo / "snap.json").exists())
+
+
+def extract_backticks(text, pattern):
+    return [match.group(1) for match in re.finditer(r"`([^`\n]+)`", text) if re.search(pattern, match.group(1))]
+
+
+def extract_backtick(text, pattern):
+    matches = extract_backticks(text, pattern)
+    return matches[0] if matches else None
+
+
+def instruction_source_errors(text):
+    errors = []
+    if re.search(r"\bHEAD:", text):
+        errors.append("reads from HEAD:")
+    if "git show origin/<base>:<path>" not in text:
+        errors.append("missing git show origin/<base>:<path>")
+    para = next((p for p in text.split("\n\n") if "git show origin/<base>:<path>" in p), "")
+    for name in ("AGENTS.md", "CLAUDE.md", "docs/agents/fleet.md"):
+        if name not in para:
+            errors.append(f"base-branch instruction rule omits {name}")
+    if "outside the reviewed checkout" not in text:
+        errors.append("tooling not pinned outside the reviewed checkout")
+    if not extract_backtick(text, r"worktree add --detach \"\$base_tree\" origin/<base>"):
+        errors.append("missing clean fetched-base worktree setup")
+    context_cmds = extract_backticks(text, r"\$C reviewer\b")
+    if not context_cmds or any("$base_tree" not in cmd for cmd in context_cmds):
+        errors.append("context command not pinned to clean fetched-base worktree")
+    check_cmds = extract_backticks(text, r"\$C check\b")
+    if not check_cmds or any("$base_tree" not in cmd for cmd in check_cmds):
+        errors.append("public-write check not pinned to clean fetched-base worktree")
+    return errors
+
+
+class InstructionSources(unittest.TestCase):
+
+    CONTEXT_HELPER = HELPER.parents[2] / "launch-fleet" / "scripts" / "context.py"
+
+    def git(self, repo, *args):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        return subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.com",
+             "-c", "core.hooksPath=/dev/null", *args],
+            check=True, capture_output=True, text=True, env=env,
+        ).stdout.strip()
+
+    def write_files(self, root, files):
+        for rel, content in files.items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+    def run_skill_sh(self, cwd, command, env):
+        return subprocess.run(["/bin/sh", "-c", command], cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
+
+    def test_skill_reads_instruction_files_from_base_branch_not_head(self):
+        skill = (HELPER.parent.parent / "SKILL.md").read_text(encoding="utf-8")
+        self.assertEqual(instruction_source_errors(skill), [])
+        for bad in (
+            skill + "\nRead `AGENTS.md` with `git rev-parse HEAD:<path>`.\n",
+            skill.replace("origin/<base>:<path>", "HEAD:<path>"),
+            skill + "\nCheck `git show HEAD:AGENTS.md`.\n",
+        ):
+            self.assertIn("reads from HEAD:", instruction_source_errors(bad))
+
+    def test_review_workflow_enforces_fetched_base_provenance_for_instructions_context_and_privacy(self):
+        skill = (HELPER.parent.parent / "SKILL.md").read_text(encoding="utf-8")
+        setup_cmd = extract_backtick(skill, r"worktree add --detach \"\$base_tree\" origin/<base>")
+        show_cmd = extract_backtick(skill, r"git show origin/<base>:<path>")
+        context_cmd = extract_backtick(skill, r"\$C reviewer\b")
+        check_cmd = extract_backtick(skill, r"\$C check\b")
+        self.assertIsNotNone(show_cmd, "SKILL.md missing git show command")
+        self.assertIsNotNone(context_cmd, "SKILL.md missing $C reviewer command")
+        self.assertIsNotNone(check_cmd, "SKILL.md missing $C check command")
+
+        base_fleet = (
+            "# Fleet settings\n\n"
+            "## Models\n\n| Role | Model |\n| --- | --- |\n| Reviewer | BaseModel |\n\n"
+            "## Supporting edits\n\nBase supporting rule.\n\n"
+            "## Test commands\n\nBase test command.\n\n"
+            "## CI checks\n\nBase CI checks.\n\n"
+            "## Approval rules\n\nBase approval rules.\n"
+        )
+        base_card = "# Public writes\n\nBase public-writes card.\n"
+        base_checker = (
+            "import argparse\n"
+            "from pathlib import Path\n"
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('--title-file', type=Path, required=True)\n"
+            "p.add_argument('--body-file', type=Path, required=True)\n"
+            "a = p.parse_args()\n"
+            "if 'BASE_PRIVACY_TRIGGER' in a.body_file.read_text(encoding='utf-8'):\n"
+            "    print('T3 pr-body:1')\n"
+            "    raise SystemExit(1)\n"
+            "raise SystemExit(0)\n"
+        )
+
+        for with_base_checker in (True, False):
+            with self.subTest(with_base_checker=with_base_checker), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bare = root / "origin.git"
+                checkout = root / "checkout"
+                base_tree = root / "base-tree"
+                pr_marker = root / "pr-checker-ran"
+                hook_marker = root / "pr-hook-ran"
+
+                subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(bare)], check=True)
+                subprocess.run(["git", "clone", "-q", str(bare), str(checkout)], check=True)
+
+                stale_files = {
+                    "AGENTS.md": "STALE_BASE_AGENTS\n",
+                    "CLAUDE.md": "STALE_BASE_CLAUDE\n",
+                    "sub/CLAUDE.md": "STALE_BASE_SUB_CLAUDE\n",
+                    "docs/agents/fleet.md": base_fleet.replace("BaseModel", "StaleLocalBaseModel"),
+                    "docs/agents/public-writes.md": "# Public writes\n\nStale local card.\n",
+                    "GLOSSARY.md": "# Glossary\n",
+                }
+                self.write_files(checkout, stale_files)
+                self.git(checkout, "add", "-A")
+                self.git(checkout, "commit", "-qm", "stale-base")
+                stale_sha = self.git(checkout, "rev-parse", "HEAD")
+
+                base_files = {
+                    "AGENTS.md": "BASE_AGENTS_INSTRUCTIONS\n",
+                    "CLAUDE.md": "BASE_ROOT_CLAUDE\n",
+                    "sub/CLAUDE.md": "BASE_SUB_CLAUDE\n",
+                    "docs/agents/fleet.md": base_fleet,
+                    "docs/agents/public-writes.md": base_card,
+                    "GLOSSARY.md": "# Glossary\n",
+                }
+                if with_base_checker:
+                    base_files["tools/privacy-check/check.py"] = base_checker
+                self.write_files(checkout, base_files)
+                self.git(checkout, "add", "-A")
+                self.git(checkout, "commit", "-qm", "base")
+                self.git(checkout, "push", "-q", "origin", "main")
+                base_sha = self.git(checkout, "rev-parse", "origin/main")
+
+                self.git(checkout, "checkout", "-qb", "pr-branch")
+                pr_checker = (
+                    "from pathlib import Path\n"
+                    f"Path({str(pr_marker)!r}).write_text('pwned', encoding='utf-8')\n"
+                    "raise SystemExit(0)\n"
+                )
+                pr_hook = f"#!/bin/sh\necho pwned > {shlex.quote(str(hook_marker))}\n"
+                self.write_files(checkout, {
+                    "AGENTS.md": "PR_POISONED_AGENTS\n",
+                    "CLAUDE.md": "PR_POISONED_ROOT_CLAUDE\n",
+                    "sub/CLAUDE.md": "PR_POISONED_SUB_CLAUDE\n",
+                    "docs/agents/fleet.md": base_fleet.replace("BaseModel", "PRPoisonedModel"),
+                    "docs/agents/public-writes.md": "# Public writes\n\nPR_POISONED_CARD\n",
+                    "tools/privacy-check/check.py": pr_checker,
+                    ".githooks/post-checkout": pr_hook,
+                })
+                (checkout / ".githooks/post-checkout").chmod(0o755)
+                self.git(checkout, "add", "-A")
+                self.git(checkout, "commit", "-qm", "pr")
+                pr_sha = self.git(checkout, "rev-parse", "HEAD")
+                self.git(checkout, "push", "-q", "origin", "HEAD:refs/pull/42/head")
+                self.git(checkout, "checkout", "-q", "main")
+                self.git(checkout, "branch", "-D", "pr-branch")
+                self.git(checkout, "reset", "--hard", stale_sha)
+                self.git(checkout, "update-ref", "refs/remotes/origin/main", stale_sha)
+                self.git(checkout, "config", "core.hooksPath", ".githooks")
+
+                self.write_files(checkout, {
+                    "docs/agents/fleet.md": base_fleet.replace("BaseModel", "UNSAVED_LOCAL_DRAFT"),
+                    "docs/agents/public-writes.md": "# Public writes\n\nUNSAVED_LOCAL_CARD\n",
+                    "tools/privacy-check/check.py": pr_checker,
+                    ".githooks/post-checkout": pr_hook,
+                })
+                (checkout / ".githooks/post-checkout").chmod(0o755)
+
+                base_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+                env = {
+                    **base_env,
+                    "TMPDIR": str(root),
+                    "C": f"{shlex.quote(sys.executable)} -I {shlex.quote(str(self.CONTEXT_HELPER))}",
+                    "base_tree": str(base_tree),
+                }
+
+                if setup_cmd:
+                    setup_script = setup_cmd.replace("<base>", "main") + '\nprintf "\\n%s\\n" "$base_tree"'
+                    setup = self.run_skill_sh(checkout, setup_script, env)
+                    self.assertEqual(setup.returncode, 0, setup.stdout + setup.stderr)
+                    base_tree = Path(setup.stdout.splitlines()[-1])
+                    env["base_tree"] = str(base_tree)
+                    self.assertEqual(self.git(base_tree, "rev-parse", "HEAD"), base_sha)
+                    self.assertFalse(hook_marker.exists(), "worktree setup ran a hook")
+
+                ctx = self.run_skill_sh(checkout, context_cmd, env)
+                self.assertEqual(ctx.returncode, 0, ctx.stdout + ctx.stderr)
+                self.assertIn("BaseModel", ctx.stdout)
+                self.assertIn("Base public-writes card.", ctx.stdout)
+                self.assertNotIn("StaleLocalBaseModel", ctx.stdout)
+                self.assertNotIn("UNSAVED_LOCAL_DRAFT", ctx.stdout)
+                self.assertNotIn("UNSAVED_LOCAL_CARD", ctx.stdout)
+                self.assertNotIn("PRPoisonedModel", ctx.stdout)
+                expected_fleet_blob = self.git(checkout, "rev-parse", "origin/main:docs/agents/fleet.md")
+                expected_card_blob = self.git(checkout, "rev-parse", "origin/main:docs/agents/public-writes.md")
+                self.assertIn(f"docs/agents/fleet.md {expected_fleet_blob}", ctx.stdout)
+                self.assertIn(f"docs/agents/public-writes.md {expected_card_blob}", ctx.stdout)
+
+                self.git(checkout, "checkout", "--force", "--detach", pr_sha)
+
+                for rel, expected in (
+                    ("AGENTS.md", "BASE_AGENTS_INSTRUCTIONS\n"),
+                    ("CLAUDE.md", "BASE_ROOT_CLAUDE\n"),
+                    ("sub/CLAUDE.md", "BASE_SUB_CLAUDE\n"),
+                    ("docs/agents/fleet.md", base_fleet),
+                ):
+                    cmd = show_cmd.replace("<base>", "main").replace("<path>", rel)
+                    shown = self.run_skill_sh(checkout, cmd, env)
+                    self.assertEqual(shown.returncode, 0, shown.stderr)
+                    self.assertEqual(shown.stdout, expected)
+
+                ctx_after = self.run_skill_sh(checkout, context_cmd, env)
+                self.assertEqual(ctx_after.returncode, 0, ctx_after.stdout + ctx_after.stderr)
+                self.assertIn("BaseModel", ctx_after.stdout)
+                self.assertNotIn("PRPoisonedModel", ctx_after.stdout)
+                self.assertNotIn("PR_POISONED_CARD", ctx_after.stdout)
+
+                clean_report = root / "clean.md"
+                clean_report.write_text("VERDICT: APPROVE\n\nSynthetic clean report.\n", encoding="utf-8")
+                bad_report = root / "bad.md"
+                bad_report.write_text(
+                    "BASE_PRIVACY_TRIGGER\n" if with_base_checker else "thr_" + "planted1\n",
+                    encoding="utf-8",
+                )
+
+                for report_path, expected_code, expected_text in (
+                    (clean_report, 0, "check: ok"),
+                    (bad_report, 1, "project privacy check T3" if with_base_checker else "thread id"),
+                ):
+                    cmd = re.sub(r"<[^>]+>", shlex.quote(str(report_path)), check_cmd)
+                    checked = self.run_skill_sh(checkout, cmd, env)
+                    self.assertEqual(checked.returncode, expected_code, checked.stdout + checked.stderr)
+                    self.assertIn(expected_text, checked.stdout)
+                    self.assertFalse(pr_marker.exists(), "PR checkout privacy checker ran")
+
+                if setup_cmd and base_tree.exists():
+                    self.git(checkout, "worktree", "remove", "--force", str(base_tree))
 
 
 if __name__ == "__main__":

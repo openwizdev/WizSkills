@@ -189,7 +189,11 @@ if parts[0:2] == ["search", "issues"]:
     items = [i for i in w["issues"].get(target, []) if not phrase or phrase in (i.get("title") or "")]
     done({"total_count": len(items), "incomplete_results": False, "items": items})
 if len(parts) == 3:
-    done({"full_name": repo, "default_branch": "main"})
+    meta = w.get("repo_metadata", {}).get(
+        repo, {"full_name": repo, "default_branch": "main", "private": False, "visibility": "public"})
+    if meta == "missing":
+        done(None, 1)
+    done(meta)
 if parts[3] == "pulls":
     if w.get("pull_sequence"):
         done(w["pull_sequence"].pop(0))
@@ -1237,6 +1241,106 @@ class Review(unittest.TestCase):
                 self.assertEqual(self.state()["writes"], 0)
                 calls = self.state()["calls"]
                 self.assertTrue(any("--paginate" in c and f"repos/{PRODUCT}/issues?" in " ".join(c) for c in calls), calls)
+
+    def test_follow_up_refuses_non_public_cross_repo_pr_on_public_or_internal_ticket(self):
+        private_repo = "example/other-private"
+        pub = {"full_name": PRODUCT, "default_branch": "main", "private": False, "visibility": "public"}
+        internal = {"full_name": PRODUCT, "default_branch": "main", "private": True, "visibility": "internal"}
+        pr_priv = {"full_name": private_repo, "default_branch": "main", "private": True, "visibility": "private"}
+        pr_internal = {"full_name": private_repo, "default_branch": "main", "private": True, "visibility": "internal"}
+        cases = (
+            ("polish owner/repo#N on public", pub, pr_priv, f"{private_repo}#94", (),
+             "pr links a private repository on a public ticket"),
+            ("polish url on public", pub, pr_priv, f"https://github.com/{private_repo}/pull/94", (),
+             "pr links a private repository on a public ticket"),
+            ("logged on public", pub, pr_priv, f"{private_repo}#94",
+             ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost"),
+             "pr links a private repository on a public ticket"),
+            ("internal pr on public", pub, pr_internal, f"{private_repo}#94", (),
+             "pr links a non-public repository on a public or internal ticket"),
+            ("private pr on internal", internal, pr_priv, f"{private_repo}#94", (),
+             "pr links a non-public repository on a public or internal ticket"),
+            ("internal pr on internal", internal, pr_internal, f"{private_repo}#94", (),
+             "pr links a non-public repository on a public or internal ticket"),
+        )
+        for name, ticket_meta, pr_meta, pr_ref, extra, expected in cases:
+            with self.subTest(name):
+                self.world({"repo_metadata": {PRODUCT: ticket_meta, private_repo: pr_meta}})
+                finding = self.file("finding.md", "`src/cli.rs:30` (Sweep) Help wording. Fix: say export.")
+                out = self.run_helper("follow-up", "--repo", PRODUCT, "--ticket", "41", "--spec", "38",
+                                      "--pr", pr_ref, "--head", OLD, "--id", "R2",
+                                      "--title", "Help says zip archive file", "--finding", finding, *extra)
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn(expected, out.stderr)
+                self.assertNotIn(private_repo, out.stdout + out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
+                self.assertFalse(any("search/issues" in " ".join(c) or f"repos/{PRODUCT}/issues" in " ".join(c)
+                                     for c in self.state()["calls"]))
+
+    def test_follow_up_stops_when_cross_repo_visibility_cannot_be_verified(self):
+        other_repo = "example/other-unknown"
+        pub = {"full_name": PRODUCT, "default_branch": "main", "private": False, "visibility": "public"}
+        other_pub = {"full_name": other_repo, "default_branch": "main", "private": False, "visibility": "public"}
+        cases = (
+            ("pr repo missing", pub, "missing"),
+            ("pr repo empty response", pub, None),
+            ("pr repo lacks visibility", pub, {"full_name": other_repo, "default_branch": "main"}),
+            ("pr repo contradictory visibility", pub,
+             {"full_name": other_repo, "default_branch": "main", "private": True, "visibility": "public"}),
+            ("ticket repo missing", "missing", other_pub),
+            ("ticket repo empty response", None, other_pub),
+            ("ticket repo lacks visibility", {"full_name": PRODUCT, "default_branch": "main"}, other_pub),
+            ("ticket repo contradictory visibility",
+             {"full_name": PRODUCT, "default_branch": "main", "private": False, "visibility": "private"}, other_pub),
+        )
+        for name, ticket_meta, pr_meta in cases:
+            with self.subTest(name):
+                self.world({"repo_metadata": {PRODUCT: ticket_meta, other_repo: pr_meta}})
+                finding = self.file("finding.md", "`src/cli.rs:30` (Sweep) Help wording. Fix: say export.")
+                out = self.run_helper("follow-up", "--repo", PRODUCT, "--ticket", "41", "--spec", "38",
+                                      "--pr", f"{other_repo}#94", "--head", OLD, "--id", "R2",
+                                      "--title", "Help says zip archive file", "--finding", finding)
+                world = self.state()
+                self.assertEqual(world["writes"], 0)
+                self.assertFalse(any("search/issues" in " ".join(c) or f"repos/{PRODUCT}/issues" in " ".join(c)
+                                     for c in world["calls"]))
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertEqual(out.stdout.strip(), "pr: repository visibility could not be verified")
+                self.assertEqual(out.stderr, "")
+
+    def test_follow_up_allows_public_private_and_same_repo_visibility_pairs(self):
+        other_repo = "example/other-allowed"
+        pub = {"full_name": PRODUCT, "default_branch": "main", "private": False, "visibility": "public"}
+        priv = {"full_name": PRODUCT, "default_branch": "main", "private": True, "visibility": "private"}
+        other_pub = {"full_name": other_repo, "default_branch": "main", "private": False, "visibility": "public"}
+        other_priv = {"full_name": other_repo, "default_branch": "main", "private": True, "visibility": "private"}
+        cases = (
+            ("public ticket with public pr url", pub, other_pub, f"https://github.com/{other_repo}/pull/7"),
+            ("private ticket with private pr", priv, other_priv, f"{other_repo}#94"),
+            ("same repo bare number", {"full_name": PRODUCT, "default_branch": "main"}, "missing", "#7"),
+            ("same repo case-insensitive", {"full_name": PRODUCT, "default_branch": "main"}, "missing", f"{PRODUCT.upper()}#7"),
+        )
+        for name, ticket_meta, pr_meta, pr_ref in cases:
+            with self.subTest(name):
+                self.world({"repo_metadata": {PRODUCT: ticket_meta, other_repo: pr_meta}})
+                finding = self.file("finding.md", "`src/cli.rs:30` (Sweep) Help wording. Fix: say export.")
+                out = self.run_helper("follow-up", "--repo", PRODUCT, "--ticket", "41", "--spec", "38",
+                                      "--pr", pr_ref, "--head", OLD, "--id", "R2",
+                                      "--title", "Help says zip archive file", "--finding", finding)
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+                self.assertEqual(self.state()["writes"], 1)
+
+    def test_follow_up_refuses_malformed_pr_reference(self):
+        for bad in ("example/other-private", "http://github.com/example/other-private/pull/94", "not-a-pr"):
+            with self.subTest(bad=bad):
+                self.world({})
+                finding = self.file("finding.md", "`src/cli.rs:30` (Sweep) Help wording. Fix: say export.")
+                out = self.run_helper("follow-up", "--repo", PRODUCT, "--ticket", "41", "--spec", "38",
+                                      "--pr", bad, "--head", OLD, "--id", "R2",
+                                      "--title", "Help says zip archive file", "--finding", finding)
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn("pr must be #N, OWNER/NAME#N or a GitHub pull request URL", out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
 
     def test_follow_up_label_must_be_unique(self):
         for name, labels in {"none": LABELS.replace("| `needs-triage` | `triage: new` | Sort it |\n", ""),

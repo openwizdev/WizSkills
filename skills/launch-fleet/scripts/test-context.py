@@ -297,7 +297,10 @@ class ContextTests(unittest.TestCase):
             ('live T3 project thread id', 'Thread thread:project:abc12345 stalled.', 'T3 thread id'),
             ('live T3 mcp uuid', 'Session mcp:12345678-1234-1234-1234-123456789abc ran.', 'T3 thread id'),
             ('synthetic T3 thread syn', 'Thread thread:project:syn-1 passed.', None),
+            ('synthetic T3 thread syn1', 'Thread thread:project:syn1 passed.', None),
+            ('synthetic T3 thread synthetic-1', 'Thread thread:project:synthetic-1 passed.', None),
             ('synthetic T3 thread web', 'Thread thread:project:web-1 passed.', None),
+            ('synthetic T3 thread web1', 'Thread thread:project:web1 passed.', None),
             ('generic mcp prose', 'Configure mcp:server locally.', None),
         ]
         for description, body, kind in cases:

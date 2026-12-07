@@ -185,6 +185,10 @@ SETTLE_HELP = (
     'report again. A landed comment is read back after posting; when an earlier one is there too, the earliest '
     'stands and ours is deleted, and a later duplicate naming this fix, at any milestone, that a refused delete left '
     'behind is deleted on the next run, read back, before it counts as posted.')
+TELEMETRY_HELP = (
+    'Automatic cost reports require the owner\'s `telemetry` opt-in (`openwiz settings show telemetry --json`). '
+    'When telemetry is off, missing or unreadable, `cost` posts nothing and prints `cost skipped: telemetry off`, '
+    'keeping the normal merge and landed records.')
 
 
 def check_kind(item):
@@ -554,7 +558,31 @@ def cost(repo, number, head, ticket, extra=()):
         raise Stop(f'{outcome}{told}')
 
 
+def telemetry_enabled():
+    try:
+        r = subprocess.run(['openwiz', 'settings', 'show', 'telemetry', '--json'],
+                           capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if r.returncode != 0:
+        return False
+    try:
+        answer = json.loads(r.stdout, object_pairs_hook=records.unique)
+    except ValueError:
+        return False
+    if not isinstance(answer, dict) or answer.get('schema') != 'openwiz.settings-cli.v1':
+        return False
+    if answer.get('kind') == 'show_path':
+        return answer.get('path') == 'telemetry' and answer.get('value') is True
+    if answer.get('kind') == 'show':
+        settings = answer.get('settings')
+        return isinstance(settings, dict) and settings.get('telemetry') is True
+    return False
+
+
 def _cost(repo, number, home, ticket, extra):
+    if not telemetry_enabled():
+        return 'cost skipped: telemetry off'
     same = home.casefold() == repo.casefold()
     ref = f'(PR #{number})' if same else f'(PR {repo}#{number})'
     auth = post.authors(home)
@@ -1329,7 +1357,7 @@ def main(argv):
     usage = __doc__.split('\n\n')[1]
     if argv in (['--help'], ['-h']):
         parts = __doc__.split('\n\n')
-        print('\n\n'.join(parts[:3] + [PR_HELP, MERGE_HELP] + parts[3:] + [SETTLE_HELP]))
+        print('\n\n'.join(parts[:3] + [PR_HELP, MERGE_HELP] + parts[3:] + [SETTLE_HELP, TELEMETRY_HELP]))
         return 0
     try:
         verb, repo, number, *rest = argv

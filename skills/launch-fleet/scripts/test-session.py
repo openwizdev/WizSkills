@@ -2317,6 +2317,146 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.assertEqual(self.records(5), ['launch-fleet: starting'])
         self.assertEqual(self.starts(), [])
 
+    def test_a_rate_limit_backoff_stops_resumably_with_reason_reset_time_and_no_effects(self):
+        self.tickets(5)
+        calls = self.home / 'backoff-calls.log'
+        (self.scripts / 'fleet.sh').write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> " + shlex.quote(str(calls)) + "\n"
+            "printf '%s\\n' 'fleet.sh: backing off: GraphQL reserve reached' >&2\n"
+            "exit 0\n"
+        )
+        out = self.ended(self.session(), 3)
+        self.assertEqual(
+            out.splitlines()[0],
+            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: GraphQL reserve reached',
+        )
+        self.assertIn(self.carry_on() + '\n', out)
+        self.assertNotIn('nothing is due', out)
+        self.assertEqual(calls.read_text().splitlines(), ['spec 7'])
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.records(5), [])
+        self.assertEqual(self.merges(), [])
+        self.assertFalse(self.lock_dir.exists())
+
+        self.approved()
+        calls.unlink()
+        reason = ('386 of 5000 GitHub points left, under the 1250 kept for builders and reviewers, '
+                  'until 2026-11-28T12:16:07Z')
+        (self.scripts / 'fleet.sh').write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> " + shlex.quote(str(calls)) + "\n"
+            "printf 'fleet.sh: backing off: %s\\n' " + shlex.quote(reason) + " >&2\n"
+            "exit 0\n"
+        )
+        out = self.ended(self.session(**self.guard()), 3)
+        self.assertEqual(
+            out.splitlines()[0],
+            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: ' + reason,
+        )
+        self.assertIn(self.carry_on() + '\n', out)
+        self.assertEqual(calls.read_text().splitlines(), ['spec 7'])
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.merges(), [])
+
+        self.tickets(6)
+        self.comment(6, 'launch-fleet: started')
+        calls.unlink()
+        (self.scripts / 'fleet.sh').write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> " + shlex.quote(str(calls)) + "\n"
+            "printf 'fleet.sh: backing off: %s\\n' " + shlex.quote(reason) + " >&2\n"
+            "exit 0\n"
+        )
+        out = self.ended(self.session('--idle', '10', **self.guard()), 3)
+        self.assertEqual(
+            out.splitlines()[0],
+            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: ' + reason,
+        )
+        self.assertEqual(calls.read_text().splitlines(), ['spec 7'])
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.merges(), [])
+
+        calls.unlink()
+        mid_reason = ('1 core reads would leave 1499 of 5000, under the 1500 kept for builders and reviewers, '
+                      'until 2026-11-01T13:00:00Z')
+        (self.scripts / 'fleet.sh').write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> " + shlex.quote(str(calls)) + "\n"
+            "printf '%s\\n' 'start #5: synthetic 5 (spec #7)'\n"
+            "printf 'fleet.sh: backing off: %s\\n' " + shlex.quote(mid_reason) + " >&2\n"
+            "exit 2\n"
+        )
+        out = self.ended(self.session(**self.guard()), 3)
+        self.assertEqual(
+            out.splitlines()[0],
+            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: ' + mid_reason,
+        )
+        self.assertIn(self.carry_on() + '\n', out)
+        self.assertEqual(calls.read_text().splitlines(), ['spec 7'])
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.merges(), [])
+
+    def test_a_rate_limit_backoff_sanitizes_unsafe_stderr_and_handles_empty_reason(self):
+        self.tickets(5)
+        token = 'gh' + 'p_' + '0' * 20
+        (self.scripts / 'fleet.sh').write_text(
+            "#!/bin/sh\n"
+            "printf 'fleet.sh: backing off: \\033[31mGraphQL\\007 reserve reached\\033[0m %s until 2026-11-28T12:16:07Z\\n' "
+            + shlex.quote(token) + " >&2\n"
+            "exit 0\n"
+        )
+        out = self.ended(self.session(), 3)
+        self.assertEqual(
+            out.splitlines()[0],
+            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: '
+            'GraphQL reserve reached <redacted> until 2026-11-28T12:16:07Z',
+        )
+        self.assertNotIn('\x1b', out)
+        self.assertNotIn('\x07', out)
+        self.assertNotIn(token, out)
+        self.assertIn(self.carry_on() + '\n', out)
+
+        (self.scripts / 'fleet.sh').write_text(
+            "#!/bin/sh\nprintf '%s\\n' 'fleet.sh: backing off:   ' >&2\nexit 0\n"
+        )
+        out = self.ended(self.session(), 3)
+        self.assertEqual(
+            out.splitlines()[0],
+            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off',
+        )
+        self.assertNotIn('nothing is due', out)
+        self.assertIn(self.carry_on() + '\n', out)
+
+    def test_an_empty_successful_check_without_backoff_still_reports_no_due_work(self):
+        self.tickets(5)
+        (self.scripts / 'fleet.sh').write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' 'fleet.sh: used 3 GitHub points in 2 questions, 0 unchanged; 4997 of 5000 left' >&2\n"
+            "exit 0\n"
+        )
+        out = self.ended(self.session(), 3)
+        self.assertEqual(
+            out.splitlines()[0],
+            'session: stopped at tick 1: needs you: nothing is due on spec #7 and no run or check is going',
+        )
+        self.assertNotIn('backed off', out)
+        self.assertIn(self.carry_on() + '\n', out)
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.merges(), [])
+
+    def test_a_non_backoff_fleet_failure_still_stops_as_unreadable(self):
+        self.tickets(5)
+        (self.scripts / 'fleet.sh').write_text(
+            "#!/bin/sh\nprintf '%s\\n' 'fleet.sh: unreadable repository' >&2\nexit 2\n"
+        )
+        process = self.session()
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 2, out + err)
+        self.assertIn('session.py: fleet.sh spec 7 failed (exit 2)\n', err)
+        self.assertIn(self.carry_on() + '\n', err)
+        self.assertEqual(self.starts(), [])
+
 
 if __name__ == '__main__':
     unittest.main()

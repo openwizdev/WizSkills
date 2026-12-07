@@ -155,6 +155,9 @@ if args[0] == 'spec':
 with world() as w:
     if args[0] == 'overload':
         os.execvp('sh', ['sh', os.environ['FAKE_REAL_FLEET'], *args])
+    if args[0] == 'every' and w.get('every_backoff'):
+        print('fleet.sh: backing off: ' + w['every_backoff'], file=sys.stderr)
+        sys.exit(0)
     if not w['spec_open']:
         print('fleet done #%s: it is not an open spec; delete this fleet thread\'s loop and archive the thread'
               % w['spec'])
@@ -2456,6 +2459,35 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.assertIn('session.py: fleet.sh spec 7 failed (exit 2)\n', err)
         self.assertIn(self.carry_on() + '\n', err)
         self.assertEqual(self.starts(), [])
+
+
+    def test_a_rate_limit_backoff_in_fleet_every_stops_resumably_with_reason_and_merges_nothing(self):
+        self.approved()
+        reason = ('386 of 5000 GitHub points left, under the 1250 kept for builders and reviewers, '
+                  'until 2026-11-28T12:16:07Z')
+        self.change(lambda w: w.update(every_backoff=reason))
+        out = self.ended(self.session(**self.guard()), 3)
+        self.assertEqual(
+            out.splitlines()[0],
+            'session: stopped at tick 1: needs you: #12 was not merged: fleet.sh every backed off: ' + reason,
+        )
+        self.assertNotIn('no longer prints its merge line', out)
+        self.assertIn(self.carry_on() + '\n', out)
+        self.assertEqual([m[0] for m in self.merges()], ['admit'])
+
+    def test_a_rate_limit_backoff_in_fleet_claim_withdraws_claim_and_stops_resumably_with_reason(self):
+        self.tickets(5)
+        reason = ('386 of 5000 GitHub points left, under the 1250 kept for builders and reviewers, '
+                  'until 2026-11-28T12:16:07Z')
+        self.change(lambda w: w.update(claim_replies={'5': [{'err': 'fleet.sh: backing off: ' + reason, 'rc': 0}]}))
+        out = self.ended(self.session(), 3)
+        self.assertEqual(
+            out.splitlines()[0],
+            'session: stopped at tick 1: needs you: fleet.sh claim #5 backed off: ' + reason,
+        )
+        self.assertIn(self.carry_on() + '\n', out)
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.records(5), ['launch-fleet: start withdrawn'])
 
 
 if __name__ == '__main__':

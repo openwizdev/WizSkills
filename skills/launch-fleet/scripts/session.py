@@ -477,6 +477,10 @@ class Session:
             raise NeedsYou('the claim on #%s was not written: %s' % (number, e))
         claim = made.split()[-1]
         r = run(['sh', str(HERE / 'fleet.sh'), 'claim', number, claim])
+        reason = backoff_reason(r.stderr)
+        if reason is not None:
+            raise NeedsYou('fleet.sh claim #%s backed off%s%s'
+                           % (number, ': ' + reason if reason else '', self.withdraw(number, claim, withdrawn)))
         reply = r.stdout.strip()
         if r.returncode:
             detail = (reply or r.stderr.strip()).split('\n')[0]
@@ -1138,6 +1142,10 @@ class Session:
             extra = []
             if admit.startswith('base rule: '):
                 every = run(['sh', str(HERE / 'fleet.sh'), 'every'])
+                reason = backoff_reason(every.stderr)
+                if reason is not None:
+                    raise NeedsYou('#%s was not merged: fleet.sh every backed off%s'
+                                   % (p, ': ' + reason if reason else ''))
                 if every.returncode or found[0] not in every.stdout.splitlines():
                     raise NeedsYou('#%s was not merged: fleet.sh every no longer prints its merge line' % p)
                 extra = ['--base-rule-checked']

@@ -1282,6 +1282,15 @@ class InstallHostReleaseTests(unittest.TestCase):
         self.assertLess(resume.index('<root>/current/openwiz --build-identity'),
                         resume.index('Ask the host question'))
 
+    def test_install_phrase_and_step_3_setup_check_host_and_next_step(self):
+        skill = SKILL.read_text()
+        self.assertIn('\n> Install OpenWiz\n', skill)
+        self.assertNotIn('Install OpenWiz from github.com/openwizdev/OpenWiz', skill)
+        step3 = skill[skill.index('## 3. Setup and connections'):skill.index('## 4. ')]
+        self.assertNotIn('no next step', step3)
+        self.assertIn('--host <host>', step3)
+        self.assertIn('`next`', step3)
+
 
 if __name__ == '__main__':
     unittest.main()

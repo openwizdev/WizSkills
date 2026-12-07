@@ -8,7 +8,7 @@ version: 0.5.0
 
 The user pasted one line into their agent:
 
-> Install OpenWiz from github.com/openwizdev/OpenWiz
+> Install OpenWiz
 
 Take them from that line to setup, then down the onboarding road to their first merged pull request if they want one. Every step reads before it writes and reuses what an earlier one recorded, so a repeat or a fresh session resumes at the first unfinished step. Tools: OpenWiz's installer (`tools/install/install`, over its `contracts/install.v1.md`) and installed runtime (`contracts/setup.v1.md`), the agent CLI ([cli.v1](https://github.com/openwizdev/WizSkills/blob/main/contracts/cli.v1.md)), and for the road `grill`, `to-spec`, `to-tickets` and `launch-fleet`, and this skill's [teach.md](teach.md) and [ideas.md](ideas.md). This skill adds no installer, engine, approval or planner, and never runs a fleet tick itself.
 
@@ -155,9 +155,9 @@ Done when `install` printed `"activated": true` with the version, target, `build
 python3 -I -B "$build"/runtime/setup/setup.py check --state-dir <state>
 ```
 
-It reads each connection and records only its own results in `<state>`. It prints one bare code per component and no next step, so read each code below. Run `check` again after each change.
+It reads each connection and records only its own results in `<state>`, printing one code and `next` line per component. Run `check` again after each change.
 
-**CloudRoom** (`cloudroom`), only if the user chose CloudRoom. Otherwise skip this table and ignore every `cloudroom_*` code `check` prints (the host-aware report reads `cloudroom_not_needed`): it never blocks this install. With CloudRoom, use `python3 -I -B "$build"/runtime/cloudroom/cloudroom.py status | install | sign-in --state-dir <state>`:
+**CloudRoom** (`cloudroom`), only if the user chose CloudRoom. Otherwise pass `--host <host>` when the build supports it so `check` reports `cloudroom_not_needed` before `prepare`, skip this table and ignore every `cloudroom_*` code `check` prints: it never blocks this install. With CloudRoom, use `python3 -I -B "$build"/runtime/cloudroom/cloudroom.py status | install | sign-in --state-dir <state>`:
 
 | Code | Next |
 | --- | --- |

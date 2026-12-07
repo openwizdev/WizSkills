@@ -192,6 +192,22 @@ class Written(unittest.TestCase):
                          (0, ['complete: ok']))
         self.assertEqual(self.run_with(evidence, extra=('--ticket-repo', 'not-a-repo')), (2, []))
 
+    def test_ticket_number_rejects_wrong_issue_even_with_no_changelog(self):
+        evidence = 'Before: FAILED\ncriteria 1, 2 and 3: ok\nno-changelog'
+        self.paths.write_text('adder.py\n', encoding='utf-8')
+        flags = ('--ticket-repo', 'openwizdev/Synthetic', '--pr-repo', 'openwizdev/Sibling', '--ticket-number', '101')
+        gap = 'cross-repo PR needs a qualified Closes openwizdev/Synthetic#101 line'
+        for head in ('Closes openwizdev/Synthetic#102', 'Closes #101', 'Closes openwizdev/Sibling#101'):
+            with self.subTest(head=head):
+                self.assertEqual(self.run_with(evidence, head=head, extra=flags), (1, [gap]))
+        self.assertEqual(self.run_with(evidence, head='Closes openwizdev/Synthetic#101', extra=flags),
+                         (0, ['complete: ok']))
+        same = ('--ticket-repo', 'openwizdev/Synthetic', '--pr-repo', 'openwizdev/Synthetic', '--ticket-number', '101')
+        self.assertEqual(self.run_with(evidence, head='Closes #102', extra=same),
+                         (1, ['missing Closes #101 line']))
+        self.assertEqual(self.run_with(evidence, head='Closes #101', extra=same), (0, ['complete: ok']))
+        self.assertEqual(self.run_with(evidence, extra=('--ticket-number', '0')), (2, []))
+
     def test_an_unreadable_input_exits_2_and_names_no_gap(self):
         evidence = 'Before: FAILED\ncriteria 1, 2 and 3: ok'
         for ticket in ('## Proof\n\nred then green\n', '## Acceptance criteria\n\nnone yet\n\n## Proof\n\nred\n'):

@@ -2189,7 +2189,7 @@ def ticket_lines_now($s): . as $t
                    ([$here[] | select(.r | test("^review starting\\b"))] | min_by(.id)) as $cl
                    | if ($cl | age) >= 600 then "reconcile review \($at): claimed at \($cl.at), no outcome after 10 minutes" else empty end
                  else
-                   [$rs[] | select(.givenUp or (.r | test("^review failed [0-9a-f]{40}, thread "))) | (.thread // failed_thread // "given up")] as $quiet
+                   [$rs[] | select(.givenUp or .closed or (.r | test("^review failed [0-9a-f]{40}, thread "))) | (.thread // failed_thread // "given up")] as $quiet
                    | ([$rs[] | kind("review started") | select(.closed | not) | select(thread | among($quiet) | not)] | max_by(.id)) as $first
                    | ([$here[] | kind("review refused|review failed|review given up")] | max_by(.id)) as $last
                    | (if $last == null then "" else " (retry after \"\($last.r)\")" end) as $retry

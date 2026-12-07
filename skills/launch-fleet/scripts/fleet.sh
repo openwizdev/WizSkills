@@ -1430,19 +1430,27 @@ def latest_check:
     group_by(.createdAt) | last | unique | if length == 1 then .[0] else null end
   else null end;
 def ci_failed: among(["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
-def required_ci:
-  . as $r
-  | [$W.checks[] as $n
-     | [$r.contexts.nodes[]? | select((.name // .context) == $n)] | latest_check
-     | if . == null then "pending"
-       elif .__typename == "CheckRun" and .status != "COMPLETED" then "pending"
-       else (.conclusion // .state) as $s
-         | if $s == "SUCCESS" then "green"
-           elif ($s | ci_failed) then "failed"
-           else "pending" end end] as $states
-  | if any($states[]; . == "failed") then "failed"
-    elif all($states[]; . == "green") then "green"
-    else "pending" end;
+def repo_checks($p):
+  ($p | item_repo) as $r
+  | if $r == $W.repo then $W.checks
+    elif ($W.checksIn // {}) | has($r) then $W.checksIn[$r]
+    else null end;
+def required_ci($checks):
+  if $checks == null or ($checks | length) == 0 then "unreadable"
+  else
+    . as $r
+    | [$checks[] as $n
+       | [$r.contexts.nodes[]? | select((.name // .context) == $n)] | latest_check
+       | if . == null then "pending"
+         elif .__typename == "CheckRun" and .status != "COMPLETED" then "pending"
+         else (.conclusion // .state) as $s
+           | if $s == "SUCCESS" then "green"
+             elif ($s | ci_failed) then "failed"
+             else "pending" end end] as $states
+    | if any($states[]; . == "failed") then "failed"
+      elif all($states[]; . == "green") then "green"
+      else "pending" end
+  end;
 
 # A start or review CloudRoom refused is tried again 10 minutes after the
 # refusal, not sooner (ClosedWiz#259): the refusal'"'"'s record is itself one of
@@ -1933,8 +1941,9 @@ def pr_ref: (.repository.nameWithOwner // "") as $o
   | if $o == "" or ($o | ascii_downcase) == $W.repo then "#\(.number)" else "\($o)#\(.number)" end;
 def guard($p; $at; $rs; $head; $c):
   # Each required check'"'"'s latest run, as required_ci picks it (latest_check).
-  [$W.checks[] as $n | [$c.statusCheckRollup.contexts.nodes[]? | select((.name // .context) == $n)] | latest_check] as $latest
-  | if any($latest[]; . == null or (.conclusion // .state) != "SUCCESS") then empty
+  (repo_checks($p) // []) as $checks
+  | [$checks[] as $n | [$c.statusCheckRollup.contexts.nodes[]? | select((.name // .context) == $n)] | latest_check] as $latest
+  | if ($checks | length) == 0 or any($latest[]; . == null or (.conclusion // .state) != "SUCCESS") then empty
     elif $p.isMergeQueueEnabled == true then "merge \($at): APPROVE and CI green"
     elif any($latest[]; (.checkSuite.workflowRun.createdAt | type) != "string") then
       look($p.number; $rs; "a required check on its head names no workflow run, so main'"'"'s moves since its CI can'"'"'t be checked")
@@ -2121,13 +2130,15 @@ def ticket_lines_now($s): . as $t
          # its ellipsis. Read the full subject, never a green word in the body.
          elif (($c.message // "" | split("\n")[0] // "") | test("\\bgreen\\b"; "i") | not) then empty
          else
-           ($c.statusCheckRollup | required_ci) as $ci
+           ($c.statusCheckRollup | required_ci(repo_checks($p))) as $ci
            | ([$p.comments.nodes[] | select(.body | startswith("VERDICT: "))
                 | select(.body | first_line | test("^VERDICT: (APPROVE|CHANGES) at [0-9a-f]{7,39}\\s*$"; "i") | not)]
               | max_by(.databaseId)) as $v
            | ([$v.body // "" | first_line | capture("^VERDICT: (?<verdict>APPROVE|CHANGES) at (?<commit>[0-9a-f]{40})\\s*$")] | first) as $verdict
            | [$p.comments.nodes[] | select(.body | has_head_verdict($head)) | .databaseId] as $reported
-           | if $ci != "green" then
+           | if $ci == "unreadable" then
+               look($p.number; $rs; "can'"'"'t read required CI checks for \($p.repository.nameWithOwner) from docs/agents/fleet.md")
+             elif $ci != "green" then
                (if $ci == "failed" and (any($rs[]; (.r | test("^CI failure sent\\b")) and (.r | names($head))) | not) then
                  # Another repository has another base: its builder is told, as before.
                  if ($p | pr_ref | startswith("#") | not) then "CI failed \($at): tell its builder\($t | bthread)"
@@ -2457,7 +2468,7 @@ world() {
     '{now: $now, default: $default, repo: ($repo | ascii_downcase), specs: $specs[0], singles: $singles[0], checks: $checks[0], labels: $labels[0],
       followups: $followups[0], authors: $authors[0], writers: [], spec: (if $spec == "" then null else ($spec | tonumber) end),
       claim: (if $claim == "" then null else ($claim | split(" ") | {n: (.[0] | tonumber), id: (.[1] | tonumber), repo: (if $claim_repo == "" then null else $claim_repo end)}) end),
-      fingerprints: {}, branches: {}, merged: [], prfiles: {}, active: [], links: {}, selected: null}' > "$TMP/world.json" || die "can't build the world"
+      checksIn: {}, fingerprints: {}, branches: {}, merged: [], prfiles: {}, active: [], links: {}, selected: null}' > "$TMP/world.json" || die "can't build the world"
 }
 
 # writers: KN13 (#1448). The write access of each user writers_wanted names,
@@ -2823,6 +2834,37 @@ foreign_merges() {
     && mv "$TMP/w2.json" "$TMP/world.json"
 }
 
+foreign_checks() {
+  jq -r '[(.specs[]?.subIssues.nodes[]?, .singles[]?)
+          | .closedByPullRequestsReferences.nodes[]?
+          | select(.state == "OPEN" and (.isDraft | not))
+          | (.repository.nameWithOwner // "")
+          | select(. != "" and ascii_downcase != $repo)] | unique | .[]' \
+    --arg repo "$(jq -r .repo "$TMP/world.json")" "$TMP/world.json" > "$TMP/foreign-repos.txt" \
+    || die "can't list foreign repositories"
+  [ -s "$TMP/foreign-repos.txt" ] || return 0
+  while IFS= read -r home; do
+    case $home in
+      */*/* | /* | */ | *[!A-Za-z0-9._/-]*) continue ;;
+      ?*/?*) ;;
+      *) continue ;;
+    esac
+    key=$(printf '%s' "$home" | tr '[:upper:]' '[:lower:]')
+    if rest "repos/$home/contents/docs/agents/fleet.md" "$TMP/foreign-fleet.md" application/vnd.github.raw+json 2> /dev/null; then
+      awk '/^## /{on = ($0 == "## CI checks")} on && /^[|] *`[^`]+` *[|]/' "$TMP/foreign-fleet.md" \
+        | sed 's/^| *`\([^`]*\)`.*/\1/' > "$TMP/foreign-checks.txt" || die "can't read foreign CI checks"
+      if [ -s "$TMP/foreign-checks.txt" ]; then
+        jq -Rn '[inputs]' < "$TMP/foreign-checks.txt" > "$TMP/foreign-checks.json" || die "can't read foreign CI checks"
+        jq --arg k "$key" --slurpfile c "$TMP/foreign-checks.json" '.checksIn[$k] = $c[0]' "$TMP/world.json" > "$TMP/w2.json" \
+          && mv "$TMP/w2.json" "$TMP/world.json" || die "can't write"
+        continue
+      fi
+    fi
+    jq --arg k "$key" '.checksIn[$k] = null' "$TMP/world.json" > "$TMP/w2.json" \
+      && mv "$TMP/w2.json" "$TMP/world.json" || die "can't write"
+  done < "$TMP/foreign-repos.txt"
+}
+
 base_read() {
   branch=$(jq -rn --arg b "$DEFAULT" '$b | @uri') || die "can't encode the default branch"
   endpoint="repos/$REPO/commits/$branch/check-runs?per_page=100"
@@ -3125,6 +3167,7 @@ merges
 [ "$cmd" = holds ] || { fingerprints; writers; }
 links_read
 selection
+foreign_checks
 jqw "$cmd" > "$TMP/out.txt" || die "can't work out what is due"
 case $(head -n 1 "$TMP/out.txt") in error\ *) die "$(head -n 1 "$TMP/out.txt" | cut -c7-)" ;; esac
 if grep -qx 'base read' "$TMP/out.txt"; then

@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1136
+CASES=1140
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -2144,6 +2144,19 @@ CI failed synthetic-owner/synthetic-tools#31 for #12 at $S31: tell its builder
 EOF
 expect "cross-repository PR: its reopen line names its own repository (#2792)" 0 check.json "store31 | $TOOLS | pr_say(31; 3103; \"11:20\"; \"launch-fleet: re-test starting \(sha(31))\") | pull(31; .state = \"CLOSED\" | .closedAt = at(\"11:20\"))" -- check <<EOF
 reopen synthetic-owner/synthetic-tools#31 for #12 at $S31: closed by its re-test (comment 3103) and not reopened; reopen it
+EOF
+TOOLS_FLEET='.filesIn["synthetic-owner/synthetic-tools"]["docs/agents/fleet.md"] = "# Fleet\n\n## CI checks\n\n| Check | What |\n| --- | --- |\n| `site-check` | Site build |\n"'
+expect "cross-repository PR: approved PR passes with its own repository's required check name (#630)" 0 check.json "store31 | $TOOLS | $TOOLS_FLEET | pull(31; .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}])" -- check <<EOF
+merge synthetic-owner/synthetic-tools#31 for #12 at $S31: APPROVE and CI green
+EOF
+expect "cross-repository PR: failed check from its own repository emits CI failed (#630)" 0 check.json "pr31 | issue(12; .comments = []) | $TOOLS | $TOOLS_FLEET | pull(31; .rollup = \"FAILURE\" | .checks = [{name: \"test\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}, {name: \"site-check\", status: \"COMPLETED\", conclusion: \"FAILURE\", run: at(\"11:00\")}])" -- check <<EOF
+CI failed synthetic-owner/synthetic-tools#31 for #12 at $S31: tell its builder
+EOF
+expect "cross-repository PR: review claim goes through with its own repository's required check name (#630)" 0 check.json "pr31 | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\") | $TOOLS | $TOOLS_FLEET | pull(31; .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}])" -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
+go synthetic-owner/synthetic-tools#31
+EOF
+expect "cross-repository PR: unreadable foreign fleet.md emits a look line (#630)" 0 check.json "pr31 | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null" -- check <<EOF
+look #31: can't read required CI checks for synthetic-owner/synthetic-tools from docs/agents/fleet.md
 EOF
 expect "cross-repository PR: a review claim by its bare number is refused, never read as this repository's #31 (#2792)" 2 check.json "pr31 | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\") | $TOOLS" -- claim 31 3105 <<EOF
 fleet.sh: #31 is neither a ticket nor an open pull request of an approved ticket

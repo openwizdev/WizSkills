@@ -485,6 +485,18 @@ class Doctor(unittest.TestCase):
                 self.assertTrue(line.startswith('4. Harness: the saved harness, model or effort is not offered '
                                                 '(harness_unavailable). Fix: '), line)
 
+    def test_unavailable_harness_line_falls_back_on_missing_blank_or_non_scalar_fields(self):
+        self.s.observations['harness'] = 'harness_unavailable'
+        for field in ('harness', 'model', 'effort'):
+            for bad in (None, '', '   ', ['bad'], {'bad': True}, True):
+                with self.subTest(field=field, bad=bad):
+                    self.s.project.update(harness='syn-harness', model='syn-model', effort='high')
+                    self.s.project[field] = bad
+                    self.s.save()
+                    line = self.only(self.s.run())
+                    self.assertTrue(line.startswith('4. Harness: the saved harness, model or effort is not offered '
+                                                    '(harness_unavailable). Fix: '), line)
+
     def test_prepare_preview_falls_back_on_control_characters(self):
         for field, value in (('host', 'bad\nhost'), ('harness', 'syn\x85harness'), ('model', 'syn\u2028model')):
             with self.subTest(field=field):
@@ -1281,6 +1293,15 @@ class InstallHostReleaseTests(unittest.TestCase):
         resume = skill.split('## Resume\n', 1)[1].split('## 1. Preflight', 1)[0]
         self.assertLess(resume.index('<root>/current/openwiz --build-identity'),
                         resume.index('Ask the host question'))
+
+    def test_install_phrase_and_step_3_setup_check_host_and_next_step(self):
+        skill = SKILL.read_text()
+        self.assertIn('\n> Install OpenWiz\n', skill)
+        self.assertNotIn('Install OpenWiz from github.com/openwizdev/OpenWiz', skill)
+        step3 = skill[skill.index('## 3. Setup and connections'):skill.index('## 4. ')]
+        self.assertNotIn('no next step', step3)
+        self.assertIn('--host <host>', step3)
+        self.assertIn('`next`', step3)
 
 
 if __name__ == '__main__':

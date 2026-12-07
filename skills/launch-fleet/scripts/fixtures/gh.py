@@ -258,7 +258,16 @@ def repo_id(w, r):
 
 
 def view(w, r):
-    return dict(w, repo=r, issues=each_opt(w.get('issues')) if r == w['repo'] else [],
+    files = dict(w.get('files') or {})
+    if r != w['repo']:
+        override = (w.get('filesIn') or {}).get(r)
+        if isinstance(override, dict):
+            for k, v in override.items():
+                if v is None:
+                    files.pop(k, None)
+                else:
+                    files[k] = v
+    return dict(w, repo=r, files=files, issues=each_opt(w.get('issues')) if r == w['repo'] else [],
                 pulls=[p for p in each_opt(w.get('pulls')) if pull_repo(w, p) == r])
 
 

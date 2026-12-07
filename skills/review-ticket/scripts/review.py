@@ -649,9 +649,45 @@ def paced(where, *args):
         raise Stop(str(e)) from None
 
 
+def parse_pr_repo(pr, default_repo):
+    text = pr.strip()
+    if re.fullmatch(r"#?[1-9][0-9]*", text):
+        return default_repo
+    m = re.fullmatch(r"([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#[1-9][0-9]*", text)
+    if m:
+        return m.group(1)
+    m = re.fullmatch(r"https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/[1-9][0-9]*(?:[/?#].*)?", text)
+    if m:
+        return m.group(1)
+    raise Refusal("pr must be #N, OWNER/NAME#N or a GitHub pull request URL")
+
+
+def read_follow_up_visibility(repo):
+    code, data = gh(f"repos/{repo}")
+    if code == 0 and isinstance(data, dict):
+        visibility = data.get("visibility")
+        if visibility in ("public", "private", "internal") and data.get("private") is (visibility != "public"):
+            return data, visibility
+    raise Stop("pr: repository visibility could not be verified")
+
+
+def follow_up_repo_info(repo, pr_repo):
+    if pr_repo.lower() == repo.lower():
+        return get(f"repos/{repo}")
+    repo_info, ticket_visibility = read_follow_up_visibility(repo)
+    _, pr_visibility = read_follow_up_visibility(pr_repo)
+    if ticket_visibility == "private" or pr_visibility == "public":
+        return repo_info
+    if ticket_visibility == "public" and pr_visibility == "private":
+        raise Refusal("pr links a private repository on a public ticket")
+    raise Refusal("pr links a non-public repository on a public or internal ticket")
+
+
 def follow_up(a):
     repo = a.repo
-    labels = setting(repo, get(f"repos/{repo}")["default_branch"], "docs/agents/triage-labels.md")
+    pr_repo = parse_pr_repo(a.pr, repo)
+    repo_info = follow_up_repo_info(repo, pr_repo)
+    labels = setting(repo, repo_info["default_branch"], "docs/agents/triage-labels.md")
     found = [row[1].strip("` ") for line in labels.splitlines()
              if len(row := cells(line)) >= 2 and row[0] == "`needs-triage`"]
     if len(found) != 1 or not found[0]:

@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from types import SimpleNamespace
+import unicodedata
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -62,6 +63,20 @@ RUNS = ('queued', 'in_progress', 'waiting', 'pending', 'requested')
 ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
 GH_CLI_ZERO_TIME = '0001-01-01T00:00:00Z'
 ACTION_JOB = re.compile(r'^https://github\.com/[^/]+/[^/]+/actions/runs/[1-9][0-9]*/job/([1-9][0-9]*)$')
+BACKOFF = 'fleet.sh: backing off:'
+ANSI = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])')
+SECRET = re.compile(r'(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)')
+
+
+def backoff_reason(stderr):
+    for line in (stderr or '').splitlines():
+        stripped = line.lstrip()
+        if not stripped.startswith(BACKOFF):
+            continue
+        raw = SECRET.sub('<redacted>', ANSI.sub('', stripped[len(BACKOFF):]))
+        safe = ''.join(' ' if unicodedata.category(ch)[0] == 'C' or ch in '\u2028\u2029' else ch for ch in raw)
+        return ' '.join(safe.split())[:240].rstrip()
+    return None
 
 
 def check_kind(item):
@@ -307,6 +322,9 @@ class Session:
 
     def due(self):
         r = run(['sh', str(HERE / 'fleet.sh'), 'spec', self.spec])
+        reason = backoff_reason(r.stderr)
+        if reason is not None:
+            raise NeedsYou('fleet.sh spec %s backed off%s' % (self.spec, ': ' + reason if reason else ''))
         if r.returncode:
             raise Unreadable('fleet.sh spec %s failed (exit %d)' % (self.spec, r.returncode))
         return [line for line in r.stdout.splitlines() if line.strip()]
@@ -459,6 +477,10 @@ class Session:
             raise NeedsYou('the claim on #%s was not written: %s' % (number, e))
         claim = made.split()[-1]
         r = run(['sh', str(HERE / 'fleet.sh'), 'claim', number, claim])
+        reason = backoff_reason(r.stderr)
+        if reason is not None:
+            raise NeedsYou('fleet.sh claim #%s backed off%s%s'
+                           % (number, ': ' + reason if reason else '', self.withdraw(number, claim, withdrawn)))
         reply = r.stdout.strip()
         if r.returncode:
             detail = (reply or r.stderr.strip()).split('\n')[0]
@@ -1120,6 +1142,10 @@ class Session:
             extra = []
             if admit.startswith('base rule: '):
                 every = run(['sh', str(HERE / 'fleet.sh'), 'every'])
+                reason = backoff_reason(every.stderr)
+                if reason is not None:
+                    raise NeedsYou('#%s was not merged: fleet.sh every backed off%s'
+                                   % (p, ': ' + reason if reason else ''))
                 if every.returncode or found[0] not in every.stdout.splitlines():
                     raise NeedsYou('#%s was not merged: fleet.sh every no longer prints its merge line' % p)
                 extra = ['--base-rule-checked']

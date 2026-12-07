@@ -247,7 +247,7 @@ COMMENT_PAGE='pageInfo { hasPreviousPage startCursor }
         nodes { fullDatabaseId createdAt updatedAt body author { __typename login } }'
 ISSUE_FACTS='number id title state stateReason body updatedAt
       labels(first: 20) { pageInfo { hasNextPage } nodes { name } }
-      blockedBy(first: 20) { pageInfo { hasNextPage } nodes { number id state } }
+      blockedBy(first: 100) { pageInfo { hasNextPage } nodes { number id state } }
       comments(last: 100) {'"$COMMENT_PAGE"'}'
 FACTS_QUERY=''
 
@@ -1644,7 +1644,7 @@ def looks: [
   (records[] | select(.error != null) | .error),
   (if .comments.pageInfo.hasPreviousPage then history_why else empty end),
   (if .labels.pageInfo.hasNextPage then "more than 20 labels" else empty end),
-  (if .blockedBy.pageInfo.hasNextPage then "more than 20 blockers" else empty end),
+  (if .blockedBy.pageInfo.hasNextPage then "more than 100 blockers" else empty end),
   (if .closedByPullRequestsReferences.pageInfo.hasNextPage then "more than 5 linked pull requests" else empty end),
   (if start.state == "duplicate" then "more than one builder is recorded as started" else empty end),
   (open_prs as $o | if ($o | length) > 1 then "more than one open pull request: \($o | map("#\(.number)") | join(", "))" else empty end)];

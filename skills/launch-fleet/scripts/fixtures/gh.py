@@ -668,16 +668,18 @@ def graphql(w, repo, o, ids, page, answer):
                 return None
             deps = [{'number': get(d, 'number'), 'id': get(d, 'node_id'),
                      'state': get(d, 'state').upper() if isinstance(get(d, 'state'), str) else get(d, 'state')} for d in deps]
-        else:
+        m_blk = re.search(r'blockedBy\(first:\s*(\d+)\)', query)
+        blk_limit = int(m_blk.group(1)) if m_blk else 20
+        if tostring(n) not in responses:
             deps = [{'number': get(x, 'number'), 'id': sha_text(get(x, 'number')), 'state': get(x, 'state')}
                     for b in each_opt(get(i, 'blockedBy')) for x in issues if get(x, 'number') == b]
             if truthy(get(i, 'blockersTruncated')):
-                deps += [{'number': 900000 + k, 'id': 'I_unused', 'state': 'OPEN'} for k in range(1, 22)]
+                deps += [{'number': 900000 + k, 'id': 'I_unused', 'state': 'OPEN'} for k in range(1, blk_limit + 2)]
         labels = [{'name': l} for l in each_opt(get(i, 'labels'))]
         return {'number': n, 'id': sha_text(n), 'title': get(i, 'title'), 'state': get(i, 'state'),
                 'stateReason': state_reason(i, lambda r: r), 'body': alt(get(i, 'body'), ''), 'updatedAt': updated(i),
                 'labels': {'pageInfo': {'hasNextPage': len(labels) > 20}, 'nodes': labels[:20]},
-                'blockedBy': {'pageInfo': {'hasNextPage': len(deps) > 20}, 'nodes': deps[:20]},
+                'blockedBy': {'pageInfo': {'hasNextPage': len(deps) > blk_limit}, 'nodes': deps[:blk_limit]},
                 'comments': comment_page(i, '')}
 
     def find(n):

@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1140
+CASES=1142
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -2624,6 +2624,13 @@ EOF
 expect 'a ticket look already raised is not raised again' 0 check.json 'issue(12; .labels += [range(1; 22) | "synthetic-label-\(.)"]) | say(12; 1202; "11:00"; "launch-fleet: look: more than 20 labels")' -- check < /dev/null
 expect 'a pull request look already raised is not raised again' 0 check.json 'pr31 | pull(31; .base = "release-1") | pr_say(31; 3101; "11:00"; "launch-fleet: look: its base is release-1, not main")' -- check < /dev/null
 expect 'a spec look already raised is not raised again' 0 check.json 'issue(10; .subIssuesTruncated = true) | say(10; 1002; "11:00"; "launch-fleet: look: more than 100 tickets, so its graph can'"'"'t all be read")' -- check < /dev/null
+MANY_BLOCKERS='reduce range(201; 223) as $b (.; .issues += [{number: $b, title: "Done blocker \($b)", state: "CLOSED", parent: null, labels: [], blockedBy: [], body: "", comments: []}] | merged_pr(700 + $b; $b; "10:00"; [])) | issue(13; .blockedBy = [12, range(201; 223)])'
+expect 'a ticket with more than 20 closed blockers starts without truncation (#5184)' 0 check.json "merge12 | $MANY_BLOCKERS | approve(10; 1002; \"11:00\"; 2; [11, 12, 13, 14])" -- check <<EOF
+start #13: W3: widget page (spec #10)
+EOF
+expect 'a ticket with more than 100 blockers emits a look line (#5184)' 0 check.json 'issue(12; .blockersTruncated = true)' -- check <<EOF
+look #12: more than 100 blockers
+EOF
 
 ### Errors: exit 2, the reason on stderr, nothing on stdout
 

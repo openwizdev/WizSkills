@@ -1280,16 +1280,18 @@ class Review(unittest.TestCase):
     def test_follow_up_stops_when_cross_repo_visibility_cannot_be_verified(self):
         other_repo = "example/other-unknown"
         pub = {"full_name": PRODUCT, "default_branch": "main", "private": False, "visibility": "public"}
+        other_pub = {"full_name": other_repo, "default_branch": "main", "private": False, "visibility": "public"}
         cases = (
             ("pr repo missing", pub, "missing"),
+            ("pr repo empty response", pub, None),
             ("pr repo lacks visibility", pub, {"full_name": other_repo, "default_branch": "main"}),
             ("pr repo contradictory visibility", pub,
              {"full_name": other_repo, "default_branch": "main", "private": True, "visibility": "public"}),
-            ("ticket repo lacks visibility", {"full_name": PRODUCT, "default_branch": "main"},
-             {"full_name": other_repo, "default_branch": "main", "private": False, "visibility": "public"}),
+            ("ticket repo missing", "missing", other_pub),
+            ("ticket repo empty response", None, other_pub),
+            ("ticket repo lacks visibility", {"full_name": PRODUCT, "default_branch": "main"}, other_pub),
             ("ticket repo contradictory visibility",
-             {"full_name": PRODUCT, "default_branch": "main", "private": False, "visibility": "private"},
-             {"full_name": other_repo, "default_branch": "main", "private": False, "visibility": "public"}),
+             {"full_name": PRODUCT, "default_branch": "main", "private": False, "visibility": "private"}, other_pub),
         )
         for name, ticket_meta, pr_meta in cases:
             with self.subTest(name):
@@ -1298,10 +1300,13 @@ class Review(unittest.TestCase):
                 out = self.run_helper("follow-up", "--repo", PRODUCT, "--ticket", "41", "--spec", "38",
                                       "--pr", f"{other_repo}#94", "--head", OLD, "--id", "R2",
                                       "--title", "Help says zip archive file", "--finding", finding)
+                world = self.state()
+                self.assertEqual(world["writes"], 0)
+                self.assertFalse(any("search/issues" in " ".join(c) or f"repos/{PRODUCT}/issues" in " ".join(c)
+                                     for c in world["calls"]))
                 self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-                self.assertIn("pr: repository visibility could not be verified", out.stdout)
-                self.assertNotIn(other_repo, out.stdout + out.stderr)
-                self.assertEqual(self.state()["writes"], 0)
+                self.assertEqual(out.stdout.strip(), "pr: repository visibility could not be verified")
+                self.assertEqual(out.stderr, "")
 
     def test_follow_up_allows_public_private_and_same_repo_visibility_pairs(self):
         other_repo = "example/other-allowed"

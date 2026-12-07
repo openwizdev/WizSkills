@@ -662,27 +662,22 @@ def parse_pr_repo(pr, default_repo):
     raise Refusal("pr must be #N, OWNER/NAME#N or a GitHub pull request URL")
 
 
-def repo_visibility(data):
-    if not isinstance(data, dict):
-        return None
-    visibility = data.get("visibility")
-    if visibility not in ("public", "private", "internal"):
-        return None
-    if data.get("private") is not (visibility != "public"):
-        return None
-    return visibility
+def read_follow_up_visibility(repo):
+    code, data = gh(f"repos/{repo}")
+    if code == 0 and isinstance(data, dict):
+        visibility = data.get("visibility")
+        if visibility in ("public", "private", "internal") and data.get("private") is (visibility != "public"):
+            return data, visibility
+    raise Stop("pr: repository visibility could not be verified")
 
 
-def check_follow_up_pr_visibility(repo, repo_info, pr_repo):
+def follow_up_repo_info(repo, pr_repo):
     if pr_repo.lower() == repo.lower():
-        return
-    ticket_visibility = repo_visibility(repo_info)
-    code, pr_info = gh(f"repos/{pr_repo}")
-    pr_visibility = repo_visibility(pr_info) if code == 0 else None
-    if ticket_visibility is None or pr_visibility is None:
-        raise Stop("pr: repository visibility could not be verified")
+        return get(f"repos/{repo}")
+    repo_info, ticket_visibility = read_follow_up_visibility(repo)
+    _, pr_visibility = read_follow_up_visibility(pr_repo)
     if ticket_visibility == "private" or pr_visibility == "public":
-        return
+        return repo_info
     if ticket_visibility == "public" and pr_visibility == "private":
         raise Refusal("pr links a private repository on a public ticket")
     raise Refusal("pr links a non-public repository on a public or internal ticket")
@@ -691,8 +686,7 @@ def check_follow_up_pr_visibility(repo, repo_info, pr_repo):
 def follow_up(a):
     repo = a.repo
     pr_repo = parse_pr_repo(a.pr, repo)
-    repo_info = get(f"repos/{repo}")
-    check_follow_up_pr_visibility(repo, repo_info, pr_repo)
+    repo_info = follow_up_repo_info(repo, pr_repo)
     labels = setting(repo, repo_info["default_branch"], "docs/agents/triage-labels.md")
     found = [row[1].strip("` ") for line in labels.splitlines()
              if len(row := cells(line)) >= 2 and row[0] == "`needs-triage`"]

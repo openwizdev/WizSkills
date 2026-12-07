@@ -203,7 +203,7 @@ PATTERNS = (
     ('CloudRoom id', re.compile(r'(?<![A-Za-z0-9])(?:proj|prj|mch|usr|acct|auto|cr)' + ID_SUFFIX)),
     ('sandbox id', re.compile(r'(?<![A-Za-z0-9])bx' + ID_SUFFIX)),
     ('T3 thread id', re.compile(
-        r'(?<![A-Za-z0-9])(?:thread:project:(?!(?:syn|web)(?![A-Za-z0-9]))[A-Za-z0-9_-]+'
+        r'(?<![A-Za-z0-9])(?:thread:project:(?!(?:syn|web))[A-Za-z0-9_-]+'
         r'|mcp:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})')),
     ('token shape', re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+'
                                r'|AKIA[0-9A-Z]{16}|(?:sk|xox[baprs])-[A-Za-z0-9_-]{16,})')),

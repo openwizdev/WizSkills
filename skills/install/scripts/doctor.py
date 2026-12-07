@@ -154,8 +154,9 @@ def recorded(args, value, why, component):
                 "set up OpenWiz's GitHub App for %s with %s, as the setup skill's \"The App\" says, then %s" % (
                     args.repo, shlex.quote(str(Path(args.build) / 'runtime/github-app/setup.py')), check))
     if code == 'harness_unavailable':
-        chosen = '%s, %s, %s effort' % (project.get('harness'), project.get('model'), project.get('effort'))
-        return ('%s is not offered (%s)' % (chosen if shown(chosen) else 'the saved harness, model or effort', code),
+        parts = (project.get('harness'), project.get('model'), project.get('effort'))
+        chosen = '%s, %s, %s effort' % parts
+        return ('%s is not offered (%s)' % (chosen if all(shown(part) for part in parts) and shown(chosen) else 'the saved harness, model or effort', code),
                 'choose a harness, model and effort that openwiz models --json offers and prepare setup again '
                 'with them (%s), then %s' % (step, check))
     harness = project.get('harness')

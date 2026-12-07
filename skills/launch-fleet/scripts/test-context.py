@@ -277,6 +277,33 @@ class ContextTests(unittest.TestCase):
             with self.subTest(case=description):
                 self.assert_public_text(body, kind)
 
+    def test_private_paths_and_sandbox_or_t3_ids(self):
+        cases = [
+            ('private file path', 'See private/synthetic-note.md.', 'private folder path'),
+            ('nested private file', 'See private/map/synthetic.md.', 'private folder path'),
+            ('private README is also refused', 'See private/README.md.', 'private folder path'),
+            ('home ClosedWiz private path', 'See ~/ClosedWiz/private/synthetic-note.md.', 'private folder path'),
+            ('relative private path', 'See ./private/synthetic/file.md.', 'private folder path'),
+            ('private path with fragment', 'See private/synthetic.md#section.', 'private folder path'),
+            ('bare private directory mention', 'Never commit under private/.', None),
+            ('backticked bare private directory', 'Any file under `private/` stays private.', None),
+            ('other directory component', 'See notprivate/synthetic.md.', None),
+            ('macos system /private/tmp', 'Temp file at /private/tmp/synthetic.txt.', None),
+            ('macos system /private/var', 'Socket at /private/var/folders/synthetic.', None),
+            ('macos system /private/etc', 'Config at /private/etc/hosts.', None),
+            ('live sandbox id', 'Sandbox bx_a1b2c3d4 failed.', 'sandbox id'),
+            ('synthetic sandbox id syn', 'Sandbox bx_syn123 passed.', None),
+            ('synthetic sandbox id web', 'Sandbox bx_web123 passed.', None),
+            ('live T3 project thread id', 'Thread thread:project:abc12345 stalled.', 'T3 thread id'),
+            ('live T3 mcp uuid', 'Session mcp:12345678-1234-1234-1234-123456789abc ran.', 'T3 thread id'),
+            ('synthetic T3 thread syn', 'Thread thread:project:syn-1 passed.', None),
+            ('synthetic T3 thread web', 'Thread thread:project:web-1 passed.', None),
+            ('generic mcp prose', 'Configure mcp:server locally.', None),
+        ]
+        for description, body, kind in cases:
+            with self.subTest(case=description):
+                self.assert_public_text(body, kind)
+
     def assert_public_text(self, body, kind):
         self.put('fixture.md', body)
         result = self.run_cli('check', 'fixture.md')

@@ -201,6 +201,10 @@ PATTERNS = (
     ('thread id', re.compile(r'(?<![A-Za-z0-9])thr' + ID_SUFFIX)),
     ('loop id', re.compile(r'(?<![A-Za-z0-9])loop' + ID_SUFFIX)),
     ('CloudRoom id', re.compile(r'(?<![A-Za-z0-9])(?:proj|prj|mch|usr|acct|auto|cr)' + ID_SUFFIX)),
+    ('sandbox id', re.compile(r'(?<![A-Za-z0-9])bx' + ID_SUFFIX)),
+    ('T3 thread id', re.compile(
+        r'(?<![A-Za-z0-9])(?:thread:project:(?!(?:syn|web)(?![A-Za-z0-9]))[A-Za-z0-9_-]+'
+        r'|mcp:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})')),
     ('token shape', re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+'
                                r'|AKIA[0-9A-Z]{16}|(?:sk|xox[baprs])-[A-Za-z0-9_-]{16,})')),
     ('quoted decision words', re.compile(r'(?<!\*)\*\*(?=\S)(?:(?!\*\*).)+?:\*\*[ \t]*\\?["“”]')),
@@ -212,7 +216,20 @@ CLOSEDWIZ_URL = re.compile(r'''https?://github\.com/jparker2006/ClosedWiz/[^\s"'
 CLOSEDWIZ_POINTER = re.compile(
     r'https://github\.com/jparker2006/ClosedWiz/(?:issues|pull)/[1-9][0-9]*#issuecomment-[1-9][0-9]*')
 GRILL_PATH = re.compile(r'''(?<![A-Za-z0-9._-])docs/grills/[^\s"'\x60<>()\[\]{}]*''')
+PRIVATE_PATH = re.compile(r'''(?<![A-Za-z0-9._-])private/[^\s"'\x60<>()\[\]{}]*''')
+URL_SPAN = re.compile(r'''https?://[^\s"'\x60<>)\]]+''', re.I)
+MACOS_PRIVATE_SYSTEM = {'tmp', 'var', 'etc'}
 PROSE_PUNCTUATION = '.,;:!?'
+
+
+def is_macos_system_private(line, match, path):
+    start = match.start()
+    if start < 1 or line[start - 1] != '/':
+        return False
+    if start >= 2 and line[start - 2] not in ' \t"\'`(<[=:,;':
+        return False
+    first = path[len('private/'):].split('/', 1)[0]
+    return first in MACOS_PRIVATE_SYSTEM
 
 
 def private_kinds(line):
@@ -231,6 +248,11 @@ def private_kinds(line):
     if any(path != 'docs/grills/' and path.partition('#')[0] != 'docs/grills/README.md'
            for path in grill_paths):
         yield 'private grill path'
+    non_url = URL_SPAN.sub(' ', line)
+    if any(path != 'private/' and not is_macos_system_private(non_url, match, path)
+           for match in PRIVATE_PATH.finditer(non_url)
+           for path in (match.group(0).rstrip(PROSE_PUNCTUATION),)):
+        yield 'private folder path'
 
 
 def file_label(path, index):

@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""Check a close-the-loop run, then store it and read the unresolved count.
-
-  close.py read   --plugins <WizPlugins root> --start <UTC> --end <UTC>
-  close.py check  --run <run.json> --pillars <pillars.json> --transcripts <transcripts.json>
-  close.py write  --run <run.json> --plugins <WizPlugins root>
-
-Records follow openwiz.context-engine.v1. Exit 0 ok, 1 refused (reasons on
-stdout, nothing written), 3 the store or ledger could not be read (stderr).
-"""
 import argparse
 import json
 from pathlib import Path
@@ -26,9 +17,7 @@ STATES = {'Done': {'proof'}, 'Ticketed': {'issue'}, 'Decide': {'question', 'reco
           'Reply': {'draft', 'approval', 'sent_by_engine'}, 'Drop': {'reason'}}
 CALL_SECONDS = 60
 TOTAL_SECONDS = 300
-# Runs in a child interpreter so the store is imported only from the
-# WizPlugins root the owner names, never from this package.
-BRIDGE = r'''
+CHILD_STORE_BRIDGE = r'''
 import json, sys
 sys.path.insert(0, sys.argv[1])
 from context.store import store
@@ -138,9 +127,7 @@ def state_errors(name, state, repo, out):
         out.append(f'{name}: Drop needs a reason')
 
 
-def allowed(command, repos):
-    # The only outward step a run takes is creating a Ticketed issue in a
-    # repository the owner named for a pillar. Everything else sends nothing.
+def creates_a_ticketed_issue(command, repos):
     return (isinstance(command, list) and all(isinstance(a, str) for a in command)
             and command[:3] == ['gh', 'issue', 'create'] and len(command) >= 5
             and command[3] == '--repo' and command[4] in repos
@@ -216,7 +203,7 @@ def check(run, pillars, transcripts):
         state_errors(name, record['state'], repos.get(entry['pillar']), out)
     commands = run['commands'] if isinstance(run['commands'], list) else [None]
     for command in commands:
-        if not allowed(command, set(repos.values())):
+        if not creates_a_ticketed_issue(command, set(repos.values())):
             shown = ' '.join(command[:3]) if isinstance(command, list) else 'command'
             out.append(f'{shown}: not allowed: a run sends nothing and only creates Ticketed issues')
     return out
@@ -234,15 +221,14 @@ class Store:
         if left <= 0:
             raise Unreadable('could not read the store: time budget spent')
         try:
-            done = subprocess.run([sys.executable, '-I', '-c', BRIDGE, str(self.plugins)],
+            done = subprocess.run([sys.executable, '-I', '-c', CHILD_STORE_BRIDGE, str(self.plugins)],
                                   input=json.dumps(request), capture_output=True, text=True,
                                   timeout=left)
             reply = json.loads(done.stdout) if done.returncode in (0, 1) else None
         except (OSError, ValueError, subprocess.TimeoutExpired):
             reply = None
-        # Exit 0 carries only a result and exit 1 only a store refusal.
-        expected = {0: {'ok'}, 1: {'error', 'written'}}.get(done.returncode) if reply else None
-        if not isinstance(reply, dict) or set(reply) != expected:
+        envelope_by_exit = {0: {'ok'}, 1: {'error', 'written'}}.get(done.returncode) if reply else None
+        if not isinstance(reply, dict) or set(reply) != envelope_by_exit:
             raise Unreadable('could not read the store')
         return reply
 
@@ -302,7 +288,9 @@ def ledger_count(store):
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(prog='close.py')
+    parser = argparse.ArgumentParser(
+        prog='close.py', description='Check a close-the-loop run, store it through the WizPlugins store and '
+        'print the ledger unresolved count. Exit 0 ok, 1 refused with nothing written, 3 unreadable.')
     sub = parser.add_subparsers(dest='cmd', required=True)
     r = sub.add_parser('read')
     r.add_argument('--plugins', required=True)

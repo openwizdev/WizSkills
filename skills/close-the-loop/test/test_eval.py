@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Eval for close-the-loop on the synthetic set (C5 of spec #3737).
-
-The recorded run in evals/synthetic must pass close.py's check; each mutation
-below is a plausible bad run and must be refused by that same check. The
-write tests drive close.py against a stand-in store, proving that a refused,
-conflicting or unreadable run writes nothing and an identical retry keeps the
-stored records.
-"""
 import copy
 import json
 import os

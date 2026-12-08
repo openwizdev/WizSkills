@@ -1034,9 +1034,9 @@ class FinishedNonDriverReview(unittest.TestCase):
             (1, f'launch-fleet: review started {SHA}'),
             (2, f'VERDICT: CHANGES at {SHA}'),
         ]
-        threads = [{'id': 'thr_rev1', 'title': f'Review #31 at {SHA[:12]}'}]
+        threads = [{'id': 'thr_synreviewer', 'title': f'Review #31 at {SHA[:12]}'}]
         nodes = self.annotate(rows, threads=threads)
-        self.assertEqual(nodes[0]['resolvedThread'], 'thr_rev1')
+        self.assertEqual(nodes[0]['resolvedThread'], 'thr_synreviewer')
         self.assertIsNone(nodes[0]['recordError'])
         self.assertFalse(nodes[0].get('reviewClosed'))
 
@@ -1068,16 +1068,16 @@ class FinishedNonDriverReview(unittest.TestCase):
             'thread discovery is out of reach',
         )
         two_threads = [
-            {'id': 'thr_rev1', 'title': f'Review #31 at {SHA[:12]}'},
-            {'id': 'thr_rev2', 'title': f'Review #31 at {SHA[:12]}'},
+            {'id': 'thr_synreviewer', 'title': f'Review #31 at {SHA[:12]}'},
+            {'id': 'thr_synsecond', 'title': f'Review #31 at {SHA[:12]}'},
         ]
         self.assertEqual(
             self.annotate(settled, threads=two_threads)[0]['recordError'],
             f'two threads match review:31:{SHA}',
         )
-        disagree = [{'id': 'thr_rev2', 'title': f'Review #31 at {SHA[:12]}'}]
+        disagree = [{'id': 'thr_synsecond', 'title': f'Review #31 at {SHA[:12]}'}]
         self.assertEqual(
-            self.annotate(settled, threads=disagree, state={f'review:31:{SHA}': 'thr_rev1'})[0]['recordError'],
+            self.annotate(settled, threads=disagree, state={f'review:31:{SHA}': 'thr_synreviewer'})[0]['recordError'],
             f'private state and CloudRoom disagree for review:31:{SHA}',
         )
 

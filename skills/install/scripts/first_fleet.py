@@ -394,11 +394,6 @@ def driver_answer(env, adapters, name):
     return version, None
 
 
-def local_driver(env, adapters):
-    """KN3's local driver (#1368, OpenWiz 583f2ae): its `version` answer, or None."""
-    return driver_answer(env, adapters, 'local')[0]
-
-
 def installed_drivers(env, adapters):
     """Every driver in the build's adapters folder, by name, each its `version` answer or why not (DW9, #2006).
 

@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
+import importlib.util
 import json
 import re
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+_links_spec = importlib.util.spec_from_file_location("dream_cycle_links", HERE.parent / "scripts" / "links.py")
+_links = importlib.util.module_from_spec(_links_spec)
+_links_spec.loader.exec_module(_links)
+_no_duplicates = _links._no_duplicates
 ROOT = HERE.parents[2]
 CONTRACT_MD = ROOT / "contracts" / "dream-cycle.v1.md"
 SCHEMA_PATH = ROOT / "contracts" / "dream-cycle.v1.schema.json"
@@ -56,17 +61,6 @@ REPORT_SECTIONS = [
     "## Unconfirmed reads",
     "## Tickets filed",
 ]
-
-
-def _no_duplicates(pairs):
-    seen = set()
-    out = {}
-    for key, value in pairs:
-        if key in seen:
-            raise ValueError(f"duplicate key: {key}")
-        seen.add(key)
-        out[key] = value
-    return out
 
 
 def parse_json_strict(raw):

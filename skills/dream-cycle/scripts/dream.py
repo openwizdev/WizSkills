@@ -2,10 +2,16 @@
 import argparse
 from collections import Counter, defaultdict
 from datetime import date
+import importlib.util
 import json
 from pathlib import Path
 import re
 import sys
+
+_links_spec = importlib.util.spec_from_file_location("dream_cycle_links", Path(__file__).resolve().with_name("links.py"))
+_links = importlib.util.module_from_spec(_links_spec)
+_links_spec.loader.exec_module(_links)
+_no_duplicates = _links._no_duplicates
 
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 LINE_RE = re.compile(r"^[^\x00-\x1f\x7f]+$")
@@ -70,17 +76,6 @@ VERDICT_KEYS = frozenset({
 LINK_END_KEYS = frozenset({"ref", "quote", "seen"})
 
 MAX_LINK_CARDS = 15
-
-
-def _no_duplicates(pairs):
-    seen = set()
-    out = {}
-    for key, value in pairs:
-        if key in seen:
-            raise ValueError(f"duplicate key: {key}")
-        seen.add(key)
-        out[key] = value
-    return out
 
 
 def parse_json_strict(raw):

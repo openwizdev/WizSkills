@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import runpy
 import shlex
-import stat
 import subprocess
 import sys
 import tempfile

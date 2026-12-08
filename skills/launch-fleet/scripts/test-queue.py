@@ -51,6 +51,16 @@ if rest[:1] == ['graphql']:
     if served >= len(pages):
         sys.exit('HTTP 502: no such page')
     page = pages[served]
+    if isinstance(page, dict):
+        pr = (((page.get('data') or {}).get('repository') or {}).get('pullRequest'))
+        if isinstance(pr, dict) and isinstance(pr.get('mergeQueueEntry'), dict):
+            hc = pr['mergeQueueEntry'].get('headCommit')
+            wants_parents = bool(re.search(
+                r'\bmergeQueueEntry\s*\{\s*headCommit\s*\{[^{}]*\bparents\s*\(\s*first\s*:\s*2\s*\)\s*\{\s*nodes\s*\{\s*oid\s*\}\s*\}',
+                query[0]))
+            if isinstance(hc, dict) and 'parents' in hc and not wants_parents:
+                page = json.loads(json.dumps(page))
+                page['data']['repository']['pullRequest']['mergeQueueEntry']['headCommit'].pop('parents', None)
     sys.stdout.write(page if isinstance(page, str) else json.dumps(page))
     sys.exit(0)
 if method not in (None, 'GET') or any(a in ('-f', '-F', '--field') for a in rest):
@@ -348,6 +358,45 @@ class Queue(unittest.TestCase):
                 r = subprocess.run([str(self.root / 'bin/gh'), *argv], capture_output=True, text=True, env=env)
                 self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.calls('write'), writes)
+
+    def test_5323_merge_group_queue_entry_matches_second_parent(self):
+        base, group, other = '1' * 40, '2' * 40, 'b' * 40
+
+        def queued_with(head_commit):
+            value = fixture('2253-requeued')
+            node(value)['mergeQueueEntry'] = {'headCommit': head_commit}
+            return value
+
+        for name, head_commit in [
+            ('merge-group second parent matches head',
+             {'oid': group, 'parents': {'nodes': [{'oid': base}, {'oid': HEAD}]}}),
+            ('direct 2-parent head commit',
+             {'oid': HEAD, 'parents': {'nodes': [{'oid': base}, {'oid': other}]}}),
+        ]:
+            with self.subTest(queued=name):
+                self.log.write_text('')
+                self.verdict(queued_with(head_commit), 'queued', 0)
+
+        for name, head_commit, why in [
+            ('merge-group second parent is another head',
+             {'oid': group, 'parents': {'nodes': [{'oid': base}, {'oid': other}]}}, 'in the queue at'),
+            ('first-parent-only match refused',
+             {'oid': group, 'parents': {'nodes': [{'oid': HEAD}, {'oid': other}]}}, 'in the queue at'),
+            ('single-parent commit whose parent is head refused',
+             {'oid': group, 'parents': {'nodes': [{'oid': HEAD}]}}, 'in the queue at'),
+            ('null headCommit fails closed', None, 'queue entry'),
+            ('null parents fails closed', {'oid': HEAD, 'parents': None}, 'queue entry'),
+            ('non-list parents nodes fails closed', {'oid': HEAD, 'parents': {'nodes': 'bad'}}, 'queue entry'),
+            ('malformed parent sha fails closed',
+             {'oid': group, 'parents': {'nodes': [{'oid': base}, {'oid': 'not-a-sha'}]}}, 'queue entry'),
+            ('three parents fails closed',
+             {'oid': HEAD, 'parents': {'nodes': [{'oid': base}, {'oid': HEAD}, {'oid': other}]}}, 'queue entry'),
+            ('unexpected key on headCommit fails closed',
+             {'oid': HEAD, 'parents': {'nodes': [{'oid': base}, {'oid': other}]}, 'extra': 1}, 'queue entry'),
+        ]:
+            with self.subTest(refused=name):
+                self.log.write_text('')
+                self.unknown(queued_with(head_commit), why)
 
 
 if __name__ == '__main__':

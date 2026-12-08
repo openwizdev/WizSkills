@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1142
+CASES=1145
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -2217,6 +2217,24 @@ log_has 'cross-repository PR claim: mixed links retain the linked ticket when it
 expect 'cross-repository PR claim: mixed links with an unreadable linked issue cannot authorize review' 2 check.json "$MIXED_CLAIM" FAKE_GH_FAIL=graphql_Item_number=20 -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
 fleet.sh: the GitHub query Item failed
 EOF
+
+CLAIM633_RELIES='issue(13; .body = "**Relies on:** `contracts/widget.v1.md`") | contract23'
+expect 'PR review claim merges: same-repo review claim skips merges and file-list scan (#633)' 0 check.json "pr31 | $CLAIM633_RELIES | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\")" FAKE_GH_FAIL=graphql_Merged -- claim 31 3105 <<EOF
+go #31
+EOF
+log_has 'PR review claim merges: same-repo review claim skips merges and file-list scan (#633)' 0 '^graphql Merged '
+log_has 'PR review claim merges: same-repo review claim skips merges and file-list scan (#633)' 0 '^files '
+expect 'PR review claim merges: cross-repo review claim skips merges and file-list scan (#633)' 0 check.json "$TOOLS_CLAIM | $CLAIM633_RELIES" FAKE_GH_FAIL=graphql_Merged -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
+go synthetic-owner/synthetic-tools#31
+EOF
+log_has 'PR review claim merges: cross-repo review claim skips merges and file-list scan (#633)' 0 '^graphql Merged '
+log_has 'PR review claim merges: cross-repo review claim skips merges and file-list scan (#633)' 0 '^files '
+expect 'PR review claim merges: wake still reads merges for contract-change notes (#633)' 0 check.json "pr31 | issue(12; .body = \"**Relies on:** \`contracts/widget.v1.md\`\") | contract23" -- wake 31 <<EOF
+note #12: contracts/widget.v1.md changed in #23; tell its builder, thread thr_syn12
+review #31 for #12 at $S31: first review
+EOF
+log_has 'PR review claim merges: wake still reads merges for contract-change notes (#633)' 1 '^graphql Merged '
+log_has 'PR review claim merges: wake still reads merges for contract-change notes (#633)' 1 '^files 23$'
 
 ### #1340: a machine plan approval starts the fleet; the video's comments steer it
 

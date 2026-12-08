@@ -3143,12 +3143,14 @@ if [ "$cmd" = claim ] && [ -n "${CLAIM_REPO:-}" ]; then
   fi
 fi
 
+CLAIM_IS_TICKET=''
 if [ "$cmd" = wake ] || { [ "$cmd" = claim ] && [ -z "${CLAIM_REPO:-}" ]; }; then
   items
   settings
   wake_world
   # A start claim on a ticket reads every fleet'"'"'s open work (F6, #1353).
   if [ "$cmd" = claim ] && jq -se --argjson n "$CLAIM_N" 'any(.[]; .number == $n and .subIssuesSummary != null)' "$TMP/items.txt" > /dev/null; then
+    CLAIM_IS_TICKET=1
     active
   fi
 elif [ "$cmd" = claim ] && [ -n "$CLAIM_TARGETED" ]; then
@@ -3193,7 +3195,9 @@ fi
 python3 "$(dirname "$0")/records.py" "$REPO" "$private" < "$TMP/world.json" > "$TMP/resolved.json" \
   && mv "$TMP/resolved.json" "$TMP/world.json" || die "can't resolve fleet records"
 case $cmd in check | wake | spec | every) branches; waits ;; claim) waits ;; esac
-merges
+if [ "$cmd" != claim ] || [ -n "$CLAIM_IS_TICKET" ]; then
+  merges
+fi
 [ "$cmd" = holds ] || { fingerprints; writers; }
 links_read
 selection

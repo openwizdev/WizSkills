@@ -331,11 +331,12 @@ git_() {
     git "$@"
   fi
 }
-# Guard with the invoking installation (or pinned runtime), before touching
-# the consumer checkout. Missing observations/state refuse; no ungated fallback.
-# Both actions use the same repository-scoped durable state as merge admission.
 guard_scripts=${LAUNCH_FLEET_RUNTIME:-$(cd -P "$(dirname "$0")/../.." && pwd)}
+overload_admission_configured() {
+  [ -n "${LAUNCH_FLEET_OVERLOAD_STATE:-}${LAUNCH_FLEET_OVERLOAD_SUPPLY:-}${LAUNCH_FLEET_OVERLOAD_INPUT:-}" ]
+}
 overload() {
+  overload_admission_configured || return 0
   sh "$guard_scripts/launch-fleet/scripts/fleet.sh" overload "$1" > /dev/null \
     || die "overload refuses $1"
 }

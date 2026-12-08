@@ -88,6 +88,7 @@ SUITES = {
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-ops-starts.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-on1.py'],
                      ['sh', 'skills/launch-fleet/scripts/test-loop.sh'],
+                     ['sh', 'skills/launch-fleet/scripts/test-usage-record.sh'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-limit-replacement.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-limit-recovery.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-post.py'],
@@ -106,6 +107,7 @@ SUITES = {
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-gitread.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-ghcache.py'],
                      ['env', '-u', 'OPENWIZ_GITHUB_APP_KEY', 'python3', '-I', 'skills/launch-fleet/scripts/test-gh-meter.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-propose.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-quiet.py']],
     # Not a skill: the check's own version rule and changesets (WS18).
     'check': [['python3', '-I', 'check/test_notice.py'],

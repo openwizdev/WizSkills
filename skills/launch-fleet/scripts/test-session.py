@@ -865,6 +865,31 @@ class Session(unittest.TestCase):
         self.assertIn('\nmerged: #12 for #5 at %s\n' % HEAD, out[last:])
         self.assertLess(out.index('\nmerged: #12'), out.index('\ncarry on: '))
 
+    def test_no_merge_stops_at_merge_ready_pull_request_prints_head_and_keeps_flag_in_carry_on(self):
+        self.approved()
+        self.tickets(6)
+        out = self.ended(self.session('--no-merge'), 3)
+        self.assertEqual(self.records(6), ['launch-fleet: started'])
+        self.assertEqual(self.merges(), [])
+        self.assertIn('needs you: build-and-review-only (--no-merge): merge-ready pull request #12 for #5 at ' + HEAD, out)
+        carry = [line for line in out.splitlines() if line.startswith('carry on: ')]
+        self.assertEqual(len(carry), 1)
+        self.assertIn('--no-merge', carry[0])
+
+    def test_no_merge_waits_for_ci_to_turn_green_before_stopping_without_merging(self):
+        self.approved()
+        self.tickets(6)
+        self.comment(6, 'launch-fleet: started')
+        self.change(lambda w: w['prs']['12']['checks'][0].update(status='IN_PROGRESS', conclusion=None))
+        process = self.session('--no-merge', '--idle', '4', '--poll', '0.1')
+        time.sleep(0.5)
+        self.assertIsNone(process.poll())
+        self.assertEqual(self.merges(), [])
+        self.change(lambda w: w['prs']['12']['checks'][0].update(status='COMPLETED', conclusion='SUCCESS'))
+        out = self.ended(process, 3)
+        self.assertEqual(self.merges(), [])
+        self.assertIn('merge-ready pull request #12 for #5 at ' + HEAD, out)
+
     def test_a_pull_request_that_turns_green_while_a_builder_runs_merges_on_the_next_ci_poll(self):
         self.approved()
         self.tickets(6)

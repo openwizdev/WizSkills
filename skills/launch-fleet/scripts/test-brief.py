@@ -79,7 +79,7 @@ class Brief(unittest.TestCase):
                 self.assertIn(lookup(skill), text)
         code, text = brief('tick', 'synthetic-owner/synthetic-repo', 'thr_syn-orch')
         self.assertTrue(text.endswith("do its Each wake section for the due lines below. "
-                                      "The orchestrator's thread is thr_syn-orch. " + PASS_REPO), text)
+                                      + PASS_REPO + ' ' + REPORT_TARGET), text)
         answer = 'https://github.com/synthetic-owner/synthetic-code/pull/31#issuecomment-5001'
         for value in ('none', answer):
             with self.subTest(answer=value):
@@ -265,7 +265,7 @@ class Token(unittest.TestCase):
 
     def test_with_no_service_every_brief_is_exactly_as_today(self):
         expected = ('You are the builder for %s. Use the build-ticket skill. ' % TICKET + lookup_build() + '. '
-                    + PASS_REPO)
+                    + PASS_REPO + ' ' + REPORT_TARGET)
         for env in ({}, {'OPENWIZ_TOKEN_SERVICE': ''}):
             with self.subTest(env=env):
                 self.assertEqual(brief('builder', TICKET, **env), (0, expected))
@@ -378,7 +378,7 @@ class Snapshot(unittest.TestCase):
 
     def test_without_the_option_the_brief_is_byte_for_byte_today(self):
         expected = ('You are the builder for %s. Use the build-ticket skill. ' % TICKET + lookup_build() + '. '
-                    + PASS_REPO + '\n')
+                    + PASS_REPO + ' ' + REPORT_TARGET + '\n')
         r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), 'builder', TICKET],
                            capture_output=True, timeout=30,
                            env={k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_')})
@@ -574,7 +574,7 @@ class QuietChat(unittest.TestCase):
                 (kind, repo, 'thr_syn-a b'),
                 (kind, repo, 'thr_syn-orch', 'thr_syn-extra'),
                 (kind, 'synthetic-owner/synthetic-repo;echo hi', 'thr_syn-orch'),
-                (kind, repo, '--snapshot', '/tmp/no-such.json'),
+                (kind, repo, '--snapshot', '/synthetic/no-such.json'),
             ):
                 with self.subTest(bad=bad):
                     r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), *bad],

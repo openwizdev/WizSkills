@@ -283,7 +283,7 @@ class Session(unittest.TestCase):
         self.scripts.mkdir(parents=True)
         shutil.copyfile(HERE / 'session.py', self.scripts / 'session.py')
         for name in ('host.py', 'post.py', 'status.py', 'brief.py', 'heartbeat.py', 'ops-starts.py', 'effects.py',
-                     'records.py', 'grants.py'):
+                     'records.py', 'grants.py', 'checks.py'):
             (self.scripts / name).symlink_to(HERE / name)
         self.program(self.scripts / 'fleet.sh', FAKE_FLEET)
         (self.scripts / 'merge.py').write_text(FAKE_MERGE)

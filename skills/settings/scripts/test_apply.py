@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Tests for skills/settings/scripts/apply.py against an openwiz.settings-cli.v1 fake."""
 import json
 import os
 from pathlib import Path
@@ -364,7 +363,6 @@ class ApplyScriptTest(unittest.TestCase):
             self.assertEqual(saved['settings']['roles']['reviewer']['effort'], 'medium')
             calls = read_calls(log_file)
             self.assertEqual(calls[-1], ['settings', 'undo', '1', '--by', 'Wiz chat', '--json'])
-            # Safe retry without simulated failure succeeds cleanly.
             env.pop('FAKE_FAIL_ON_PATH')
             res2 = run_apply(['set', '--changes-json', json.dumps([{'path': 'roles.reviewer.effort', 'value': 'high'}])], env)
             self.assertEqual(res2.returncode, 0, res2.stderr)
@@ -406,14 +404,12 @@ class ApplyScriptTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='wizskills-settings-') as raw:
             tmp = Path(raw)
             _, state_file, log_file, env = make_env(tmp, DEFAULT_STATE)
-            # Declined proposal makes zero set calls.
             no_res = run_apply(['proposal', '--proposal-json', proposal, '--approved', 'no'], env)
             self.assertEqual(no_res.returncode, 0, no_res.stderr)
             self.assertIn('unchanged', no_res.stdout.lower())
             self.assertNotIn("say 'undo'", no_res.stdout.lower())
             self.assertEqual(read_calls(log_file), [])
 
-            # Failed read prevents write and preserves state; retry succeeds.
             bad_env = dict(env, FAKE_FAIL_SHOW='1')
             fail_res = run_apply(['proposal', '--proposal-json', proposal, '--approved', 'yes'], bad_env)
             self.assertEqual(fail_res.returncode, 1)
@@ -431,7 +427,6 @@ class ApplyScriptTest(unittest.TestCase):
                 'high',
             )
 
-            # Re-applying the same proposal now that current != medium refuses without writing.
             stale_res = run_apply(['proposal', '--proposal-json', proposal, '--approved', 'yes'], env)
             self.assertEqual(stale_res.returncode, 5)
             self.assertNotIn('changed ', stale_res.stdout.lower())

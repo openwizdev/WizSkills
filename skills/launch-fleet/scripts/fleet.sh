@@ -2126,17 +2126,18 @@ def ticket_lines_now($s): . as $t
          elif .comments.pageInfo.hasPreviousPage then look(.number; $rs; history_why)
          elif any($rs[]; .error != null) then ([$rs[] | select(.error != null) | .error] | unique[] | look($p.number; $rs; .))
          elif $c.statusCheckRollup != null and $c.statusCheckRollup.contexts.pageInfo.hasNextPage != false then look(.number; $rs; "check contexts could not be read in full")
-         # GitHub shortens messageHeadline; the hand-back marker may be beyond
-         # its ellipsis. Read the full subject, never a green word in the body.
-         elif (($c.message // "" | split("\n")[0] // "") | test("\\bgreen\\b"; "i") | not) then empty
          else
            ($c.statusCheckRollup | required_ci(repo_checks($p))) as $ci
+           # GitHub shortens messageHeadline; the hand-back marker may be beyond
+           # its ellipsis. Read the full subject, never a green word in the body.
+           | (($c.message // "" | split("\n")[0] // "") | test("\\bgreen\\b"; "i")) as $handback
            | ([$p.comments.nodes[] | select(.body | startswith("VERDICT: "))
                 | select(.body | first_line | test("^VERDICT: (APPROVE|CHANGES) at [0-9a-f]{7,39}\\s*$"; "i") | not)]
               | max_by(.databaseId)) as $v
            | ([$v.body // "" | first_line | capture("^VERDICT: (?<verdict>APPROVE|CHANGES) at (?<commit>[0-9a-f]{40})\\s*$")] | first) as $verdict
            | [$p.comments.nodes[] | select(.body | has_head_verdict($head)) | .databaseId] as $reported
-           | if $ci == "unreadable" then
+           | if ($handback | not) and $ci != "failed" then empty
+             elif $ci == "unreadable" then
                look($p.number; $rs; "can'"'"'t read required CI checks for \($p.repository.nameWithOwner) from docs/agents/fleet.md")
              elif $ci != "green" then
                (if $ci == "failed" and (any($rs[]; (.r | test("^CI failure sent\\b")) and (.r | names($head))) | not) then
@@ -2145,7 +2146,7 @@ def ticket_lines_now($s): . as $t
                  elif $W.base == null then "base read"
                  else base_lines($at; $rs; $head; $c; $t | bthread) end
                 else empty end),
-               (if $p.isMergeQueueEnabled == true and $verdict.verdict == "APPROVE" and $verdict.commit == $head
+               (if $handback and $p.isMergeQueueEnabled == true and $verdict.verdict == "APPROVE" and $verdict.commit == $head
                    and any($p.comments.nodes[]; .body | split("\n")[0] | test("^launch-fleet: merge queued " + $head + "\\b"))
                    and (any($rs[]; kind("merge blocked") | .r | names($head)) | not) then
                   "merge \($at): exact-head queue receipt; run merge.py merge to read the drop, skipping merge.py admit"

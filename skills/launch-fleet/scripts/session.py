@@ -621,7 +621,7 @@ class Session:
         return (text, entries) if entries else None
 
     def roster_assignment(self, roster, number, skill, harness, model, row):
-        if roster is None or row is None:
+        if roster is None or row is None or model is None:
             return None, None
         text, entries = roster
         try:

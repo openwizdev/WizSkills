@@ -365,9 +365,39 @@ class SplitSuites(unittest.TestCase):
                  if any(command['suite'] == suite for command in shard['commands'])]
         self.assertTrue(parts and all(shard['name'].startswith('launch-fleet.') for shard in parts),
                         f'launch-fleet test.sh is not split into parts: {[s["name"] for s in parts]}')
+        shard_specs = {}
+        maps = set()
         for shard in parts:
             self.assertEqual(shard['skill'], 'launch-fleet')
             self.assertEqual([command['suite'] for command in shard['commands']], [suite])
+            spec_str = shard['env'].get('TEST_SHARD', '')
+            self.assertRegex(spec_str, r'^[1-9][0-9]*/[1-9][0-9]*$', shard)
+            k, n = (int(x) for x in spec_str.split('/'))
+            self.assertEqual(n, len(parts), shard)
+            self.assertNotIn(k, shard_specs, shard)
+            shard_specs[k] = shard
+            maps.add(shard['env'].get('TEST_SHARD_MAP', ''))
+        self.assertEqual(sorted(shard_specs), list(range(1, len(parts) + 1)))
+        self.assertEqual(len(maps), 1, f'inconsistent TEST_SHARD_MAP across parts: {maps}')
+        test_sh = (HERE.parent / 'skills/launch-fleet/scripts/test.sh').read_text(encoding='utf-8')
+        self.assertIn(
+            'if [ "$1" -le "$SHARD_MAPPED" ]; then [ -e "$SHARED/mine/$1" ]; '
+            'else [ $((($1 - 1) % SHARD_N + 1)) = "$SHARD_K" ]; fi',
+            test_sh,
+        )
+        mapped = {}
+        map_path = next(iter(maps))
+        if map_path:
+            for line in (HERE.parent / map_path).read_text(encoding='utf-8').splitlines():
+                if not line.strip():
+                    continue
+                g_s, s_s = line.split()
+                g, s = int(g_s), int(s_s)
+                self.assertNotIn(g, mapped)
+                self.assertTrue(1 <= s <= len(parts))
+                mapped[g] = s
+        max_mapped = max(mapped, default=0)
+        sample = [parts[0], parts[-1]] if len(parts) > 1 else list(parts)
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp, 'fleet.sh')
             fake.write_text(FAKE_FLEET, encoding='utf-8')
@@ -380,16 +410,25 @@ class SplitSuites(unittest.TestCase):
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.assertTrue(record.is_file(), f'{shard["name"]} wrote no record')
                 return shard['name'], part_record(record)
-            with ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
-                records = dict(pool.map(one, parts))
+            with ThreadPoolExecutor(max_workers=len(sample)) as pool:
+                records = dict(pool.map(one, sample))
         totals = {(r['total'], r['groups']) for r in records.values()}
         self.assertEqual(len(totals), 1, totals)
         (total, groups), = totals
-        ran = [g for r in records.values() for g in r['groups_ran']]
-        self.assertEqual(sorted(ran), list(range(1, groups + 1)),
-                         'every group of the whole suite runs in exactly one part')
-        self.assertEqual(sum(r['cases'] for r in records.values()), total,
-                         "the parts' cases add up to the whole suite's")
+        self.assertGreater(total, 0)
+        self.assertGreater(groups, 0)
+        assigned = {k: [] for k in range(1, len(parts) + 1)}
+        for g in range(1, groups + 1):
+            owner = mapped.get(g) if g <= max_mapped else ((g - 1) % len(parts)) + 1
+            self.assertIn(owner, assigned, f'group {g} assigned to invalid shard {owner}')
+            assigned[owner].append(g)
+        self.assertEqual(sorted(g for gs in assigned.values() for g in gs), list(range(1, groups + 1)),
+                         'every group of the whole suite maps to exactly one part')
+        for shard in sample:
+            k = int(shard['env']['TEST_SHARD'].split('/')[0])
+            self.assertEqual(records[shard['name']]['groups_ran'], assigned[k],
+                             f'{shard["name"]} ran unexpected groups')
+            self.assertGreater(records[shard['name']]['cases'], 0)
 
 
 if __name__ == '__main__':

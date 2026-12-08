@@ -10,6 +10,7 @@ if any fails or is missing, 2 on arguments. Python 3.11+ standard library,
 POSIX `sh`; no network, no secret, no file outside the tree.
 """
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -619,7 +620,15 @@ def marketplace(root, version, out):
 
 def clean_env():
     return {k: v for k, v in os.environ.items() if k not in ('GH_TOKEN', 'GITHUB_TOKEN',
-            'TEST_ONLY', 'TEST_EXPECTED', 'TEST_PASS', 'TEST_WORKER', 'LIST_CASES')}
+            'TEST_ONLY', 'TEST_EXPECTED', 'TEST_PASS', 'TEST_WORKER', 'LIST_CASES',
+            'WIZSKILLS_UNIT_JOBS', 'WIZSKILLS_UNIT_SHARD')}
+
+
+def check_jobs():
+    raw = os.environ.get('CHECK_JOBS', '').strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return min(4, os.cpu_count() or 1)
 
 
 def command_path(command):
@@ -657,24 +666,25 @@ def unittest_file(path):
 # An isolated interpreter collects each matched file, counts its actual cases,
 # then executes the collection. A successful empty collection is still a failure.
 UNIT_RUNNER = r"""
-import importlib.util, pathlib, sys, unittest
+from concurrent.futures import ThreadPoolExecutor
+import importlib.util, os, pathlib, subprocess, sys, tempfile, unittest
 folder, pattern = sys.argv[1:]
 loader = unittest.TestLoader()
 if pattern == 'test*.py':
     suite = loader.discover(folder, pattern=pattern)
 else:
-    # discover ignores filenames such as test-effects.py even with an exact
-    # pattern. Explicitly listed files need a loader that accepts their names.
     spec = importlib.util.spec_from_file_location('listed_suite', pathlib.Path(folder) / pattern)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     suite = loader.loadTestsFromModule(module)
 counts = {}
+cases = []
 def count(item):
     if isinstance(item, unittest.TestSuite):
         for child in item: count(child)
     else:
+        cases.append(item)
         module = sys.modules.get(type(item).__module__)
         file = getattr(module, '__file__', None)
         if file:
@@ -684,8 +694,54 @@ count(suite)
 empty = [p for p in pathlib.Path(folder).glob(pattern) if not counts.get(p.resolve(), 0)]
 for path in sorted(empty):
     print('suite collection: zero tests: ' + path.as_posix(), flush=True)
+if empty:
+    sys.exit(1)
+raw_jobs = os.environ.get('WIZSKILLS_UNIT_JOBS', '1').strip()
+jobs = int(raw_jobs) if raw_jobs.isdigit() and int(raw_jobs) > 0 else 1
+if jobs > 1 and len(cases) >= max(jobs * 4, 12):
+    n = min(jobs, len(cases))
+    worker = (
+        "import importlib.util, os, pathlib, sys, unittest\n"
+        "folder, pattern = sys.argv[1:]\n"
+        "idx_s, total_s = os.environ['WIZSKILLS_UNIT_SHARD'].split('/')\n"
+        "slot, total = int(idx_s), int(total_s)\n"
+        "loader = unittest.TestLoader()\n"
+        "if pattern == 'test*.py':\n"
+        "    suite = loader.discover(folder, pattern=pattern)\n"
+        "else:\n"
+        "    spec = importlib.util.spec_from_file_location('listed_suite', pathlib.Path(folder) / pattern)\n"
+        "    module = importlib.util.module_from_spec(spec)\n"
+        "    sys.modules[spec.name] = module\n"
+        "    spec.loader.exec_module(module)\n"
+        "    suite = loader.loadTestsFromModule(module)\n"
+        "items = []\n"
+        "def walk(x):\n"
+        "    if isinstance(x, unittest.TestSuite):\n"
+        "        for child in x: walk(child)\n"
+        "    else:\n"
+        "        items.append(x)\n"
+        "walk(suite)\n"
+        "mine = [c for i, c in enumerate(items) if i % total == slot]\n"
+        "result = unittest.TextTestRunner().run(unittest.TestSuite(mine))\n"
+        "sys.exit(0 if result.wasSuccessful() else 1)\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        script = pathlib.Path(tmp) / 'unit_worker.py'
+        script.write_text(worker, encoding='utf-8')
+        def run_slot(slot):
+            env = {**os.environ, 'WIZSKILLS_UNIT_SHARD': f'{slot}/{n}', 'WIZSKILLS_UNIT_JOBS': '1'}
+            p = subprocess.run([sys.executable, '-I', str(script), folder, pattern],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            return p.returncode, p.stdout
+        with ThreadPoolExecutor(max_workers=n) as pool:
+            outcomes = list(pool.map(run_slot, range(n)))
+    for _, output in outcomes:
+        if output:
+            sys.stderr.write(output)
+    sys.stderr.flush()
+    sys.exit(0 if all(code == 0 for code, _ in outcomes) else 1)
 result = unittest.TextTestRunner().run(suite)
-sys.exit(0 if result.wasSuccessful() and not empty else 1)
+sys.exit(0 if result.wasSuccessful() else 1)
 """
 
 
@@ -741,17 +797,64 @@ def invocation(root, name, command):
     return {'suite': list(command), 'argv': argv, 'cwd': cwd}
 
 
+def command_weight(root, command):
+    rel, folder = command_path(command)
+    target = root / rel
+    try:
+        if folder:
+            return sum(p.stat().st_size for p in target.glob('test*.py') if p.is_file())
+        return target.stat().st_size
+    except OSError:
+        return 0
+
+
 def suites(root, names=None):
     unlisted = unlisted_tests(root)
     for rel in unlisted:
         print(f'suite inventory: {rel}: unlisted', flush=True)
     failed = bool(unlisted)
+    workers = check_jobs()
+    base_env = clean_env()
     for name, row, commands, env in rows():
         if names is not None and name not in names:
             continue
-        for command in commands:
-            shown = ' '.join(command)
-            run = invocation(root, row, command)
+        specs = [(idx, command, ' '.join(command), invocation(root, row, command))
+                 for idx, command in enumerate(commands)]
+        runnable = [item for item in specs if not isinstance(item[3], str)]
+        if workers > 1 and len(runnable) > 4:
+            def exec_one(item):
+                idx, _, _, run = item
+                argv = [sys.executable if run['argv'][0] == 'python3' else run['argv'][0], *run['argv'][1:]]
+                run_env = {**base_env, **env, 'WIZSKILLS_UNIT_JOBS': '1'}
+                started = time.monotonic()
+                try:
+                    proc = subprocess.run(argv, cwd=root / run['cwd'], env=run_env,
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    return idx, proc.returncode, time.monotonic() - started, proc.stdout
+                except OSError:
+                    return idx, None, time.monotonic() - started, ''
+            ordered = sorted(runnable, key=lambda item: (-command_weight(root, item[1]), item[0]))
+            with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
+                outcomes = {idx: (code, seconds, out) for idx, code, seconds, out in pool.map(exec_one, ordered)}
+            for idx, _, shown, run in specs:
+                if isinstance(run, str):
+                    print(run, flush=True)
+                    failed = True
+                    continue
+                print(f'suite {name}: {shown}: running', flush=True)
+                code, seconds, out = outcomes[idx]
+                if out:
+                    sys.stdout.write(out)
+                    sys.stdout.flush()
+                if code is None:
+                    print(f'suite {name}: {shown}: cannot start', flush=True)
+                    failed = True
+                    continue
+                print(f'suite {name}: {shown}: {"pass" if code == 0 else f"fail ({code})"} in {seconds:.1f}s',
+                      flush=True)
+                failed = failed or code != 0
+            continue
+        for _, _, shown, run in specs:
             if isinstance(run, str):
                 print(run, flush=True)
                 failed = True
@@ -760,7 +863,8 @@ def suites(root, names=None):
             print(f'suite {name}: {shown}: running', flush=True)
             started = time.monotonic()
             try:
-                code = subprocess.run(argv, cwd=root / run['cwd'], env={**clean_env(), **env}).returncode
+                run_env = {**base_env, **env, 'WIZSKILLS_UNIT_JOBS': str(workers)}
+                code = subprocess.run(argv, cwd=root / run['cwd'], env=run_env).returncode
             except OSError:
                 print(f'suite {name}: {shown}: cannot start', flush=True)
                 failed = True

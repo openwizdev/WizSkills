@@ -153,6 +153,7 @@ SOURCE_LINES = {
     'keys': ORIGINAL,
     'persona': ORIGINAL,
     'son-of-anton': ORIGINAL,
+    'state-hunt': ORIGINAL,
     'write-driver': ORIGINAL,
     'where-are-we': "**Source:** dot-context's written plan. Not adapted from Matt Pocock's skills.",
 }

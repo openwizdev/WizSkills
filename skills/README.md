@@ -28,6 +28,7 @@ One folder for each skill: `skills/<name>/SKILL.md`, its `agents/openai.yaml`, a
 | [`role-call`](role-call/SKILL.md) |
 | [`setup`](setup/SKILL.md) |
 | [`son-of-anton`](son-of-anton/SKILL.md) |
+| [`state-hunt`](state-hunt/SKILL.md) |
 | [`to-spec`](to-spec/SKILL.md) |
 | [`to-tickets`](to-tickets/SKILL.md) |
 | [`triage`](triage/SKILL.md) |

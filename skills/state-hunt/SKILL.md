@@ -1,6 +1,6 @@
 ---
 name: state-hunt
-description: Find a codebase's implicit state machines, model and check each, and file only bugs proven by a failing test. Use to hunt order-of-steps bugs: races, double starts, stuck states.
+description: Find a codebase's implicit state machines, model and check each, and file only bugs proven by a failing test. Use to hunt order-of-steps bugs such as races and stuck states.
 version: 0.1.0
 ---
 

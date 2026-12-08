@@ -32,6 +32,7 @@
     "./skills/role-call",
     "./skills/setup",
     "./skills/son-of-anton",
+    "./skills/state-hunt",
     "./skills/to-spec",
     "./skills/to-tickets",
     "./skills/triage",

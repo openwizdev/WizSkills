@@ -100,7 +100,7 @@ OPTIONS = {
                   '--reviewer-harness', '--reviewer-model', '--reviewer-effort'}),
     'choose': ({'--state', '--options'}, {'--from-setup'}, {'--harness', '--model', '--effort', '--agents'}),
     'spec': ({'--state', '--spec', '--repo'}, set(), set()),
-    'launch': ({'--state', '--spec'}, {'--yes', '--heartbeat', '--carry-on'}, {'--confirm'}),
+    'launch': ({'--state', '--spec'}, {'--yes', '--heartbeat', '--carry-on', '--no-merge'}, {'--confirm'}),
     'progress': ({'--state', '--spec', '--openwiz'}, set(), set()),
     'detail': ({'--state'}, set(), {'--level'}),
     'next': ({'--state'}, set(), {'--setup-state'}),
@@ -220,6 +220,8 @@ def parse(argv):
         raise Exit(2, 'usage: --yes takes --confirm with the digest of the preview the user said yes to')
     if argv[0] == 'launch' and got.get('--carry-on') and len(got) > 3:
         raise Exit(2, 'usage: launch --carry-on takes only --state and --spec')
+    if argv[0] == 'launch' and got.get('--heartbeat') and got.get('--no-merge'):
+        raise Exit(2, 'usage: --no-merge applies only to a local session launch, not --heartbeat')
     if '--build' in got and not os.path.isabs(got['--build']):
         raise Exit(2, 'usage: --build takes the verified install\'s build folder by absolute path')
     if '--pr' in got and not re.fullmatch(r'[1-9][0-9]{0,9}', got['--pr']):
@@ -2494,6 +2496,9 @@ def launch(got):
         return opt_in(state, spec, env, host, got)
     if got.get('--carry-on'):
         return carry_session(state, spec, env, local, previous)
+    no_merge = bool(got.get('--no-merge'))
+    if no_merge and not local:
+        raise Exit(5, '--no-merge applies only to a local session on this machine; ' + NOTHING)
     if local and previous and previous['spec'] == spec and previous.get('session') and previous['state'] == 'started':
         print('Spec #%d already started once; not starting again.' % spec)
         print(session_line(spec, previous['session']))
@@ -2625,6 +2630,8 @@ def launch(got):
                'tickets': [[n, ready[n]] for n in starts]}
     if driver:
         effects['session' if local else 'heartbeat'] = adapters
+    if local:
+        effects['merge_policy'] = 'no-merge' if no_merge else 'auto-merge'
     digest = hashlib.sha256(json.dumps(effects, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     if got.get('--yes'):
         shown = state.value.get('preview') or {}
@@ -2635,10 +2642,16 @@ def launch(got):
     fleet_thread = '%s %s %s' % (orchestrator['harness'], orchestrator['model'], orchestrator['effort'])
     if not got.get('--yes'):
         if local:
+            if no_merge:
+                policy = ('Build-and-review-only (--no-merge): it merges nothing; at a merge-ready pull request it '
+                          'stops and prints its number and approved head so you can merge it and carry on:')
+            else:
+                policy = ('It merges each pull request automatically after an exact-head approval from its selected '
+                          'reviewer, green required checks and merge admission (add --no-merge to stop at a '
+                          'merge-ready pull request without merging):')
             print("Ready to start the fleet for spec #%d %s through launch-fleet's session runner, in this chat: it "
                   'starts a builder (%s) for each of these tickets, up to 3 at once, and starts each next step the '
-                  'moment a run ends, with no timer. It merges nothing: at an approved, green pull request it stops '
-                  'and shows you how to merge it and carry on:' % (spec, where, agents))
+                  'moment a run ends, with no timer. %s' % (spec, where, agents, policy))
         elif driver:
             print('Ready to start the fleet for spec #%d %s through launch-fleet. A local heartbeat checks GitHub '
                   'every 10 minutes and starts an orchestrator wake (%s) when work is due. '
@@ -2663,7 +2676,9 @@ def launch(got):
         if not state.save():
             raise Exit(10, 'Could not save the preview; ' + NOTHING)
         print('Confirmation: %s' % digest)
-        print("Nothing started. Ask exactly that; on the user's yes, run again with --yes --confirm %s." % digest)
+        flag = ' --no-merge' if no_merge else ''
+        print("Nothing started. Ask exactly that; on the user's yes, run again with%s --yes --confirm %s."
+              % (flag, digest))
         return 12
     starting = teach('The fleet starting', (str(len(starts)),), which=1) if local else None
     state.value['launch'] = {'spec': spec, 'state': 'started' if local else 'authorized', 'effects': digest,
@@ -2672,6 +2687,8 @@ def launch(got):
         state.value['launch']['adapters'] = adapters
     if local:
         state.value['launch']['runner'] = {'harness': PROGRAMS[builder['harness']], 'model': builder['model']}
+        if no_merge:
+            state.value['launch']['runner']['no_merge'] = True
         state.value['launch']['session'] = {'exit': None, 'said': [], 'carry_on': shlex.join(
             ['python3', '-I', *session_argv(state, spec)])}
     if not state.save():
@@ -2700,8 +2717,14 @@ def session_argv(state, spec):
     runner = state.value['launch'].get('runner') or {}
     if runner.get('harness') not in PROGRAMS.values() or not isinstance(runner.get('model'), str):
         return None
-    return [str(SESSION), 'run', state.value['repo'], '--spec', str(spec), '--harness', runner['harness'],
+    no_merge = runner.get('no_merge', False)
+    if not isinstance(no_merge, bool):
+        return None
+    argv = [str(SESSION), 'run', state.value['repo'], '--spec', str(spec), '--harness', runner['harness'],
             '--model', runner['model']]
+    if no_merge:
+        argv.append('--no-merge')
+    return argv
 
 
 def carry_session(state, spec, env, local, launched):

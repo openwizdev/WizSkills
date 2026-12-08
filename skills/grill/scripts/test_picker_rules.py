@@ -73,8 +73,6 @@ class PickerRules(unittest.TestCase):
 
 
 class PickerRoundTrip(test_answer.PickerAnswer):
-    """One card shaped as the picker section says, saved end to end through answer.py."""
-
     def test_card_answer_is_verified_and_saved_once_before_the_next_question(self):
         original = self.prepare()
         self.card["multi"], self.answer["chosen_option_ids"] = False, ["text"]

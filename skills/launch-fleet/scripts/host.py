@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Start, wake and stop builders through the project's chosen host driver (#1371).
 
-  host.py which                              the host docs/agents/host.md chooses, or `host: none`
-  host.py start OWNER/NAME N HARNESS MODEL   start #N's builder through that host's driver
+  host.py which                              the hosts docs/agents/host.md lists, in order, or `host: none`
+  host.py start OWNER/NAME N HARNESS MODEL   start #N's builder on the first of those hosts with room
   host.py wake OWNER/NAME N                  wake #N's run, on the host that started it
   host.py stop OWNER/NAME N                  stop #N's run, on the host that started it
 
-Run from the project checkout. The setting is the one `Host: <name>` line of
+Run from the project checkout. The setting is the one `Host: <names>` line of
 `docs/agents/host.md` on origin's default branch, read at its current tip and
-never from the checkout's copy (records v1, section 6); the driver is
-`$OPENWIZ_ADAPTERS/<name>/driver` (driver v1). Each run is saved privately in
+never from the checkout's copy (records v1, section 6): 1 to 8 comma-separated
+host names, none twice, in the order they are preferred; each host's driver is
+`$OPENWIZ_ADAPTERS/<name>/driver` (driver v1). Without a Roster, a start tries
+the hosts in order (#3034). A refusal in exactly driver v1's full shape (its
+`next` is exactly FULL) is never retried or reported: it goes to the
+owner-only driver log and the next host is tried. Any other refusal or answer
+ends the start on that host, as below. When every host answers full, nothing
+starts and nothing is written but that log: `waits: ...` is printed. Each run is saved privately in
 $LAUNCH_FLEET_RUNS, {"repo": "owner/name", "runs": {"N": {"host", "run"}}},
 before success is printed, so a wake or stop always reaches the driver that
 started the run, even after the setting changes. A start first checks that the
@@ -45,8 +51,10 @@ line: `stopped (driver start failed): the <host> driver refused #N's <start|wake
 when the note or the comment failed (each is tried; the next refusal writes what
 is missing); `refused: <driver's
 error>; next: <its next>` for a stop, or another refusal (nothing was started
-or saved); `no run: ...` (use today's room-cli route); `unknown: ...` (a run
-may exist: reconcile before any retry).
+or saved); `waits: every host is full (<hosts>); the start is tried again on
+the next wake` (nothing was started, saved or reported); `no run: ...` (use
+today's room-cli route); `unknown: ...` (a run may exist: reconcile before any
+retry).
 Exit 2, `host.py: <why>` on stderr: an unreadable setting, driver or runs file,
 or unwritable run state; nothing was started.
 The driver gets the caller's environment unchanged; this script reads no login.
@@ -119,6 +127,9 @@ DRIVER_HARNESS = re.compile(r'[a-z0-9][a-z0-9._-]{0,59}')
 DRIVER_MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._:@+-]{0,59}')
 WHICH_ROSTER = "roster: each start goes to its picked entry's driver"
 ROLES = {'review-ticket': ('reviewer', 'pull request', "pull request's reviewer")}
+FULL = 'this host is full: start on the next host, or wait for a free place'  # driver v1, Full (F1)
+HOSTS = 8                                         # records v1, section 6: at most 8 hosts on the line
+WAITS = 'waits: every host is full (%s); the start is tried again on the next wake'
 
 
 class Unreadable(Exception):
@@ -127,6 +138,10 @@ class Unreadable(Exception):
 
 class Outcome(Exception):
     """Exit 1 with this line."""
+
+
+class Full(Exception):
+    """A start's driver gave driver v1's full refusal (#3034): never retried or reported; the next host is tried."""
 
 
 class Refused(Outcome):
@@ -176,15 +191,19 @@ def setting_text(setting=None):
 
 
 def chosen():
-    """The default branch's setting's host name, or None when the project has no setting file."""
+    """The default branch's setting's host names in preference order, or None when the project has no setting file.
+
+    Records v1, section 6: 1 to 8 comma-separated names, spaces around each ignored, none twice (#3034)."""
     text = setting_text()
     if text is None:
         return None
     lines = re.findall(r'(?m)^Host:[ \t]*(.*?)[ \t]*$', text)
-    if len(lines) != 1 or not NAME.fullmatch(lines[0]) or len(lines[0]) > 40:
-        raise Unreadable('%s needs exactly one `Host: <name>` line, the name in lowercase letters, digits and '
-                         'hyphens' % SETTING)
-    return lines[0]
+    names = [name.strip(' \t') for name in lines[0].split(',')] if len(lines) == 1 else []
+    if not 1 <= len(names) <= HOSTS or len(set(names)) != len(names) \
+            or not all(NAME.fullmatch(name) and len(name) <= 40 for name in names):
+        raise Unreadable('%s needs exactly one `Host: <names>` line: 1 to %d comma-separated hosts, none twice, each '
+                         'in lowercase letters, digits and hyphens' % (SETTING, HOSTS))
+    return names
 
 
 def driver(host):
@@ -490,13 +509,13 @@ def call(host, command, given):
     return answer['run']
 
 
-def tried(host, command, given):
-    """call(), with a refused start or wake tried twice more after BACKOFF (#1446)."""
+def tried(host, command, given, spill=False):
+    """call(), with a refused start or wake tried twice more after BACKOFF (#1446); with spill, a full one never."""
     for wait in BACKOFF if command in RETRIED else ():
         try:
             return call(host, command, given)
         except Refused as refusal:
-            if cant_set(given, refusal):
+            if cant_set(given, refusal) or (spill and full(refusal)):
                 raise
             time.sleep(wait)
     return call(host, command, given)
@@ -504,6 +523,11 @@ def tried(host, command, given):
 
 def cant_set(given, refusal):
     return 'effort' in given and refusal.next == EFFORT_NEXT
+
+
+def full(refusal):
+    """Driver v1's full refusal: told apart from any other by its exact `next` alone (F3)."""
+    return refusal.next == FULL
 
 
 def fleet():
@@ -629,11 +653,16 @@ def clear(repo, n, host, done, skill='build-ticket'):
         raise post.Stop('; '.join(failed))
 
 
-def attempt(repo, n, host, command, given):
-    """tried(); after its last refusal, the Outcome line, with #N told (#1446). The driver's run id."""
+def attempt(repo, n, host, command, given, spill=False):
+    """tried(); after its last refusal, the Outcome line, with #N told (#1446). The driver's run id.
+
+    With spill (a start without a Roster, #3034), a full refusal is logged privately and raises Full, untold."""
     try:
-        return tried(host, command, given)
+        return tried(host, command, given, spill)
     except Refused as refusal:
+        if spill and full(refusal):
+            logged(repo, n, host, command, refusal)
+            raise Full(host)
         if cant_set(given, refusal):
             told(repo, n, host, given, logged(repo, n, host, command, refusal))
         line = "stopped (%s): the %s driver refused #%s's %s 3 times; next: %s" % (FAILED, host, n, command,
@@ -764,7 +793,7 @@ def main(argv):
         os.environ.pop(LEGACY_KEY, None)
     kind = argv[0] if argv else ''
     if kind == 'which' and len(argv) == 1:
-        print('host: %s' % (chosen() or 'none'))
+        print('host: %s' % ', '.join(chosen() or ['none']))
         return 0
     if kind == 'roster' and len(argv) == 1:
         text = setting_text(FLEET_SETTINGS)
@@ -799,21 +828,29 @@ def main(argv):
         DRIVER_ENV = builder_env(repo, n, requester)
     live = 'refused: #%s already has a run on %s; wake or stop it instead'
     if kind == 'start':
-        host = picked['driver'] if picked else chosen()
-        if host is None:
+        hosts = [picked['driver']] if picked else chosen()
+        if hosts is None:
             raise Outcome('refused: no host is chosen in %s' % SETTING)
-        driver(host)
+        for host in hosts:  # every listed host has a driver before any starts
+            driver(host)
         ready(repo)
         if run and not run.get('stopped'):
             raise Outcome(live % (n, run['host']))
         given = dict({'repository': repo, 'ticket': int(n), 'skill': skill, 'harness': argv[3], 'model': argv[4]},
                      **({'effort': effort} if effort else {}))
-        if effort and 'effort' not in can(host):
-            told(repo, n, host, given, False)
+        if effort and 'effort' not in can(hosts[0]):  # a Roster start: one host
+            told(repo, n, hosts[0], given, False)
         if configured():
             DRIVER_ENV = builder_env(repo, n, requester)
         token_step(repo, n, requester)
-        new = attempt(repo, n, host, 'start', given)
+        for host in hosts:
+            try:
+                new = attempt(repo, n, host, 'start', given, spill=not picked)
+                break
+            except Full:
+                continue
+        else:
+            raise Outcome(WAITS % ', '.join(hosts))
 
         def add(runs):
             if runs.get(n) != run:  # another start saved a run for #N meanwhile

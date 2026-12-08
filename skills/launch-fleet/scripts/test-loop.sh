@@ -117,6 +117,24 @@ run
 ! grep -q 'repo clone' "$work/gh.log"
 echo 'ok   later runs refresh the consumer while keeping the packaged helpers'
 
+(unset LAUNCH_FLEET_OVERLOAD_INPUT LAUNCH_FLEET_OVERLOAD_STATE LAUNCH_FLEET_OVERLOAD_SUPPLY
+  rm -rf "$work/cache"
+  : > "$work/gh.log"
+  run)
+echo 'ok   a fresh project with no overload admission configured runs its check, as the launch recipe sets none (#5448)'
+for partly in LAUNCH_FLEET_OVERLOAD_INPUT="$work/observation.json" LAUNCH_FLEET_OVERLOAD_SUPPLY="$work/supplier.py"; do
+  (unset LAUNCH_FLEET_OVERLOAD_INPUT LAUNCH_FLEET_OVERLOAD_STATE LAUNCH_FLEET_OVERLOAD_SUPPLY
+    export "$partly"
+    : > "$work/gh.log"
+    status=0
+    sh "$work/loop.sh" > "$work/out" 2> "$work/err" || status=$?
+    [ "$status" = 2 ] && [ ! -s "$work/out" ]
+    grep -qx 'fleet.sh: overload needs GH_REPO and LAUNCH_FLEET_OVERLOAD_STATE' "$work/err"
+    grep -qx 'loop.sh: overload refuses automatic-refresh' "$work/err"
+    [ ! -s "$work/gh.log" ])
+done
+echo 'ok   an overload input or supplier with no state path still refuses before any GitHub call (#5448)'
+
 # E6: the installed loop.sh run directly (no bundle) uses its own installed
 # fleet and revision helpers, never the consumer clone's hostile skills/.
 mkdir -p "$work/installed/skills/launch-fleet/scripts/carried" "$work/installed/skills/to-tickets"

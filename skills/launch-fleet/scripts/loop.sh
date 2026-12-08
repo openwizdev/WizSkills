@@ -356,5 +356,41 @@ LAUNCH_FLEET_LINKS=$scripts/to-tickets/check-links.sh
 export LAUNCH_FLEET_REVISION LAUNCH_FLEET_LINKS
 # Refresh may have overlapped another observation. Recheck before the poll.
 overload nonessential-poll
+record_usage() {
+  [ -e .openwiz/settings.json ] || [ -L .openwiz/settings.json ] || return 0
+  command -v openwiz > /dev/null 2>&1 || return 0
+  python3 -I - "${LAUNCH_FLEET_USAGE_TIMEOUT:-120}" <<'OPENWIZ_USAGE_RECORD_PY'
+import os, signal, subprocess, sys
+raw = sys.argv[1]
+timeout = int(raw) if raw.isdigit() and int(raw) > 0 else 120
+env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN", "OPENWIZ_GITHUB_APP_KEY")}
+try:
+    proc = subprocess.Popen(
+        ["openwiz", "usage", "--record"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=env, start_new_session=True,
+    )
+except OSError:
+    sys.exit(127)
+try:
+    code = proc.wait(timeout=timeout)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    sys.exit(124)
+sys.exit(code)
+OPENWIZ_USAGE_RECORD_PY
+}
 if [ -n "$FLEET_SPEC" ]; then exec sh "$scripts/launch-fleet/scripts/fleet.sh" spec "$FLEET_SPEC"; fi
+record_usage || echo "loop.sh: usage record failed; continuing tick" >&2
 exec sh "$scripts/launch-fleet/scripts/fleet.sh"

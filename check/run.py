@@ -88,6 +88,7 @@ SUITES = {
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-ops-starts.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-on1.py'],
                      ['sh', 'skills/launch-fleet/scripts/test-loop.sh'],
+                     ['sh', 'skills/launch-fleet/scripts/test-usage-record.sh'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-limit-replacement.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-limit-recovery.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-post.py'],

@@ -186,6 +186,7 @@ def setting_text(setting=None):
 
 
 def chosen():
+    """The default branch's setting's host name, or None when the project has no setting file."""
     text = setting_text()
     if text is None:
         return None
@@ -481,12 +482,16 @@ def builder_env(repo, n, requester):
     return env
 
 
+def limit(deadline):
+    return TIMEOUT if deadline is None else max(1, min(TIMEOUT, deadline - time.monotonic()))
+
+
 def call(host, command, given, deadline=None):
     """The driver's run id, or Outcome on a refusal or any answer that isn't exactly v1's."""
-    timeout = TIMEOUT if deadline is None else max(1, min(TIMEOUT, deadline - time.monotonic()))
+    TIMEOUT = limit(deadline)
     try:
         r = subprocess.run([str(driver(host)), command], input=json.dumps(given), capture_output=True, text=True,
-                           timeout=timeout, env=DRIVER_ENV)
+                           timeout=TIMEOUT, env=DRIVER_ENV)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Outcome('unknown: the %s driver did not answer %s (%s); a run may exist, so reconcile before any '
                       'retry' % (host, command, type(e).__name__))

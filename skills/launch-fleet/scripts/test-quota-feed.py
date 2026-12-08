@@ -23,7 +23,6 @@ SWITCH = {'role': 'reviewer', 'from': HOME, 'to': SPARE, 'reason': 'quota out',
           'observed_at': '2026-11-28T11:02:00Z', 'resets_at': '2026-11-28T16:00:00Z'}
 RETURN = {'role': 'reviewer', 'from': SPARE, 'to': HOME, 'reason': 'window reset',
           'observed_at': '2026-11-28T16:01:00Z', 'resets_at': '2026-11-28T21:00:00Z'}
-# The contract's own example comment (feed.v1.md, "openwiz:quota-switch v1"), byte for byte.
 SWITCH_CARD = ('openwiz:quota-switch v1\nrole: reviewer\nfrom: codex:gpt-6.2-sol:medium:codex-work\n'
                'to: codex:vendor/demo:medium:codex-work\nresets_at: 2026-11-28T16:00:00Z')
 RETURN_CARD = ('openwiz:quota-switch v1\nrole: reviewer\nfrom: codex:vendor/demo:medium:codex-work\n'
@@ -225,7 +224,8 @@ class QuotaFeed(unittest.TestCase):
         w = World(self)
         good = json.dumps(SWITCH)
         for args in ((), (REPO, '12'), (REPO, '12', good, 'extra'), ('not a repo', '12', good), (REPO, '0', good),
-                     (REPO, '--12', good), (good, REPO, '12'), (REPO, '12', '{"role": '), (REPO, '12', "$(touch x)")):
+                     (REPO, '--12', good), (good, REPO, '12'), (REPO, '12', '{"role": '), (REPO, '12', "$(touch x)"),
+                     (REPO, '12', good[:-1] + ', "resets_at": null}')):
             with self.subTest(args=args):
                 code, out, err = w.run(*args)
                 self.assertEqual((code, out), (2, ''))

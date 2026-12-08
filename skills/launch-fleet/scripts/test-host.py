@@ -601,9 +601,8 @@ class Overflow(unittest.TestCase):
         self.assertEqual(p.host('start', REPO, 8, 'claude', 'm'), (0, 'started #8 on local', ''))
         before = p.runs.read_bytes()
         answers(p, local='full', boat='full')
-        started = time.monotonic()
         self.assertEqual(p.host('start', REPO, 7, 'claude', 'm'), (1, WAITS, ''))
-        self.assertLess(time.monotonic() - started, 1, 'a full answer is never retried after a backoff')
+        # Exactly one try on each host: a full answer is never retried.
         self.assertEqual([(c['host'], c['input'].get('ticket')) for c in p.calls()[1:]], [('local', 7), ('boat', 7)])
         self.assertEqual(p.runs.read_bytes(), before, 'a wait saves nothing and keeps every saved run')
         self.assertEqual((p.github()['writes'], p.ticket(7)), ([], []))
@@ -685,6 +684,65 @@ class Overflow(unittest.TestCase):
                 self.assertEqual((p.calls(), p.saved()), ([], None))
                 if name != 'no boat driver':
                     self.assertEqual(p.host('which')[:2], (2, ''))
+
+    def budgeted(self, p, budget, *args):
+        """host.py with its cross-host BUDGET set to `budget` seconds, run as the fleet runs it."""
+        wrapper = p.dir / 'budgeted.py'
+        wrapper.write_text(
+            'import importlib.util, sys\n'
+            'spec = importlib.util.spec_from_file_location("launch_fleet_host_budget", sys.argv[1])\n'
+            'host = importlib.util.module_from_spec(spec)\n'
+            'spec.loader.exec_module(host)\n'
+            'host.BUDGET = int(sys.argv[2])\n'
+            'try:\n'
+            '    sys.exit(host.main(sys.argv[3:]))\n'
+            'except host.Outcome as e:\n'
+            '    print(e)\n'
+            '    sys.exit(1)\n'
+            'except host.Unreadable as e:\n'
+            '    print("host.py: %s" % e, file=sys.stderr)\n'
+            '    sys.exit(2)\n')
+        r = subprocess.run([sys.executable, '-I', str(wrapper), str(HERE / 'host.py'), str(budget), *map(str, args)],
+                           cwd=p.dir / 'repo', capture_output=True, text=True, timeout=60, env=p.env)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+    def test_a_start_past_its_first_host_never_outlasts_one_hosts_budget(self):
+        # heartbeat.py waits 1000 seconds for host.py: past the first host, a start keeps within BUDGET.
+        self.assertEqual(runpy.run_path(str(HERE / 'host.py'))['BUDGET'], 903)
+        p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+        answers(p, local='full')
+        self.assertEqual(self.budgeted(p, 0, 'start', REPO, 7, 'claude', 'm'), (1, (
+            "refused: local answered full and the start's 0 seconds ran out before boat was tried; nothing was "
+            "started, and it is tried again on the next wake"), ''))
+        self.assertEqual(([c['host'] for c in p.calls()], p.saved(), p.github()['writes']), (['local'], None, []))
+        # A later host's call waits only until the deadline: no answer by then is unknown, and nothing is saved.
+        hold = p.dir / 'hold'
+        hold.write_text('')
+        (p.dir / 'adapters/boat/driver').write_text('#!/bin/sh\nFAKE_DRIVER_HOST=boat FAKE_DRIVER_HOLD=%s exec "%s" -I '
+                                                    '"%s" "$@"\n' % (shlex.quote(str(hold)), sys.executable,
+                                                                     HERE / 'fixtures/driver.py'))
+        self.assertEqual(self.budgeted(p, 2, 'start', REPO, 7, 'claude', 'm'), (1, (
+            'unknown: the boat driver did not answer start (TimeoutExpired); a run may exist, so reconcile before '
+            'any retry'), ''))
+        self.assertEqual(([c['host'] for c in p.calls()], p.saved()), (['local', 'local', 'boat'], None))
+        hold.unlink()
+        # With time left, the same start goes on to boat as usual.
+        self.assertEqual(self.budgeted(p, 60, 'start', REPO, 7, 'claude', 'm'), (0, 'started #7 on boat', ''))
+
+    def test_a_near_miss_full_text_is_an_ordinary_refusal(self):
+        # F3: only driver v1's exact `next` is full; anything else is retried and reported, and never moves on.
+        for near in (FULL + '.', FULL.capitalize(), FULL.replace(': ', ' - ')):
+            with self.subTest(near):
+                p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+                answers(p, local='refuse')
+                text = (p.dir / 'adapters/local/driver').read_text()
+                (p.dir / 'adapters/local/driver').write_text(
+                    text.replace('FAKE_DRIVER_MODE=refuse', 'FAKE_DRIVER_MODE=refuse FAKE_DRIVER_NEXT=%s' % shlex.quote(near)))
+                code, out, _ = p.host('start', REPO, 7, 'claude', 'm')
+                self.assertEqual((code, out), (1, "%s: the local driver refused #7's start 3 times; next: %s"
+                                               % (STOPPED, near)))
+                self.assertEqual([c['host'] for c in p.calls()], ['local'] * 3)
+                self.assertEqual(p.fleet_notes(), [STOPPED])
 
     def test_an_unreadable_runs_file_calls_no_host(self):
         p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))

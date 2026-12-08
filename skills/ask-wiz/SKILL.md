@@ -2,7 +2,7 @@
 name: ask-wiz
 description: Recommend the next skill or workflow. Use when the user starts Ask Wiz to ask what skill to use or what to do next.
 disable-model-invocation: true
-version: 0.2.2
+version: 0.2.3
 ---
 
 # Ask Wiz
@@ -55,6 +55,7 @@ Done when the user has one named recommendation with its start words, and nothin
 | `setup` | Configure a project's issue tracker, labels and fleet settings |
 | `handoff` | Give a fresh orchestrator the project's durable state |
 | `home` | Boot Wiz in its T3 home and read the handoff and loop status |
+| `keys` | Set, remove or check OpenWiz keys through T3's secret card into the home machine's secret store |
 | `drivers` | Install, verify with 5 of 5 checks and turn on a listed OpenWiz driver in one route |
 | `write-driver` | Write and prove an OpenWiz driver for your own host, from one pasted line |
 | `dream-cycle` | Run an organization-wide read-only review into a private report and confirmed tickets |

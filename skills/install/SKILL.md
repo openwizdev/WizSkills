@@ -1,7 +1,7 @@
 ---
 name: install
 description: Install OpenWiz and guide first-fleet onboarding. Use when asked to install, repair, update or remove OpenWiz, or when starting or resuming a first fleet.
-version: 0.5.0
+version: 0.6.0
 ---
 
 # Install OpenWiz

@@ -2692,5 +2692,59 @@ class SharedCheckEvaluation(unittest.TestCase):
         self.assertIsNone(mod.latest_check([queued, success]))
 
 
+class CommaCheckNames(unittest.TestCase):
+    COMMA_CHECK = 'Build, links, resources and privacy'
+
+    def comma_pr(self, **extra):
+        checks = [{'__typename': 'CheckRun', 'name': self.COMMA_CHECK, 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]
+        return pr(checks=checks, **extra)
+
+    def test_admit_and_merge_accept_comma_check_name_via_json_and_check_flag(self):
+        want_admit = 'base rule: no merge queue; mergeable: MERGEABLE'
+        for args in (
+            [json.dumps([self.COMMA_CHECK])],
+            ['--check', self.COMMA_CHECK],
+        ):
+            with self.subTest(admit=args):
+                w = World(self, pr=self.comma_pr())
+                self.assertEqual(w.run('merge.py', 'admit', REPO, 7, HEAD, *args), (0, want_admit))
+            with self.subTest(merge=args):
+                w = World(self, pr=self.comma_pr())
+                project(w, PRINTS)
+                code, out = w.run('merge.py', 'merge', REPO, 7, HEAD, *args,
+                                  'APPROVE 1 and plan approval 2', '--ticket', 12, '--base-rule-checked')
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith('merged '), out)
+            with self.subTest(cross_repo_merge=args):
+                w = World(self, pr=self.comma_pr(closes=closes((TICKETS, 12))),
+                          comments={'7': [], '12': []},
+                          others={TICKETS: {'pr': pr(headRefOid=OTHER), 'comments': {'7': [], '12': []}}})
+                project(w, PRINTS)
+                code, out = w.run('merge.py', 'merge', TICKETS, f'{REPO}#7', HEAD, *args,
+                                  'APPROVE 1 and plan approval 2', '--ticket', 12, '--base-rule-checked')
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith('merged '), out)
+
+    def test_malformed_checks_refused_with_exit_2_without_reads(self):
+        for bad in (
+            ['admit', REPO, '7', HEAD, ''],
+            ['admit', REPO, '7', HEAD, 'ci,,privacy'],
+            ['admit', REPO, '7', HEAD, 'ci,ci'],
+            ['admit', REPO, '7', HEAD, '[]'],
+            ['admit', REPO, '7', HEAD, '["a","a"]'],
+            ['admit', REPO, '7', HEAD, '["a",""]'],
+            ['admit', REPO, '7', HEAD, '[bad'],
+            ['admit', REPO, '7', HEAD, '--check'],
+            ['admit', REPO, '7', HEAD, '--check', ''],
+            ['admit', REPO, '7', HEAD, '--check', 'a', '--check', 'a'],
+            ['merge', REPO, '7', HEAD, 'check', '--check', 'other', 'APPROVE 1', '--ticket', '12'],
+        ):
+            with self.subTest(bad=bad):
+                w = World(self, pr=self.comma_pr())
+                code, out = w.run('merge.py', *bad)
+                self.assertEqual(code, 2, (bad, out))
+                self.assertEqual(w.writes(), [])
+
+
 if __name__ == '__main__':
     unittest.main()

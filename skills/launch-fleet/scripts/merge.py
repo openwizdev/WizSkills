@@ -1309,8 +1309,12 @@ def main(argv):
         head = None if verb == 'settle' else rest.pop(0)  # settle reads its commit from the queue receipt
         ref = TICKET.fullmatch(number)
         ok = post.REPO.fullmatch(repo) and ref and (head is None or SHA.fullmatch(head))
+        checks = None
+        if ok and verb in ('admit', 'ask', 'merge'):
+            checks, rest = decider.take_checks(rest)
+            ok = checks is not None
         if ok and ref[1]:
-            at = {'cost': 0, 'settle': 0, 'look': 1, 'ask': 2, 'merge': 3}.get(verb)
+            at = {'cost': 0, 'settle': 0, 'look': 1, 'ask': 1, 'merge': 2}.get(verb)
             if at is not None and at < len(rest) and re.fullmatch(r'[1-9][0-9]{0,11}', rest[at]):
                 rest[at] = f'{repo}#{rest[at]}'
             repo = ref[1]
@@ -1323,21 +1327,21 @@ def main(argv):
     try:
         if verb == 'read' and not rest:
             print(where(*snapshot(repo, number), head))
-        elif verb == 'admit' and len(rest) == 1:
-            print(admission(*snapshot(repo, number), head, rest[0].split(',')))
+        elif verb == 'admit' and not rest:
+            print(admission(*snapshot(repo, number), head, checks))
         elif verb == 'cost' and len(rest) == 1 and TICKET.fullmatch(rest[0]):
             print(cost(repo, number, head, rest[0], extra))
         elif verb == 'settle' and len(rest) == 1 and TICKET.fullmatch(rest[0]):
             print(settle(repo, number, rest[0], extra))
         elif verb == 'look' and len(rest) == 2 and rest[0] == '--ticket' and TICKET.fullmatch(rest[1]):
             print(look_line(repo, number, head, rest[1]))
-        elif verb == 'ask' and len(rest) == 4 and rest[1] == '--ticket' and TICKET.fullmatch(rest[2]):
-            print(ask(repo, number, head, rest[0].split(','), rest[2], rest[3]))
-        elif verb == 'merge' and len(rest) >= 4 and rest[2] == '--ticket' and TICKET.fullmatch(rest[3]) \
-                and set(rest[4:]) <= {'--base-rule-checked'}:
+        elif verb == 'ask' and len(rest) == 3 and rest[0] == '--ticket' and TICKET.fullmatch(rest[1]):
+            print(ask(repo, number, head, checks, rest[1], rest[2]))
+        elif verb == 'merge' and len(rest) >= 3 and rest[1] == '--ticket' and TICKET.fullmatch(rest[2]) \
+                and set(rest[3:]) <= {'--base-rule-checked'}:
             with serial(repo, number):
-                print(merge(repo, number, head, rest[0].split(','), rest[1], rest[3],
-                            '--base-rule-checked' in rest[4:], extra))
+                print(merge(repo, number, head, checks, rest[0], rest[2],
+                            '--base-rule-checked' in rest[3:], extra))
         else:
             print(usage, file=sys.stderr)
             return 2

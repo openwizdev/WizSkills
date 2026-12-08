@@ -56,7 +56,11 @@ DRIVERS = {
 }
 OTHER = {'claude': 'codex', 'codex': 'claude'}
 PROVIDERS = {'claude-code': 'claude', 'codex': 'codex', 'antigravity': 'gemini'}
-REVIEW_HARNESSES = ('claude', 'codex')
+REVIEW_HARNESSES = ('claude', 'codex', 'gemini')
+
+
+def cli_harness(harness):
+    return 'antigravity' if harness == 'gemini' else harness
 
 
 def driver(harness):
@@ -541,7 +545,7 @@ class Session:
         return (PROVIDERS.get(found[1]), found[2]) if found else None
 
     def other_family_ok(self, built, harness):
-        return harness == OTHER[built] if built in OTHER else harness in REVIEW_HARNESSES
+        return harness in REVIEW_HARNESSES and harness != built
 
     def roster_settings(self):
         try:
@@ -592,7 +596,7 @@ class Session:
         for harness, _, model, row in self.identities(roster[0]):
             if harness is None or row not in WORKERS:
                 continue
-            cli = 'antigravity' if harness == 'gemini' else harness
+            cli = cli_harness(harness)
             entry, effort = self.roster_assignment(roster, n, 'build-ticket', cli, model, row)
             if self.roster_note_matches(note, entry, effort):
                 matches.append((harness, model, row))
@@ -608,7 +612,8 @@ class Session:
 
     def remote_review_host(self, p, row, roster, picked):
         if roster is not None:
-            entry, _ = self.roster_assignment(roster, p, 'review-ticket', *row, picked) if row else (None, None)
+            entry, _ = (self.roster_assignment(roster, p, 'review-ticket', cli_harness(row[0]), row[1], picked)
+                        if row else (None, None))
             return self.driver_has_own_sandbox(entry['driver']) if entry else False
         r = script('host.py', 'which')
         out = r.stdout.strip() if r.returncode == 0 else ''
@@ -620,7 +625,8 @@ class Session:
             return None
         r = script('ops-starts.py', 'host', '--repo', self.repo, REVIEWS[built])
         parts = r.stdout.strip().split(' ', 2)
-        return parts[2] if r.returncode == 0 and len(parts) == 3 and tuple(parts[:2]) == choice else None
+        return (parts[2] if r.returncode == 0 and len(parts) == 3
+                and tuple(parts[:2]) == (cli_harness(choice[0]), choice[1]) else None)
 
     def reviewer(self, p, n):
         built = self.built(n)
@@ -628,21 +634,23 @@ class Session:
         roster = self.roster_settings()
         picked = self.review_row(built, row) if roster is not None else None
         remote = self.remote_review_host(p, row, roster, picked)
-        local_other = (bool(shutil.which('claude') and shutil.which('codex')) if built in OTHER
-                       else bool(row is not None and row[0] in REVIEW_HARNESSES and shutil.which(row[0])))
+        local_other = bool(
+            (row is not None and self.other_family_ok(built, row[0]) and shutil.which(cli_harness(row[0])))
+            or (built in OTHER and shutil.which('claude') and shutil.which('codex'))
+        )
         if remote or local_other:
             if row is None:
                 raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
                                % (p, REVIEWS[built]))
             if not self.other_family_ok(built, row[0]):
-                want = OTHER[built] if built in OTHER else 'other-family'
-                raise NeedsYou('the review of #%s waits: the models rule names no %s reviewer' % (p, want))
+                raise NeedsYou('the review of #%s waits: the models rule names no other-family reviewer' % p)
+            cli = cli_harness(row[0])
             if roster is None:
-                return row[0], row[1], 'other-family', []
+                return cli, row[1], 'other-family', []
             if picked is None:
                 raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
                                % (p, row[0]))
-            return row[0], row[1], 'other-family', ['--row', picked]
+            return cli, row[1], 'other-family', ['--row', picked]
         if built not in OTHER:
             if row is None:
                 raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
@@ -689,7 +697,7 @@ class Session:
             if not choice or choice[0] != selected:
                 return False
             model, row = choice[1], self.review_row(built, choice)
-        entry, effort = self.roster_assignment(roster, p, 'review-ticket', selected, model, row)
+        entry, effort = self.roster_assignment(roster, p, 'review-ticket', cli_harness(selected), model, row)
         return self.roster_note_matches(note, entry, effort)
 
     def identities(self, text=None):
@@ -893,11 +901,9 @@ class Session:
             if built not in OTHER:
                 return 'block', 'same-family review is not supported for %s-built pull requests' % built
             selected = built
-        elif built in OTHER:
-            selected = OTHER[built]
         else:
             row = self.review_choice(built)
-            if not (row and row[0] in REVIEW_HARNESSES):
+            if not (row and self.other_family_ok(built, row[0])):
                 return 'block', 'the models rule names no other-family reviewer for %s-built pull requests' % built
             selected = row[0]
         url = 'https://github.com/%s/pull/%s' % (self.repo, p)
@@ -1067,9 +1073,10 @@ class Session:
         if not ready:
             return moved
         self.batch(checks)
+        encoded_checks = json.dumps(checks) if any(',' in c or c.startswith('[') for c in checks) else ','.join(checks)
         for found in ready:
             p, n, head = found.groups()
-            admit = script('merge.py', 'admit', self.repo, p, head, ','.join(checks)).stdout.strip().split('\n')[0]
+            admit = script('merge.py', 'admit', self.repo, p, head, encoded_checks).stdout.strip().split('\n')[0]
             extra = []
             if admit.startswith('base rule: '):
                 every = run(['sh', str(HERE / 'fleet.sh'), 'every'])
@@ -1084,7 +1091,7 @@ class Session:
                 raise NeedsYou('#%s was not merged: %s' % (p, admit or 'merge.py admit gave no answer'))
             body = 'VERDICT: APPROVE at %s from the selected reviewer, after the plan approval of spec #%s' % (
                 head, self.spec)
-            r = script('merge.py', 'merge', self.repo, p, head, ','.join(checks), body, '--ticket', n, *extra)
+            r = script('merge.py', 'merge', self.repo, p, head, encoded_checks, body, '--ticket', n, *extra)
             line = r.stdout.strip().split('\n')[0]
             if r.returncode == 0 and line.startswith('merged '):
                 self.release(n, p)

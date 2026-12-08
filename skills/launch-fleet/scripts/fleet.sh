@@ -1408,6 +1408,8 @@ def review_retry_claim:
 # In a claim ($W.claim: {n, id}), the claimed issue'"'"'s records are those older
 # than the claim: the state the claim was made against.
 def item_repo: (.repository.nameWithOwner // $W.repo) | ascii_downcase;
+def pr_ref: (.repository.nameWithOwner // "") as $o
+  | if $o == "" or ($o | ascii_downcase) == $W.repo then "#\(.number)" else "\($o)#\(.number)" end;
 def records: .number as $n | item_repo as $repo
   | [.comments.nodes[] | (.body | rec) as $r | select($r != null)
     | {id: .databaseId, at: .createdAt, edited: (.updatedAt // .createdAt), thread: .resolvedThread, archiveThread: .archiveThread, error: .recordError, closed: (.reviewClosed // false), givenUp: (.givenUp // false), r: $r,
@@ -1650,7 +1652,8 @@ def looks: [
   (if .blockedBy.pageInfo.hasNextPage then "more than 100 blockers" else empty end),
   (if .closedByPullRequestsReferences.pageInfo.hasNextPage then "more than 5 linked pull requests" else empty end),
   (if start.state == "duplicate" then "more than one builder is recorded as started" else empty end),
-  (open_prs as $o | if ($o | length) > 1 then "more than one open pull request: \($o | map("#\(.number)") | join(", "))" else empty end)];
+  (open_prs | group_by(item_repo)[] | select(length > 1)
+   | "more than one open pull request: \(map(pr_ref) | join(", "))")];
 
 # Contracts: inline declarations and historical plan-graph heading sections.
 # Keep reading both forms until the orchestrator migrates the old tickets;
@@ -1940,8 +1943,6 @@ def clash($mine; $theirs):
     elif any($theirs[]; is_test) and any($mine[]; is_doc | not) then
       {files: [$theirs[] | select(is_test)], why: " (tests that may read its files)"}
     else null end;
-def pr_ref: (.repository.nameWithOwner // "") as $o
-  | if $o == "" or ($o | ascii_downcase) == $W.repo then "#\(.number)" else "\($o)#\(.number)" end;
 def guard($p; $at; $rs; $head; $c):
   # Each required check'"'"'s latest run, as required_ci picks it (latest_check).
   (repo_checks($p) // []) as $checks
@@ -2121,7 +2122,7 @@ def ticket_lines_now($s): . as $t
                | look(.number; $rs; "blocked on scope \($st.rec.id)/\(if $act == null then "none" else "\($act.id)@\($act.at)" end): thread \($st.rec | thread) has no branch")
              else "check start #\(.number): thread \($st.rec | thread), no branch 30 minutes after the start" end
          else empty end),
-      (open_prs | map(select(.isDraft | not)) | first // empty | . as $p | .headRefOid as $head
+      (open_prs | map(select(.isDraft | not)) | .[] | . as $p | .headRefOid as $head
        | records as $rs
        | "\(pr_ref) for #\($t.number) at \($head)" as $at
        | (.commits.nodes[0].commit // {}) as $c
@@ -2208,15 +2209,15 @@ def ticket_lines_now($s): . as $t
                  end
              end
          end),
-      (if (open_prs | length) > 0 then empty else
-         .closedByPullRequestsReferences.nodes[] | select(.state == "CLOSED") | . as $q
-         | ([records[] | select(.r | test("^re-test (starting|sent|failed) " + $q.headRefOid + "\\b"))] | max_by(.id)) as $cl
-         # Only an unfinished claim ("starting", not yet edited to sent or failed)
-         # owns a closure, and only one within 10 minutes of it: the loop
-         # closes right after claiming. Any other closure is someone'"'"'s choice.
-         | select($cl != null and ($cl.r | test("^re-test starting ")) and ($q.closedAt | type) == "string"
-                  and $q.closedAt >= $cl.at and (($q.closedAt | fromdateiso8601) - ($cl.at | fromdateiso8601)) < 600)
-         | "reopen \($q | pr_ref) for #\($t.number) at \($q.headRefOid): closed by its re-test (comment \($cl.id)) and not reopened; reopen it" end)
+      (.closedByPullRequestsReferences.nodes[] | select(.state == "CLOSED") | . as $q
+       | select(($t | open_prs | any(item_repo == ($q | item_repo))) | not)
+       | ([records[] | select(.r | test("^re-test (starting|sent|failed) " + $q.headRefOid + "\\b"))] | max_by(.id)) as $cl
+       # Only an unfinished claim ("starting", not yet edited to sent or failed)
+       # owns a closure, and only one within 10 minutes of it: the loop
+       # closes right after claiming. Any other closure is someone'"'"'s choice.
+       | select($cl != null and ($cl.r | test("^re-test starting ")) and ($q.closedAt | type) == "string"
+                and $q.closedAt >= $cl.at and (($q.closedAt | fromdateiso8601) - ($cl.at | fromdateiso8601)) < 600)
+       | "reopen \($q | pr_ref) for #\($t.number) at \($q.headRefOid): closed by its re-test (comment \($cl.id)) and not reopened; reopen it")
     end;
 
 # A builder from before the fleet thread (ClosedWiz#192): the fleet asks the
@@ -2443,7 +2444,7 @@ def claim: $W.claim.n as $n | $W.claim.id as $id | $W.claim.repo as $crepo
                 else ([$x.p | records[] | select((.r | test("^(review starting|review started|re-check sent)\\b")) and (.closed | not) and (.r | names($sha)))]
                       | min_by(.id)) as $older
                   | if $older != null then "withdraw \($ref): an older review claim: \"\($older.r)\""
-                    else ($x.t | open_prs | map(select(.isDraft | not)) | first) as $first
+                    else ($x.t | open_prs | map(select((.isDraft | not) and item_repo == ($x.p | item_repo))) | first) as $first
                     | if $first != null and $first.number == $n and ($first | item_repo) == ($x.p | item_repo)
                          and any($x.t | ticket_lines($x.s);
                                  startswith("review \($due_ref) for #\($x.t.number) at \($sha)")

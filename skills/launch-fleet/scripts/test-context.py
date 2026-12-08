@@ -330,6 +330,11 @@ class ContextTests(unittest.TestCase):
             ('cursor agents session URL', 'Footer https://cursor.com/agents/bc-12345678-1234-1234-1234-123456789abc?cursor_ref=pr_footer.', 'Cursor agent session URL'),
             ('cursor background-agent bcId URL', 'Link https://cursor.com/background-agent?bcId=bc-12345678-1234-1234-1234-123456789abc&cursor_ref=pr_footer.', 'Cursor agent session URL'),
             ('cursor www background-agent URL', 'Link https://www.cursor.com/background-agent?tab=1&bcId=bc-abcdef01-2345-6789-abcd-ef0123456789.', 'Cursor agent session URL'),
+            ('schemeless cursor agents session URL', 'Bare cursor.com/agents/bc-12345678-1234-1234-1234-123456789abc leak.', 'Cursor agent session URL'),
+            ('schemeless cursor www agents URL', 'Bare www.cursor.com/agents/bc-abcdef01-2345-6789-abcd-ef0123456789.', 'Cursor agent session URL'),
+            ('schemeless cursor background-agent bcId URL', 'Bare cursor.com/background-agent?bcId=bc-12345678-1234-1234-1234-123456789abc.', 'Cursor agent session URL'),
+            ('schemeless synthetic cursor session URL', 'Fixture cursor.com/agents/bc-00000000-0000-4000-8000-00000000c0de.', None),
+            ('unrelated host ending in cursor.com', 'Other host notcursor.com/agents/bc-12345678-1234-1234-1234-123456789abc.', None),
             ('synthetic cursor session URL', 'Fixture https://cursor.com/agents/bc-00000000-0000-4000-8000-00000000c0de.', None),
             ('generic cursor agents URL', 'See https://cursor.com/agents for docs.', None),
         ]

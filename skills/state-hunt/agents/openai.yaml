@@ -1,0 +1,3 @@
+interface:
+  display_name: "state-hunt"
+  short_description: "Find hidden state machines, check them, and file only bugs proven by a failing test"

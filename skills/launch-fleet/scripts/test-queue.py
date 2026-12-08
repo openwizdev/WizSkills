@@ -328,6 +328,39 @@ class Queue(unittest.TestCase):
                 self.assertIn('queue.py read', err)
         self.assertEqual(self.calls(), [])
 
+    def test_check_names_containing_commas_are_accepted_via_json_and_check_flags(self):
+        comma_check = 'Build, links, resources and privacy'
+        data = fixture('2253-green-again')
+        for item in contexts(data)['nodes']:
+            if item.get('name') == 'ci':
+                item['name'] = comma_check
+        for argv in (
+            ('read', REPO, NUMBER, HEAD, json.dumps([comma_check, 'privacy'])),
+            ('read', REPO, NUMBER, HEAD, '--check', comma_check, '--check', 'privacy'),
+        ):
+            with self.subTest(argv=argv):
+                self.log.write_text('')
+                code, out, err = self.run_queue(data, *argv)
+                self.assertEqual((code, err), (0, ''), out)
+                self.assertEqual(out.strip(), f'requeue {HEAD}: every required check ran again after the removal and is green')
+
+        for bad in (
+            ('read', REPO, NUMBER, HEAD, '[]'),
+            ('read', REPO, NUMBER, HEAD, '["a","a"]'),
+            ('read', REPO, NUMBER, HEAD, '["a",""]'),
+            ('read', REPO, NUMBER, HEAD, '[not-json'),
+            ('read', REPO, NUMBER, HEAD, '--check'),
+            ('read', REPO, NUMBER, HEAD, '--check', ''),
+            ('read', REPO, NUMBER, HEAD, '--check', 'ci', '--check', 'ci'),
+            ('read', REPO, NUMBER, HEAD, 'ci', '--check', 'privacy'),
+        ):
+            with self.subTest(bad=bad):
+                self.log.write_text('')
+                code, out, err = self.run_queue('2253-recorded', *bad)
+                self.assertEqual((code, out), (2, ''))
+                self.assertIn('queue.py read', err)
+                self.assertEqual(self.calls(), [])
+
     def test_the_fake_gh_refuses_every_write(self):
         (self.root / 'fixture.json').write_text((FIXTURES / '2253-recorded.json').read_text())
         env = dict(self.env, FAKE_QUEUE=str(self.root / 'fixture.json'))

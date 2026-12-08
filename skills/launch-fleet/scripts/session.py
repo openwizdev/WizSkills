@@ -1141,6 +1141,11 @@ class Session:
                 self.held.add(p)
         if not ready:
             return moved
+        if self.a.no_merge:
+            items = ', '.join('#%s for #%s at %s' % found.groups() for found in ready)
+            label = 'pull requests' if len(ready) > 1 else 'pull request'
+            raise NeedsYou('build-and-review-only (--no-merge): merge-ready %s %s; merge %s yourself, then carry on'
+                           % (label, items, 'them' if len(ready) > 1 else 'it'))
         self.batch(checks)
         encoded_checks = json.dumps(checks) if any(',' in c or c.startswith('[') for c in checks) else ','.join(checks)
         for found in ready:
@@ -1249,6 +1254,7 @@ def arguments(argv):
     entry.add_argument('--poll', type=float, default=10)
     entry.add_argument('--ci-poll', type=float, default=30)
     entry.add_argument('--idle', type=float, default=1800)
+    entry.add_argument('--no-merge', action='store_true')
     args = parser.parse_args(argv)
     if not REPO.fullmatch(args.repo) or args.repo.split('/')[1] in ('.', '..') or not NUMBER.fullmatch(args.spec):
         parser.error('expected OWNER/NAME and a positive spec number')

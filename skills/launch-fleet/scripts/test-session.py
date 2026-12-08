@@ -2489,6 +2489,89 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.assertEqual(self.starts(), [])
         self.assertEqual(self.records(5), ['launch-fleet: start withdrawn'])
 
+    def neon_reviewer_roster(self, builder_row=None,
+                             builder_entry="| Claude Code | harness | boat | builder | synthetic-owner's App |\n",
+                             reviewer_entry="| antigravity | harness | boat | reviewer | synthetic-owner's App |\n"):
+        models = (MODELS % ('Antigravity', 'antigravity')).replace(
+            '| Reviewer | Antigravity | Table | High | `--provider antigravity --model synthetic-table-reviewer',
+            '| Reviewer | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon',
+        )
+        if builder_row is not None:
+            models = models.replace(
+                '| Builder | Claude Code | Opus 5.5 | High | `--provider claude-code --model synthetic-table-builder --reasoning-level high` |',
+                builder_row,
+            )
+        self.install_boat_driver()
+        self.roster(models, entries=ROSTER.split("| Claude Code |")[0] + builder_entry + reviewer_entry)
+
+    def test_claude_built_head_admits_configured_neon_gemini_reviewer_on_boat_roster(self):
+        (self.home / 'bin/codex').unlink()
+        self.neon_reviewer_roster()
+        self.built(harness='Claude Code', model='Opus 5.5')
+        asked, sent = self.reviewed()
+        self.assertEqual(asked, [['12', 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer']])
+        self.assertEqual([(s['harness'], s['model']) for s in sent], [('antigravity', 'gemini-4-neon')])
+        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+
+    def test_claude_built_head_merges_after_configured_neon_gemini_reviewer_approval(self):
+        self.neon_reviewer_roster()
+        self.built(harness='Claude Code', model='Opus 5.5')
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='antigravity via synthetic-owner', model='Neon high effort')
+        self.ended(self.session(**self.guard()), 0)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+        self.assertEqual(self.blocks(), [])
+
+    def test_codex_built_head_admits_and_merges_with_configured_neon_gemini_reviewer(self):
+        self.neon_reviewer_roster(
+            builder_row='| Builder | Codex | Sol 6.2 | High | `--provider codex --model gpt-6.2-sol --reasoning-level high` |',
+            builder_entry="| Codex | harness | boat | builder | synthetic-owner's App |\n",
+        )
+        self.built(harness='Codex', model='Sol 6.2')
+        asked, sent = self.reviewed()
+        self.assertEqual(asked, [['12', 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer']])
+        self.assertEqual([(s['harness'], s['model']) for s in sent], [('antigravity', 'gemini-4-neon')])
+        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='Google Antigravity', model='Neon high effort')
+        self.ended(self.session(**self.guard()), 0)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+
+    def test_claude_built_head_local_neon_reviewer_runs_without_codex_installed(self):
+        (self.home / 'bin/codex').unlink()
+        (self.home / 'bin/antigravity').write_text('#!/bin/sh\nexit 0\n')
+        (self.home / 'bin/antigravity').chmod(0o755)
+        models = (MODELS % ('Antigravity', 'antigravity')).replace(
+            '| Reviewer | Antigravity | Table | High | `--provider antigravity --model synthetic-table-reviewer',
+            '| Reviewer | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon',
+        )
+        self.change(lambda w: w.update(fleet_md=FLEET_MD.replace(MODELS % ('Codex', 'codex'), models)))
+        self.built(harness='Claude Code', model='Opus 5.5')
+        _, sent = self.reviewed()
+        self.assertEqual([(s['harness'], s['model']) for s in sent], [('antigravity', 'gemini-4-neon')])
+        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+
+    def test_same_family_and_unselected_reviewers_stay_refused_when_neon_is_selected(self):
+        self.neon_reviewer_roster()
+        self.built(harness='Claude Code', model='Opus 5.5')
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='Claude Code', model='Opus 5.5')
+        out = self.ended(self.session(**self.guard()), 3)
+        self.assertIn('no done note from its selected gemini reviewer', out)
+        self.assertEqual(self.merges(), [])
+
+    def test_unselected_codex_reviewer_note_stays_refused_when_neon_is_selected(self):
+        self.neon_reviewer_roster()
+        self.built(harness='Claude Code', model='Opus 5.5')
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='Codex', model='Sol 6.2')
+        out = self.ended(self.session(**self.guard()), 3)
+        self.assertIn('no done note from its selected gemini reviewer', out)
+        self.assertEqual(self.merges(), [])
+
 
 if __name__ == '__main__':
     unittest.main()

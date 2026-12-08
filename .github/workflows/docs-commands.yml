@@ -1,6 +1,3 @@
-# Runs OpenWiz's docs-commands check on this repository's docs sources.
-# Tool: https://github.com/openwizdev/OpenWiz/tree/b66a00783dd3c3c6b9ed02177d04fce9f7fc6146/tools/docs-commands
-# Part of openwizdev/OpenWiz#3521 (WS8 of spec openwizdev/OpenWiz#3513).
 name: Docs commands
 on:
   pull_request:

@@ -206,8 +206,8 @@ def chosen():
     names = [name.strip(' \t') for name in lines[0].split(',')] if len(lines) == 1 else []
     if not 1 <= len(names) <= HOSTS or len(set(names)) != len(names) \
             or not all(NAME.fullmatch(name) and len(name) <= 40 for name in names):
-        raise Unreadable('%s needs exactly one `Host: <names>` line: 1 to %d comma-separated hosts, none twice, each '
-                         'in lowercase letters, digits and hyphens' % (SETTING, HOSTS))
+        raise Unreadable('%s needs exactly one `Host: <name>` line, or `Host: <name>, <name>` with 1 to %d hosts, none '
+                         'twice, each in lowercase letters, digits and hyphens' % (SETTING, HOSTS))
     return names
 
 

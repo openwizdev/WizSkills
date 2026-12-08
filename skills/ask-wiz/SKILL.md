@@ -56,6 +56,7 @@ Done when the user has one named recommendation with its start words, and nothin
 | `handoff` | Give a fresh orchestrator the project's durable state |
 | `home` | Boot Wiz in its T3 home and read the handoff and loop status |
 | `keys` | Set, remove or check OpenWiz keys through T3's secret card into the home machine's secret store |
+| `market` | Read the WizMarket v3 index at a pinned main commit, preview status and changes, and proceed only on a plain yes |
 | `drivers` | Install, verify with 5 of 5 checks and turn on a listed OpenWiz driver in one route |
 | `write-driver` | Write and prove an OpenWiz driver for your own host, from one pasted line |
 | `dream-cycle` | Run an organization-wide read-only review into a private report and confirmed tickets |

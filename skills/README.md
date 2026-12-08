@@ -23,6 +23,7 @@ One folder for each skill: `skills/<name>/SKILL.md`, its `agents/openai.yaml`, a
 | [`jev`](jev/SKILL.md) |
 | [`keys`](keys/SKILL.md) |
 | [`launch-fleet`](launch-fleet/SKILL.md) |
+| [`market`](market/SKILL.md) |
 | [`research`](research/SKILL.md) |
 | [`review-ticket`](review-ticket/SKILL.md) |
 | [`role-call`](role-call/SKILL.md) |

@@ -1,0 +1,3 @@
+interface:
+  display_name: "Market"
+  short_description: "Preview and install a WizMarket listing after a plain yes"

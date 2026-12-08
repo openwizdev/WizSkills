@@ -361,9 +361,6 @@ class Read(unittest.TestCase):
         self.assertTrue(out.startswith('stop: '), out)
 
     def test_5323_merge_group_queue_entry_matches_second_parent(self):
-        # catches: merge.py where() rejecting real GitHub merge-group mergeQueueEntry.headCommit
-        # commits (whose second parent is headRefOid), leaving merge.py read stuck in pending and
-        # preventing merge.py merge from recording the `launch-fleet: merge queued` receipt.
         base, group = '1' * 40, '2' * 40
         group_entry = {'headCommit': {'oid': group, 'parents': {'nodes': [{'oid': base}, {'oid': HEAD}]}}}
         for name, entry in [
@@ -404,7 +401,6 @@ class Read(unittest.TestCase):
                               'APPROVE 1 and plan approval 2', '--ticket', '12', cwd=w.dir / 'project')
             self.assertEqual((code, out), (0, 'queued; recorded 5001'))
             self.assertEqual(w.writes(), [{'enqueue': 'PR_synthetic7', 'head': HEAD}, {'post': 7, 'body': receipt}])
-            # A subsequent wake sees the queued entry and existing receipt without writing again.
             code2, out2 = w.run('merge.py', 'merge', REPO, 7, HEAD, 'check,privacy',
                                 'APPROVE 1 and plan approval 2', '--ticket', '12', cwd=w.dir / 'project')
             self.assertEqual((code2, out2), (0, 'queued; the queue merges it or lets it go'))

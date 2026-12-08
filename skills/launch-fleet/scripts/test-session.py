@@ -1874,6 +1874,65 @@ class Session(unittest.TestCase):
         ]).green('12', ['check']))
 
 
+class ModelLessFlags(unittest.TestCase):
+    def _load(self):
+        spec = importlib.util.spec_from_file_location('session_modelless', HERE / 'session.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_flags_rule_and_identities_accept_modelless_antigravity_rows(self):
+        mod = self._load()
+        m_none = mod.FLAGS.fullmatch('--provider antigravity --reasoning-level high')
+        self.assertIsNotNone(m_none)
+        self.assertEqual((m_none[1], m_none[2]), ('antigravity', None))
+        m_with = mod.FLAGS.fullmatch('--provider antigravity --model gemini-4-neon --reasoning-level high')
+        self.assertIsNotNone(m_with)
+        self.assertEqual((m_with[1], m_with[2]), ('antigravity', 'gemini-4-neon'))
+
+        fleet = (
+            '# Fleet settings\n\n## Models\n\n'
+            '| Role | Harness | Model | Effort | `room-cli thread spawn` flags |\n'
+            '| --- | --- | --- | --- | --- |\n'
+            '| Orchestrator | Claude Code | Opus 5.5 | Medium | `--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |\n'
+            '| Builder | Claude Code | Opus 5.5 | Medium | `--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |\n'
+            '| Reviewer | Antigravity | Gemini 4 Neon | High | `--provider antigravity --reasoning-level high` |\n'
+            '| Small builder | follows Builder | | | |\n'
+            '| Fixer | follows Builder | | | |\n'
+            '| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | Medium | `--provider antigravity --reasoning-level medium` |\n'
+        )
+        s = mod.Session.__new__(mod.Session)
+        s.repo = 'synthetic/repo'
+        rows = s.identities(fleet)
+        self.assertIn(('gemini', {'Gemini 4 Neon', 'Gemini 4 Neon High'}, None, 'Reviewer'), rows)
+        self.assertIn(('gemini', {'Gemini 4 Neon', 'Gemini 4 Neon Medium'}, None, 'Reviewer fall-back 1'), rows)
+
+        old_script = mod.script
+        try:
+            mod.script = lambda *a: SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    'review_of_claude_built': '--provider antigravity --reasoning-level high',
+                    'review_of_gpt_built': '--provider claude-code --model claude-opus-5-5 --reasoning-level medium',
+                }),
+                stderr='',
+            )
+            parsed = s.rule()
+        finally:
+            mod.script = old_script
+        self.assertEqual(parsed['review_of_claude_built'], ('gemini', None))
+        self.assertEqual(parsed['review_of_gpt_built'], ('claude', 'claude-opus-5-5'))
+
+    def test_review_refuses_modelless_host_start_without_passing_none_string(self):
+        mod = self._load()
+        s = mod.Session.__new__(mod.Session)
+        s.repo = 'synthetic/repo'
+        s.reviewer = lambda p, n: ('antigravity', None, 'other-family', [])
+        s.claim = lambda *a, **kw: (_ for _ in ()).throw(AssertionError('claim must not open without a model'))
+        with self.assertRaisesRegex(mod.NeedsYou, 'omits --model'):
+            s.review('31', '12', 'a' * 40)
+
+
 class QueuedReruns(unittest.TestCase):
     def test_zero_start_time_keeps_queued_rerun_pending(self):
         spec = importlib.util.spec_from_file_location('session_queued', HERE / 'session.py')

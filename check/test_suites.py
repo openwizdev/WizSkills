@@ -248,6 +248,75 @@ class CheckShards(unittest.TestCase):
                         code, lines = self.check(*argv, root=root, suites=SYNTHETIC)
                     self.assertEqual((code, lines, self.ran(root)), (2, [], []))
 
+    def test_multi_command_shard_runs_in_parallel_and_preserves_list_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'check').mkdir()
+            many = {'many': [[sys.executable, '-I', f'skills/many/test_{i}.py'] for i in range(6)]}
+            body = (
+                "import pathlib, sys, time\n"
+                "mark = pathlib.Path('marks') / pathlib.Path(__file__).stem\n"
+                "mark.parent.mkdir(exist_ok=True)\n"
+                "mark.write_text('started')\n"
+                "deadline = time.monotonic() + 3.0\n"
+                "while len(list(mark.parent.iterdir())) < 2 and time.monotonic() < deadline:\n"
+                "    time.sleep(0.02)\n"
+                "if len(list(mark.parent.iterdir())) < 2:\n"
+                "    sys.exit(9)\n"
+            )
+            for i in range(6):
+                p = root / f'skills/many/test_{i}.py'
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body, encoding='utf-8')
+            saved = os.environ.get('CHECK_JOBS')
+            os.environ['CHECK_JOBS'] = '4'
+            try:
+                code, lines = self.check('--shard', 'many', root=root, suites=many)
+            finally:
+                if saved is None:
+                    os.environ.pop('CHECK_JOBS', None)
+                else:
+                    os.environ['CHECK_JOBS'] = saved
+        self.assertEqual(code, 0, lines)
+        running = [line for line in lines if line.endswith(': running')]
+        self.assertEqual(
+            running,
+            [f'suite many: {sys.executable} -I skills/many/test_{i}.py: running' for i in range(6)],
+        )
+
+    def test_unit_runner_shards_large_unittest_suites_across_subprocesses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'check').mkdir()
+            target = root / 'skills/many/test_many.py'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            methods = '\n'.join(
+                f"    def test_{i:02d}(self):\n"
+                f"        with open('pids.log', 'a') as f:\n"
+                f"            f.write(f'{{os.getpid()}} {i}\\n')\n"
+                for i in range(16)
+            )
+            target.write_text(
+                f"import os, unittest\n\nclass Many(unittest.TestCase):\n{methods}",
+                encoding='utf-8',
+            )
+            suites = {'many': [['python3', '-I', 'skills/many/test_many.py']]}
+            saved = os.environ.get('CHECK_JOBS')
+            os.environ['CHECK_JOBS'] = '4'
+            try:
+                code, lines = self.check('--shard', 'many', root=root, suites=suites)
+            finally:
+                if saved is None:
+                    os.environ.pop('CHECK_JOBS', None)
+                else:
+                    os.environ['CHECK_JOBS'] = saved
+            entries = (root / 'pids.log').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(code, 0, lines)
+        pids = {line.split()[0] for line in entries}
+        cases = sorted(int(line.split()[1]) for line in entries)
+        self.assertEqual(cases, list(range(16)))
+        self.assertGreaterEqual(len(pids), 2, f'expected subprocess sharding, saw pids={pids}')
+
 
 FAKE_FLEET = '#!/bin/sh\nexit 0\n'
 

@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -549,6 +550,196 @@ class Token(unittest.TestCase):
                 code, out, err = p.host('wake', REPO, 7, **self.service(p))
                 self.assertEqual((code, out, p.calls(), self.requests(p)), (2, '', [], []))
                 self.assertIn('is not a requesters file for %s' % REPO, err)
+
+
+FULL = 'this host is full: start on the next host, or wait for a free place'
+WAITS = 'waits: every host is full (local, boat); the start is tried again on the next wake'
+
+
+def answers(p, **modes):
+    for host, mode in modes.items():
+        env = {'FAKE_DRIVER_HOST': host}
+        if mode == 'full':
+            env.update(FAKE_DRIVER_MODE='refuse', FAKE_DRIVER_NEXT=FULL)
+        elif mode:
+            env['FAKE_DRIVER_MODE'] = mode
+        (p.dir / 'adapters' / host / 'driver').write_text('#!/bin/sh\n%s exec "%s" -I "%s" "$@"\n' % (
+            ' '.join('%s=%s' % (k, shlex.quote(v)) for k, v in env.items()), sys.executable,
+            HERE / 'fixtures/driver.py'))
+
+
+class Overflow(unittest.TestCase):
+
+    def test_a_full_first_host_passes_the_start_to_the_next_and_the_run_is_saved_there(self):
+        p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+        self.assertEqual(p.host('which'), (0, 'host: local, boat', ''))
+        answers(p, local='full')
+        self.assertEqual(p.host('start', REPO, 7, 'claude', 'claude-opus-5-5'), (0, 'started #7 on boat', ''))
+        given = {'repository': REPO, 'ticket': 7, 'skill': 'build-ticket', 'harness': 'claude',
+                 'model': 'claude-opus-5-5'}
+        self.assertEqual([(c['host'], c['command'], c['input']) for c in p.calls()],
+                         [('local', 'start', given), ('boat', 'start', given)])
+        self.assertEqual(p.saved(), {'repo': REPO, 'runs': {'7': {'host': 'boat', 'run': 'boat-run-7'}}})
+        self.assertEqual(p.github()['writes'], [])
+        self.assertEqual([(e['host'], e['command'], e['next']) for e in p.driver_log()], [('local', 'start', FULL)])
+        self.assertEqual(p.runs.with_name('driver-failures.log').stat().st_mode & 0o777, 0o600)
+        answers(p, local='')
+        p.set('Host: local\n')
+        self.assertEqual(p.host('wake', REPO, 7), (0, 'woke #7 on boat', ''))
+        self.assertEqual(p.host('stop', REPO, 7), (0, 'stopped #7 on boat', ''))
+        self.assertEqual([(c['host'], c['command']) for c in p.calls()[2:]], [('boat', 'wake'), ('boat', 'stop')])
+
+    def test_every_host_full_waits_with_no_note_no_comment_no_save_and_no_retry(self):
+        p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+        self.assertEqual(p.host('start', REPO, 8, 'claude', 'm'), (0, 'started #8 on local', ''))
+        before = p.runs.read_bytes()
+        answers(p, local='full', boat='full')
+        self.assertEqual(p.host('start', REPO, 7, 'claude', 'm'), (1, WAITS, ''))
+        self.assertEqual([(c['host'], c['input'].get('ticket')) for c in p.calls()[1:]], [('local', 7), ('boat', 7)])
+        self.assertEqual(p.runs.read_bytes(), before, 'a wait saves nothing and keeps every saved run')
+        self.assertEqual((p.github()['writes'], p.ticket(7)), ([], []))
+        self.assertEqual([e['host'] for e in p.driver_log()], ['local', 'boat'])
+        answers(p, local='', boat='full')
+        self.assertEqual(p.host('start', REPO, 7, 'claude', 'm'), (0, 'started #7 on local', ''))
+        self.assertEqual(p.saved()['runs'], {'7': {'host': 'local', 'run': 'local-run-7'},
+                                             '8': {'host': 'local', 'run': 'local-run-8'}})
+        self.assertEqual(p.github()['writes'], [])
+
+    def test_a_one_host_line_that_answers_full_waits_too(self):
+        p = Project(self)
+        answers(p, local='full')
+        self.assertEqual(p.host('start', REPO, 7, 'claude', 'm'),
+                         (1, 'waits: every host is full (local); the start is tried again on the next wake', ''))
+        self.assertEqual((len(p.calls()), p.saved(), p.github()['writes']), (1, None, []))
+
+    def test_any_other_refusal_on_the_first_host_is_retried_and_reported_and_never_moves_on(self):
+        p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+        answers(p, local='refuse')
+        code, out, _ = p.host('start', REPO, 7, 'claude', 'm')
+        self.assertEqual((code, out), (1, "%s: the local driver refused #7's start 3 times; next: %s" % (STOPPED, NEXT)))
+        self.assertEqual([(c['host'], c['command']) for c in p.calls()], [('local', 'start')] * 3)
+        self.assertIsNone(p.saved())
+        self.assertEqual((p.fleet_notes(), p.failures()), ([STOPPED], [p.failure()]))
+
+    def test_an_unknown_answer_on_the_first_host_never_moves_on(self):
+        p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+        answers(p, local='garbage')
+        code, out, _ = p.host('start', REPO, 7, 'claude', 'm')
+        self.assertEqual((code, out), (1, 'unknown: the local driver answered no run; a run may exist, so reconcile '
+                                          'before any retry'))
+        self.assertEqual([c['host'] for c in p.calls()], ['local'])
+        self.assertIsNone(p.saved())
+
+    def test_a_refusal_after_a_full_answer_is_retried_and_reported_on_that_host(self):
+        p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+        answers(p, local='full', boat='refuse')
+        code, out, _ = p.host('start', REPO, 7, 'claude', 'm')
+        self.assertEqual((code, out), (1, "%s: the boat driver refused #7's start 3 times; next: %s" % (STOPPED, NEXT)))
+        self.assertEqual([c['host'] for c in p.calls()], ['local', 'boat', 'boat', 'boat'])
+        self.assertIsNone(p.saved())
+        self.assertEqual(p.fleet_notes(), [STOPPED])
+        self.assertEqual([first for first, _ in p.failures()], [MARK])
+        self.assertIn('The boat driver refused to start', p.failures()[0][1])
+
+    def test_a_full_answer_to_a_wake_is_an_ordinary_refusal(self):
+        p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+        self.assertEqual(p.host('start', REPO, 7, 'claude', 'm')[0], 0)
+        answers(p, local='full')
+        code, out, _ = p.host('wake', REPO, 7)
+        self.assertEqual((code, out), (1, "%s: the local driver refused #7's wake 3 times; next: %s" % (STOPPED, FULL)))
+        self.assertEqual([(c['host'], c['command']) for c in p.calls()], [('local', 'start')] + [('local', 'wake')] * 3)
+        self.assertEqual(p.fleet_notes(), [STOPPED])
+
+    def test_spaces_around_names_are_ignored_and_eight_names_are_read(self):
+        eight = ['h%d' % i for i in range(1, 9)]
+        for setting, printed in (('Host: local ,boat\n', 'local, boat'), ('Host:\tlocal,\tboat \n', 'local, boat'),
+                                 ('Host: ' + ', '.join(eight) + '\n', ', '.join(eight))):
+            with self.subTest(setting):
+                self.assertEqual(Project(self, setting=setting, hosts=()).host('which'), (0, 'host: ' + printed, ''))
+
+    def test_a_malformed_list_or_a_missing_driver_starts_nothing(self):
+        nine = ', '.join(['local', 'boat'] + ['h%d' % i for i in range(1, 8)])
+        cases = {'repeat': 'Host: local, boat, local\n', 'nine names': 'Host: %s\n' % nine,
+                 'bad name': 'Host: local, ../boat\n', 'upper case': 'Host: local, Boat\n',
+                 'empty entry': 'Host: local,, boat\n', 'trailing comma': 'Host: local, boat,\n',
+                 'leading comma': 'Host: , local\n', 'no name': 'Host:\n', 'space not comma': 'Host: local boat\n',
+                 'long name': 'Host: local, %s\n' % ('b' * 41), 'two lines': 'Host: local, boat\nHost: boat\n',
+                 'no boat driver': 'Host: local, boat\n'}
+        for name, setting in cases.items():
+            with self.subTest(name):
+                p = Project(self, setting=setting, hosts=('local',) if name == 'no boat driver' else ('local', 'boat'))
+                code, out, err = p.host('start', REPO, 7, 'claude', 'm')
+                self.assertEqual((code, out), (2, ''), err)
+                self.assertTrue(err.startswith('host.py: '), err)
+                self.assertEqual((p.calls(), p.saved()), ([], None))
+                if name != 'no boat driver':
+                    code, out, err = p.host('which')
+                    self.assertEqual((code, out), (2, ''))
+                    self.assertIn('needs exactly one `Host: <name>` line', err)
+
+    def budgeted(self, p, budget, *args):
+        wrapper = p.dir / 'budgeted.py'
+        wrapper.write_text(
+            'import importlib.util, sys\n'
+            'spec = importlib.util.spec_from_file_location("launch_fleet_host_budget", sys.argv[1])\n'
+            'host = importlib.util.module_from_spec(spec)\n'
+            'spec.loader.exec_module(host)\n'
+            'host.BUDGET = int(sys.argv[2])\n'
+            'try:\n'
+            '    sys.exit(host.main(sys.argv[3:]))\n'
+            'except host.Outcome as e:\n'
+            '    print(e)\n'
+            '    sys.exit(1)\n'
+            'except host.Unreadable as e:\n'
+            '    print("host.py: %s" % e, file=sys.stderr)\n'
+            '    sys.exit(2)\n')
+        r = subprocess.run([sys.executable, '-I', str(wrapper), str(HERE / 'host.py'), str(budget), *map(str, args)],
+                           cwd=p.dir / 'repo', capture_output=True, text=True, timeout=60, env=p.env)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+    def test_a_start_past_its_first_host_never_outlasts_one_hosts_budget(self):
+        self.assertEqual(runpy.run_path(str(HERE / 'host.py'))['BUDGET'], 903)
+        p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+        answers(p, local='full')
+        self.assertEqual(self.budgeted(p, 0, 'start', REPO, 7, 'claude', 'm'), (1, (
+            "refused: local answered full and the start's 0 seconds ran out before boat was tried; nothing was "
+            "started, and it is tried again on the next wake"), ''))
+        self.assertEqual(([c['host'] for c in p.calls()], p.saved(), p.github()['writes']), (['local'], None, []))
+        hold = p.dir / 'hold'
+        hold.write_text('')
+        (p.dir / 'adapters/boat/driver').write_text('#!/bin/sh\nFAKE_DRIVER_HOST=boat FAKE_DRIVER_HOLD=%s exec "%s" -I '
+                                                    '"%s" "$@"\n' % (shlex.quote(str(hold)), sys.executable,
+                                                                     HERE / 'fixtures/driver.py'))
+        self.assertEqual(self.budgeted(p, 2, 'start', REPO, 7, 'claude', 'm'), (1, (
+            'unknown: the boat driver did not answer start (TimeoutExpired); a run may exist, so reconcile before '
+            'any retry'), ''))
+        self.assertEqual(([c['host'] for c in p.calls()], p.saved()), (['local', 'local', 'boat'], None))
+        hold.unlink()
+        self.assertEqual(self.budgeted(p, 60, 'start', REPO, 7, 'claude', 'm'), (0, 'started #7 on boat', ''))
+
+    def test_a_near_miss_full_text_is_an_ordinary_refusal(self):
+        for near in (FULL + '.', FULL.capitalize(), FULL.replace(': ', ' - ')):
+            with self.subTest(near):
+                p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+                answers(p, local='refuse')
+                text = (p.dir / 'adapters/local/driver').read_text()
+                (p.dir / 'adapters/local/driver').write_text(
+                    text.replace('FAKE_DRIVER_MODE=refuse', 'FAKE_DRIVER_MODE=refuse FAKE_DRIVER_NEXT=%s' % shlex.quote(near)))
+                code, out, _ = p.host('start', REPO, 7, 'claude', 'm')
+                self.assertEqual((code, out), (1, "%s: the local driver refused #7's start 3 times; next: %s"
+                                               % (STOPPED, near)))
+                self.assertEqual([c['host'] for c in p.calls()], ['local'] * 3)
+                self.assertEqual(p.fleet_notes(), [STOPPED])
+
+    def test_an_unreadable_runs_file_calls_no_host(self):
+        p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+        answers(p, local='full')
+        p.runs.write_text('{"repo": "%s", "runs": {"7": {"host": "local"}}}' % REPO)
+        before = p.runs.read_bytes()
+        code, out, err = p.host('start', REPO, 8, 'claude', 'm')
+        self.assertEqual((code, out, p.calls()), (2, '', []))
+        self.assertIn('is not a runs file', err)
+        self.assertEqual(p.runs.read_bytes(), before)
 
 
 class Version(unittest.TestCase):

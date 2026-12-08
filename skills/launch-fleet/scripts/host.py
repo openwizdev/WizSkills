@@ -83,6 +83,7 @@ REPO = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
 TICKET = re.compile(r'[1-9][0-9]{0,8}')
 TIMEOUT = 300
 BACKOFF = (1, 2)                                  # #1446: seconds before the second and third tries
+BUDGET = TIMEOUT * 3 + sum(BACKOFF)
 RETRIED = ('start', 'wake')
 FAILED = 'driver start failed'                    # the fleet note's stopped reason
 MARK = 'launch-fleet: driver start failed'        # the failure comment's first line
@@ -119,6 +120,11 @@ DRIVER_HARNESS = re.compile(r'[a-z0-9][a-z0-9._-]{0,59}')
 DRIVER_MODEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._:@+-]{0,59}')
 WHICH_ROSTER = "roster: each start goes to its picked entry's driver"
 ROLES = {'review-ticket': ('reviewer', 'pull request', "pull request's reviewer")}
+FULL = 'this host is full: start on the next host, or wait for a free place'
+HOSTS = 8
+WAITS = 'waits: every host is full (%s); the start is tried again on the next wake'
+LATE = ("refused: %s answered full and the start's %d seconds ran out before %s was tried; nothing was started, and "
+        "it is tried again on the next wake")
 
 
 class Unreadable(Exception):
@@ -127,6 +133,10 @@ class Unreadable(Exception):
 
 class Outcome(Exception):
     """Exit 1 with this line."""
+
+
+class Full(Exception):
+    pass
 
 
 class Refused(Outcome):
@@ -181,10 +191,12 @@ def chosen():
     if text is None:
         return None
     lines = re.findall(r'(?m)^Host:[ \t]*(.*?)[ \t]*$', text)
-    if len(lines) != 1 or not NAME.fullmatch(lines[0]) or len(lines[0]) > 40:
-        raise Unreadable('%s needs exactly one `Host: <name>` line, the name in lowercase letters, digits and '
-                         'hyphens' % SETTING)
-    return lines[0]
+    names = [name.strip(' \t') for name in lines[0].split(',')] if len(lines) == 1 else []
+    if not 1 <= len(names) <= HOSTS or len(set(names)) != len(names) \
+            or not all(NAME.fullmatch(name) and len(name) <= 40 for name in names):
+        raise Unreadable('%s needs exactly one `Host: <name>` line, or `Host: <name>, <name>` with 1 to %d hosts, none '
+                         'twice, each in lowercase letters, digits and hyphens' % (SETTING, HOSTS))
+    return names
 
 
 def driver(host):
@@ -470,8 +482,13 @@ def builder_env(repo, n, requester):
     return env
 
 
-def call(host, command, given):
+def limit(deadline):
+    return TIMEOUT if deadline is None else max(1, min(TIMEOUT, deadline - time.monotonic()))
+
+
+def call(host, command, given, deadline=None):
     """The driver's run id, or Outcome on a refusal or any answer that isn't exactly v1's."""
+    TIMEOUT = limit(deadline)
     try:
         r = subprocess.run([str(driver(host)), command], input=json.dumps(given), capture_output=True, text=True,
                            timeout=TIMEOUT, env=DRIVER_ENV)
@@ -490,20 +507,24 @@ def call(host, command, given):
     return answer['run']
 
 
-def tried(host, command, given):
+def tried(host, command, given, spill=False, deadline=None):
     """call(), with a refused start or wake tried twice more after BACKOFF (#1446)."""
     for wait in BACKOFF if command in RETRIED else ():
         try:
-            return call(host, command, given)
+            return call(host, command, given, deadline)
         except Refused as refusal:
-            if cant_set(given, refusal):
+            if cant_set(given, refusal) or (spill and full(refusal)):
                 raise
             time.sleep(wait)
-    return call(host, command, given)
+    return call(host, command, given, deadline)
 
 
 def cant_set(given, refusal):
     return 'effort' in given and refusal.next == EFFORT_NEXT
+
+
+def full(refusal):
+    return refusal.next == FULL
 
 
 def fleet():
@@ -629,11 +650,14 @@ def clear(repo, n, host, done, skill='build-ticket'):
         raise post.Stop('; '.join(failed))
 
 
-def attempt(repo, n, host, command, given):
+def attempt(repo, n, host, command, given, spill=False, deadline=None):
     """tried(); after its last refusal, the Outcome line, with #N told (#1446). The driver's run id."""
     try:
-        return tried(host, command, given)
+        return tried(host, command, given, spill, deadline)
     except Refused as refusal:
+        if spill and full(refusal):
+            logged(repo, n, host, command, refusal)
+            raise Full(host)
         if cant_set(given, refusal):
             told(repo, n, host, given, logged(repo, n, host, command, refusal))
         line = "stopped (%s): the %s driver refused #%s's %s 3 times; next: %s" % (FAILED, host, n, command,
@@ -764,7 +788,7 @@ def main(argv):
         os.environ.pop(LEGACY_KEY, None)
     kind = argv[0] if argv else ''
     if kind == 'which' and len(argv) == 1:
-        print('host: %s' % (chosen() or 'none'))
+        print('host: %s' % ', '.join(chosen() or ['none']))
         return 0
     if kind == 'roster' and len(argv) == 1:
         text = setting_text(FLEET_SETTINGS)
@@ -799,21 +823,33 @@ def main(argv):
         DRIVER_ENV = builder_env(repo, n, requester)
     live = 'refused: #%s already has a run on %s; wake or stop it instead'
     if kind == 'start':
-        host = picked['driver'] if picked else chosen()
-        if host is None:
+        hosts = [picked['driver']] if picked else chosen()
+        if hosts is None:
             raise Outcome('refused: no host is chosen in %s' % SETTING)
-        driver(host)
+        for host in hosts:
+            driver(host)
         ready(repo)
         if run and not run.get('stopped'):
             raise Outcome(live % (n, run['host']))
         given = dict({'repository': repo, 'ticket': int(n), 'skill': skill, 'harness': argv[3], 'model': argv[4]},
                      **({'effort': effort} if effort else {}))
-        if effort and 'effort' not in can(host):
-            told(repo, n, host, given, False)
+        if effort and 'effort' not in can(hosts[0]):
+            told(repo, n, hosts[0], given, False)
         if configured():
             DRIVER_ENV = builder_env(repo, n, requester)
         token_step(repo, n, requester)
-        new = attempt(repo, n, host, 'start', given)
+        started, deadline = time.monotonic(), None
+        for i, host in enumerate(hosts):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise Outcome(LATE % (', '.join(hosts[:i]), BUDGET, host))
+            try:
+                new = attempt(repo, n, host, 'start', given, not picked, deadline)
+                break
+            except Full:
+                deadline = started + BUDGET
+                continue
+        else:
+            raise Outcome(WAITS % ', '.join(hosts))
 
         def add(runs):
             if runs.get(n) != run:  # another start saved a run for #N meanwhile

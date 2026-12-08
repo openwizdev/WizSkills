@@ -1515,8 +1515,12 @@ class LocalSession(unittest.TestCase):
                           '--no-merge'])
         self.assertEqual(road.helper(['launch', '--spec', '900', '--carry-on', '--no-merge']).returncode, 2)
         self.assertEqual(road.helper(['launch', '--spec', '900', '--heartbeat', '--no-merge']).returncode, 2)
-        cloud = self.road(host='cloud')
-        refused = cloud.helper(['launch', '--spec', '900', '--no-merge'])
+        non_local = road.saved()
+        non_local['host']['agents'] = 'cloud'
+        non_local['choices']['agents'] = 'cloud'
+        non_local.pop('launch', None)
+        road.state.write_text(json.dumps(non_local))
+        refused = road.helper(['launch', '--spec', '900', '--no-merge'])
         self.assertEqual(refused.returncode, 5, refused.stdout + refused.stderr)
         self.assertIn('local session', refused.stdout)
 

@@ -878,6 +878,8 @@ class Session(unittest.TestCase):
 
     def test_no_merge_waits_for_ci_to_turn_green_before_stopping_without_merging(self):
         self.approved()
+        self.tickets(6)
+        self.comment(6, 'launch-fleet: started')
         self.change(lambda w: w['prs']['12']['checks'][0].update(status='IN_PROGRESS', conclusion=None))
         process = self.session('--no-merge', '--idle', '4', '--poll', '0.1')
         time.sleep(0.5)

@@ -865,6 +865,56 @@ class KeyHostExpiredLogin(Base):
         self.assertIn('expired-login pass', p.stdout)
         self.assertEqual(self.saved()['lessons']['expired-login'], 'pass')
 
+    def test_expired_login_accepts_standalone_key_host_entry_file(self):
+        self.wd('begin', '--state', self.state, check=0)
+        self.wd('host', '--state', self.state, '--host', 'mycloud', '--costly', 'no', check=0)
+        entry = self.tmp / 'mycloud-key-host.json'
+        entry.write_text(json.dumps({'mycloud': {
+            'origin': 'https://api.mycloud.example', 'variable': 'MYCLOUD_API_KEY', 'keychain': 'openwiz-mycloud',
+        }}))
+        driver = self.key_driver(
+            'own-entry',
+            next_="'sign in to exampleagent on mycloud yourself, then start again'",
+            change=lambda t: t.replace("'host': 'examplehost'", "'host': 'mycloud'"),
+        )
+        p = self.wd('lesson', 'expired-login', '--state', self.state, '--driver', driver, '--harness',
+                    'exampleagent', '--key-host', 'mycloud', '--key-host-file', entry, '--openwiz', KEY_OPENWIZ,
+                    check=0)
+        self.assertIn('expired-login pass', p.stdout)
+        self.assertEqual(self.saved()['lessons']['expired-login'], 'pass')
+
+    def test_expired_login_refuses_bad_key_host_file_without_launching(self):
+        self.begin()
+        driver = self.key_driver('bad-file')
+        entry = self.tmp / 'good.json'
+        entry.write_text(json.dumps({'mycloud': {
+            'origin': 'https://api.mycloud.example', 'variable': 'MYCLOUD_API_KEY', 'keychain': 'openwiz-mycloud',
+        }}))
+        link = self.tmp / 'link.json'
+        link.symlink_to(entry)
+        clash = self.tmp / 'clash.json'
+        clash.write_text(json.dumps({'mycloud': {
+            'origin': 'https://api.mycloud.example', 'variable': 'EXAMPLEHOST_API_KEY', 'keychain': 'openwiz-mycloud',
+        }}))
+        extra_hdr = self.tmp / 'header.json'
+        extra_hdr.write_text(json.dumps({'mycloud': {
+            'origin': 'https://api.mycloud.example', 'variable': 'MYCLOUD_API_KEY',
+            'keychain': 'openwiz-mycloud', 'header': 'authorization-bearer',
+        }}))
+        cases = (
+            ('file without key-host', ['--key-host-file', entry, '--openwiz', KEY_OPENWIZ]),
+            ('symlink', ['--key-host', 'mycloud', '--key-host-file', link, '--openwiz', KEY_OPENWIZ]),
+            ('clash with hosts.json', ['--key-host', 'mycloud', '--key-host-file', clash, '--openwiz', KEY_OPENWIZ]),
+            ('extra header field', ['--key-host', 'mycloud', '--key-host-file', extra_hdr, '--openwiz', KEY_OPENWIZ]),
+            ('host not in file', ['--key-host', 'otherhost', '--key-host-file', entry, '--openwiz', KEY_OPENWIZ]),
+        )
+        for name, args in cases:
+            with self.subTest(name):
+                code, out, launched = self.run_in_process('--driver', driver, *args)
+                self.assertEqual(code, 1, out)
+                self.assertEqual(launched, [])
+                self.assertNotIn('MYCLOUD_API_KEY', out)
+
     def test_a_key_host_driver_that_answers_a_run_after_the_401_fails_silent_start(self):
         self.begin()
         driver = self.key_driver('silent', change=lambda t: t.replace('== 401', '== 999'))
@@ -1517,14 +1567,18 @@ class KeyHost(unittest.TestCase):
             self.assertIn(words, text)
         self.assertNotIn('a method and a path only', text)
 
-    def test_a_key_host_driver_is_written_proved_and_proposed_in_openwiz(self):
+    def test_a_key_host_driver_uses_its_own_repository_entry_instead_of_openwiz(self):
         text = key_host_lines()
-        for words in ('write the driver in an OpenWiz checkout at `adapters/<host>/`',
-                      'add its row to `kernel/driver-kit/hosts.json` there',
-                      'run the kit there',
-                      'open the pull request to openwizdev/OpenWiz',
-                      "Every other host's driver stays in the user's own repository"):
+        for words in ('own repository',
+                      'standalone key-host entry file',
+                      'Do not ship this file in `driver.tar.gz`',
+                      '--key-host-file',
+                      '--key-host <file>'):
             self.assertIn(words, text)
+        for retired in ('write the driver in an OpenWiz checkout at `adapters/<host>/`',
+                        'open the pull request to openwizdev/OpenWiz',
+                        'gh repo fork openwizdev/OpenWiz'):
+            self.assertNotIn(retired, text)
         self.assertNotIn('Run the kit on a copy of the driver', text)
 
     def test_a_key_hosts_live_shape_goes_through_the_helper_with_a_yes_first(self):
@@ -1534,13 +1588,15 @@ class KeyHost(unittest.TestCase):
         self.assertIn('save its `body`', text)
 
     def test_a_key_hosts_readme_line_comes_from_copy_key_host(self):
-        self.assertIn("Run `copy` with `--key-host <the host's registered name>` instead of `--key-variable`",
-                      key_host_lines())
-
-    def test_adding_a_key_host_is_one_reviewed_row_in_the_registry(self):
         text = key_host_lines()
-        self.assertIn('one reviewed row in `kernel/driver-kit/hosts.json`', text)
-        self.assertIn('reviewed in that same pull request to openwizdev/OpenWiz', text)
+        self.assertIn('`--key-host <host>`', text)
+        self.assertIn('`--key-host-file <file>`', text)
+
+    def test_a_key_host_stays_in_its_own_repository_with_no_openwiz_pr(self):
+        text = key_host_lines()
+        self.assertIn('stays in their own repository', text)
+        self.assertIn('no OpenWiz pull request', text)
+        self.assertNotIn('reviewed in that same pull request to openwizdev/OpenWiz', text)
 
     def test_the_key_stays_with_the_user_and_the_driver_never_sees_it(self):
         text = key_host_lines()
@@ -1677,6 +1733,77 @@ class KitStaging(Base):
         self.assertEqual(seen['readme'], (folder / 'README.md').read_text())
         for name in ('README.md', 'schema.json', os.path.join('fixtures', 'kit-host.json')):
             self.assertIn(name, seen['files'])
+
+    def test_copy_and_kit_accept_standalone_key_host_entry_file_and_refuse_bad_files(self):
+        self.wd('begin', '--state', self.state, check=0)
+        self.wd('host', '--state', self.state, '--host', 'mycloud', '--costly', 'no', check=0)
+        openwiz = self.tmp / 'openwiz'
+        shutil.copytree(OPENWIZ, openwiz)
+        (openwiz / 'kernel' / 'driver-kit' / 'kit.py').write_text(
+            'import json, os, sys\n'
+            'with open(os.environ["KIT_ARGV_OUT"], "w") as f: json.dump(sys.argv[1:], f)\n'
+            'for c in ("version", "start", "wake", "stop", "token"): print("pass %s: synthetic" % c)\n'
+        )
+        repo = self.tmp / 'own-repo'
+        repo.mkdir()
+        entry = repo / 'key-host.json'
+        entry.write_text(json.dumps({'mycloud': {
+            'origin': 'https://api.mycloud.example', 'variable': 'MYCLOUD_API_KEY', 'keychain': 'openwiz-mycloud',
+        }}))
+        # copy with standalone --key-host-file works for a host absent from OpenWiz hosts.json
+        self.wd('copy', '--state', self.state, '--openwiz', openwiz, '--into', repo, '--login', 'host',
+                '--key-host', 'mycloud', '--key-host-file', entry, check=0)
+        lines = (repo / 'adapters' / 'mycloud' / 'README.md').read_text().split('\n')
+        self.assertIn(
+            'API key: through the key helper for `mycloud`: set `MYCLOUD_API_KEY` yourself, or keep it in your '
+            'keychain as `openwiz-mycloud`; the driver never sees it.',
+            lines,
+        )
+        # kit forwards --key-host <abspath> to kit.py
+        argv_out = self.tmp / 'kit-argv.json'
+        self.env['KIT_ARGV_OUT'] = str(argv_out)
+        self.wd('kit', '--state', self.state, '--openwiz', openwiz, '--driver', repo / 'adapters' / 'mycloud' / 'driver',
+                '--repo', 'example-user/mycloud-driver-kit', '--ticket', 7, '--harness', 'exampleagent',
+                '--model', 'example-model', '--key-host', entry, check=0)
+        argv = json.loads(argv_out.read_text())
+        self.assertIn('--key-host', argv)
+        self.assertEqual(argv[argv.index('--key-host') + 1], str(entry.resolve()))
+        # Refusals on copy --key-host-file and kit --key-host
+        link = self.tmp / 'link-entry.json'
+        link.symlink_to(entry)
+        dup = self.tmp / 'dup.json'
+        dup.write_text('{"mycloud": {"origin": "https://api.mycloud.example", "variable": "MYCLOUD_API_KEY", '
+                       '"keychain": "openwiz-mycloud"}, "mycloud": {"origin": "https://api.mycloud.example", '
+                       '"variable": "MYCLOUD_API_KEY", "keychain": "openwiz-mycloud"}}')
+        clash = self.tmp / 'clash.json'
+        clash.write_text(json.dumps({'mycloud': {
+            'origin': 'https://api.mycloud.example', 'variable': 'EXAMPLEHOST_API_KEY', 'keychain': 'openwiz-mycloud',
+        }}))
+        bad_header = self.tmp / 'bad-header.json'
+        bad_header.write_text(json.dumps({'mycloud': {
+            'origin': 'https://api.mycloud.example', 'variable': 'MYCLOUD_API_KEY',
+            'keychain': 'openwiz-mycloud', 'header': 'authorization-bearer',
+        }}))
+        for name, bad in (('symlink', link), ('dup-key', dup), ('clash', clash), ('header', bad_header),
+                          ('missing', self.tmp / 'missing.json')):
+            with self.subTest('copy-' + name):
+                dest = self.tmp / ('bad-repo-' + name)
+                p = self.wd('copy', '--state', self.state, '--openwiz', openwiz, '--into', dest, '--login', 'host',
+                            '--key-host', 'mycloud', '--key-host-file', bad, check=1)
+                self.assertFalse(dest.exists())
+                self.assertNotIn('MYCLOUD_API_KEY', p.stdout + p.stderr)
+            with self.subTest('kit-' + name):
+                argv_out.unlink(missing_ok=True)
+                p = self.wd('kit', '--state', self.state, '--openwiz', openwiz,
+                            '--driver', repo / 'adapters' / 'mycloud' / 'driver',
+                            '--repo', 'example-user/mycloud-driver-kit', '--ticket', 7, '--harness', 'exampleagent',
+                            '--model', 'example-model', '--key-host', bad)
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertFalse(argv_out.exists())
+        # --key-host-file without --key-host refused on copy
+        self.wd('copy', '--state', self.state, '--openwiz', openwiz, '--into', self.tmp / 'no-host-flag',
+                '--login', 'host', '--key-host-file', entry, check=1)
+        self.assertFalse((self.tmp / 'no-host-flag').exists())
 
 
 LOOKING_KIT = r"""import json, os, sys

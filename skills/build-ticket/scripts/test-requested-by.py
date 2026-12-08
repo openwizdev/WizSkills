@@ -88,8 +88,6 @@ class RequestedByTest(unittest.TestCase):
                 self.assertEqual(result.stderr, "Invalid attribution input.\n")
 
     def test_refuses_a_draft_crediting_anyone_the_source_does_not(self):
-        # A private, unverified or unlabelled request must never leave a credit
-        # line in a public draft, and a public one must not credit a second login.
         stray = "Requested by @synthetic-other"
         cases = [
             {"request": None, "pr_body": "## Summary\n\n" + stray + "\n"},

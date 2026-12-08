@@ -3165,8 +3165,6 @@ fi
 python3 "$(dirname "$0")/records.py" "$REPO" "$private" < "$TMP/world.json" > "$TMP/resolved.json" \
   && mv "$TMP/resolved.json" "$TMP/world.json" || die "can't resolve fleet records"
 case $cmd in check | wake | spec | every) branches; waits ;; claim) waits ;; esac
-# Pull-request review claims never read $W.merged (#633); skipping merges avoids
-# scanning historical merged PR file lists before checking the claim.
 if [ "$cmd" != claim ] || [ -n "$CLAIM_IS_TICKET" ]; then
   merges
 fi

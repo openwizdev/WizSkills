@@ -2218,7 +2218,6 @@ expect 'cross-repository PR claim: mixed links with an unreadable linked issue c
 fleet.sh: the GitHub query Item failed
 EOF
 
-# #633: pull-request review claims skip merges() file-list scans; check/wake still scan merges.
 CLAIM633_RELIES='issue(13; .body = "**Relies on:** `contracts/widget.v1.md`") | contract23'
 expect 'PR review claim merges: same-repo review claim skips merges and file-list scan (#633)' 0 check.json "pr31 | $CLAIM633_RELIES | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\")" FAKE_GH_FAIL=graphql_Merged -- claim 31 3105 <<EOF
 go #31

@@ -11,7 +11,7 @@ import test_answer
 
 GRILL = SCRIPTS.parent
 FALLBACK = "http://127.0.0.1:4317/#view-grill"
-CONTRACT = "https://github.com/openwizdev/OpenWiz/blob/main/contracts/grill-picker.v1.md#card"
+CONTRACT = "https://github.com/openwizdev/OpenWiz/blob/main/contracts/grill-picker.v1.md#existing-grill-records"
 
 
 def picker_section():
@@ -33,10 +33,10 @@ class PickerRules(unittest.TestCase):
 
     def test_one_question_per_harness_card_with_the_recommendation_first(self):
         text = self.section()
-        self.assertIn("harness has its own question card", text)
-        self.assertIn("one question per card", text)
-        self.assertIn(f"]({CONTRACT})", text)
+        self.assertIn("harness has its own question card, ask one question per card", text)
         self.assertIn("the recommended option first and marked", text)
+        records = (GRILL / "references" / "records.md").read_text(encoding="utf-8")
+        self.assertTrue(f"({CONTRACT})" in records, "records.md no longer links the picker record rules")
 
     def test_multi_select_only_where_allowed_and_an_other_answer(self):
         text = self.section()
@@ -55,7 +55,7 @@ class PickerRules(unittest.TestCase):
         text = self.section()
         fallback = re.search(r"Without a question card[^.]*\.", text.replace(FALLBACK, "<link>"))
         self.assertIsNotNone(fallback, "no fallback sentence")
-        self.assertIn("WizBar picker", fallback[0])
+        self.assertIn("link the WizBar picker", fallback[0])
         self.assertEqual(fallback[0].count("<link>"), 1)
         self.assertEqual(re.findall(r"https?://(?:127\.0\.0\.1|localhost)[^\s`)]*", text), [FALLBACK])
 
@@ -82,6 +82,7 @@ class PickerRoundTrip(test_answer.PickerAnswer):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b"verified saved reply N2", result.stdout)
+        self.assertEqual(result.stderr, b"")
         saved = self.target.read_bytes()
         self.assertTrue(saved.startswith(original))
         quoted = [line for line in saved.splitlines() if line.startswith(b"> {")]

@@ -72,6 +72,15 @@ Read [coordination](references/coordination.md) before several grills in one
 message, new IDs beside another grill, or parking and resuming. A parked grill
 is the user stopping. The Parked list is prototype questions.
 
+## Picker
+
+When the chat's harness has its own question card, ask one question per card:
+the recommended option first and marked, multi-select only where the question
+allows several answers, and an other free-text answer. Save each answer with the
+[answer script](references/records.md#picker-answers) and get
+`verified saved reply <question-id>` before asking the next question. Without
+a question card, link the WizBar picker `http://127.0.0.1:4317/#view-grill`.
+
 ## Quick mode
 
 For the install's first-fleet short grill, follow [quick mode](references/quick.md)

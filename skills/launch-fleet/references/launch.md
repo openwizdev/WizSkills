@@ -144,6 +144,8 @@ Use the same script with `status|pause|resume|remove|run "<owner>/<repo>" "<S>"`
 
 `host.py start OWNER/NAME N HARNESS MODEL [SKILL]` sends the named skill to the selected host driver. Leaving off `SKILL` starts `build-ticket`. The heartbeat uses `host.py start <owner>/<repo> <S> <harness> <model> launch-fleet --row Orchestrator` so the wake starts on the spec, and with a Roster only on the Orchestrator row's model and effort.
 
+**Which choice a start uses.** Each new start reads `openwiz settings show --json` once through `scripts/settings.py` (never `.openwiz/settings.json` directly) and takes its role's harness, model, effort and account from the home settings file when it exists, passing only an account's profile-folder variable to the driver, refusing any reserved account by naming the setting, and recording `settings: v<N>` on the start record; a wake keeps the run's recorded choice and never re-reads settings. When no home settings file exists, `host.py` falls back to `docs/agents/fleet.md`'s `## Models` table or `## Roster` unchanged.
+
 A driver-started `launch-fleet` wake on a non-CloudRoom host takes up that spec. Set `LAUNCH_FLEET_RUNS` to the absolute path in `LAUNCH_FLEET_HEARTBEAT_RUNS` before reading or changing project runs. The heartbeat keeps that shared project map separate from the spec's private orchestrator map. Read the project's current settings and recheck the spec with `fleet.sh spec <S>` from the wake's project checkout. Handle the due lines with the skill's claim, verification and merge gates, then record the outcomes on GitHub.
 
 - Poll through the heartbeat. Skip CloudRoom loops, webhooks and loop records.

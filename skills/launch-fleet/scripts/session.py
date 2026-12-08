@@ -58,6 +58,12 @@ STATE = Path.home() / '.local/state/openwiz-heartbeat'
 TIMEOUT = 1000
 VERDICT = re.compile(r'VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})')
 FAMILY = re.compile(r'Driver review: (other-family|same-family)')
+SETTINGS_VERSION = re.compile(r'settings: v([1-9][0-9]*)')
+
+
+def settings_version(text):
+    found = [m[0] for line in (text or '').splitlines()[1:] for m in [SETTINGS_VERSION.fullmatch(line)] if m]
+    return found[0] if len(found) == 1 else None
 GREEN = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 RUNS = ('queued', 'in_progress', 'waiting', 'pending', 'requested')
 ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
@@ -553,7 +559,8 @@ class Session:
                     stops.append(self.refusal(claim, 'launch-fleet: start refused: %s', n, r))
                     continue
                 self.live[('builder', n)] = (since, n)
-                self.edit(claim, 'launch-fleet: started')
+                ver = settings_version(r.stdout)
+                self.edit(claim, 'launch-fleet: started' + ('\n' + ver if ver else ''))
                 started.append(n)
             if stops:
                 raise NeedsYou('; '.join(stops))
@@ -563,7 +570,9 @@ class Session:
         records = [c for c in self.thread(n) if c['body'].split('\n')[0] == 'launch-fleet: started']
         if not records:
             raise NeedsYou('#%s has a branch but no started record to check' % n)
-        self.edit(max(records, key=lambda c: c['id'])['id'], 'launch-fleet: start checked, branch %s' % branch)
+        latest = max(records, key=lambda c: c['id'])
+        ver = settings_version(latest['body'])
+        self.edit(latest['id'], 'launch-fleet: start checked, branch %s' % branch + ('\n' + ver if ver else ''))
 
     def built(self, n):
         notes = self.builder_notes(n)
@@ -802,7 +811,9 @@ class Session:
                                         p, r))
         self.live[('reviewer', p)] = (since, n)
         self.prs[p] = n
-        self.edit(claim, 'launch-fleet: review started %s%s' % (head, rest))
+        ver = settings_version(r.stdout)
+        started_rest = '\nDriver review: %s%s\n\n%s' % (family, '\n' + ver if ver else '', brief.stdout.strip())
+        self.edit(claim, 'launch-fleet: review started %s%s' % (head, started_rest))
         return True
 
     def fleet(self):

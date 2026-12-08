@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """host.py (#1371): builders start, wake and stop through the chosen host's driver; a refused start or
-wake is tried twice more, then reported on the ticket once, and a later success clears it (#1446). With
-`Host: local, boat`, a start tries each host in order: a full answer moves on, and all full waits (#3034).
+wake is tried twice more, then reported on the ticket once, and a later success clears it (#1446).
 
 python3 -I skills/launch-fleet/scripts/test-host.py
 
@@ -553,13 +552,11 @@ class Token(unittest.TestCase):
                 self.assertIn('is not a requesters file for %s' % REPO, err)
 
 
-FULL = 'this host is full: start on the next host, or wait for a free place'  # driver v1, Full (F1)
+FULL = 'this host is full: start on the next host, or wait for a free place'
 WAITS = 'waits: every host is full (local, boat); the start is tried again on the next wake'
 
 
 def answers(p, **modes):
-    """Give each named host's synthetic driver its own answer: 'full' (driver v1's exact full refusal), or a
-    FAKE_DRIVER_MODE such as 'refuse' or 'garbage'. Other hosts answer as usual."""
     for host, mode in modes.items():
         env = {'FAKE_DRIVER_HOST': host}
         if mode == 'full':
@@ -572,7 +569,6 @@ def answers(p, **modes):
 
 
 class Overflow(unittest.TestCase):
-    """#3034: `Host: local, boat` tries each host in order; a full answer moves on, all full waits."""
 
     def test_a_full_first_host_passes_the_start_to_the_next_and_the_run_is_saved_there(self):
         p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
@@ -581,15 +577,12 @@ class Overflow(unittest.TestCase):
         self.assertEqual(p.host('start', REPO, 7, 'claude', 'claude-opus-5-5'), (0, 'started #7 on boat', ''))
         given = {'repository': REPO, 'ticket': 7, 'skill': 'build-ticket', 'harness': 'claude',
                  'model': 'claude-opus-5-5'}
-        # Full is never retried: one try on local, then boat with the same input.
         self.assertEqual([(c['host'], c['command'], c['input']) for c in p.calls()],
                          [('local', 'start', given), ('boat', 'start', given)])
         self.assertEqual(p.saved(), {'repo': REPO, 'runs': {'7': {'host': 'boat', 'run': 'boat-run-7'}}})
-        # Never reported on the ticket; the driver's words go to the owner-only log alone.
         self.assertEqual(p.github()['writes'], [])
         self.assertEqual([(e['host'], e['command'], e['next']) for e in p.driver_log()], [('local', 'start', FULL)])
         self.assertEqual(p.runs.with_name('driver-failures.log').stat().st_mode & 0o777, 0o600)
-        # H2: a wake and a stop reach the saved host whatever the line says now, and even with local free.
         answers(p, local='')
         p.set('Host: local\n')
         self.assertEqual(p.host('wake', REPO, 7), (0, 'woke #7 on boat', ''))
@@ -602,12 +595,10 @@ class Overflow(unittest.TestCase):
         before = p.runs.read_bytes()
         answers(p, local='full', boat='full')
         self.assertEqual(p.host('start', REPO, 7, 'claude', 'm'), (1, WAITS, ''))
-        # Exactly one try on each host: a full answer is never retried.
         self.assertEqual([(c['host'], c['input'].get('ticket')) for c in p.calls()[1:]], [('local', 7), ('boat', 7)])
         self.assertEqual(p.runs.read_bytes(), before, 'a wait saves nothing and keeps every saved run')
         self.assertEqual((p.github()['writes'], p.ticket(7)), ([], []))
         self.assertEqual([e['host'] for e in p.driver_log()], ['local', 'boat'])
-        # The next wake, with a place free on local, starts #7 there and keeps #8.
         answers(p, local='', boat='full')
         self.assertEqual(p.host('start', REPO, 7, 'claude', 'm'), (0, 'started #7 on local', ''))
         self.assertEqual(p.saved()['runs'], {'7': {'host': 'local', 'run': 'local-run-7'},
@@ -651,7 +642,6 @@ class Overflow(unittest.TestCase):
         self.assertIn('The boat driver refused to start', p.failures()[0][1])
 
     def test_a_full_answer_to_a_wake_is_an_ordinary_refusal(self):
-        # F2: only start answers full; a wake must reach its own run, so it is retried and reported as today.
         p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
         self.assertEqual(p.host('start', REPO, 7, 'claude', 'm')[0], 0)
         answers(p, local='full')
@@ -685,11 +675,9 @@ class Overflow(unittest.TestCase):
                 if name != 'no boat driver':
                     code, out, err = p.host('which')
                     self.assertEqual((code, out), (2, ''))
-                    # install's first fleet (first_fleet.py and its onboarding test) reads this exact phrase.
                     self.assertIn('needs exactly one `Host: <name>` line', err)
 
     def budgeted(self, p, budget, *args):
-        """host.py with its cross-host BUDGET set to `budget` seconds, run as the fleet runs it."""
         wrapper = p.dir / 'budgeted.py'
         wrapper.write_text(
             'import importlib.util, sys\n'
@@ -710,7 +698,6 @@ class Overflow(unittest.TestCase):
         return r.returncode, r.stdout.strip(), r.stderr.strip()
 
     def test_a_start_past_its_first_host_never_outlasts_one_hosts_budget(self):
-        # heartbeat.py waits 1000 seconds for host.py: past the first host, a start keeps within BUDGET.
         self.assertEqual(runpy.run_path(str(HERE / 'host.py'))['BUDGET'], 903)
         p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
         answers(p, local='full')
@@ -718,7 +705,6 @@ class Overflow(unittest.TestCase):
             "refused: local answered full and the start's 0 seconds ran out before boat was tried; nothing was "
             "started, and it is tried again on the next wake"), ''))
         self.assertEqual(([c['host'] for c in p.calls()], p.saved(), p.github()['writes']), (['local'], None, []))
-        # A later host's call waits only until the deadline: no answer by then is unknown, and nothing is saved.
         hold = p.dir / 'hold'
         hold.write_text('')
         (p.dir / 'adapters/boat/driver').write_text('#!/bin/sh\nFAKE_DRIVER_HOST=boat FAKE_DRIVER_HOLD=%s exec "%s" -I '
@@ -729,11 +715,9 @@ class Overflow(unittest.TestCase):
             'any retry'), ''))
         self.assertEqual(([c['host'] for c in p.calls()], p.saved()), (['local', 'local', 'boat'], None))
         hold.unlink()
-        # With time left, the same start goes on to boat as usual.
         self.assertEqual(self.budgeted(p, 60, 'start', REPO, 7, 'claude', 'm'), (0, 'started #7 on boat', ''))
 
     def test_a_near_miss_full_text_is_an_ordinary_refusal(self):
-        # F3: only driver v1's exact `next` is full; anything else is retried and reported, and never moves on.
         for near in (FULL + '.', FULL.capitalize(), FULL.replace(': ', ' - ')):
             with self.subTest(near):
                 p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))

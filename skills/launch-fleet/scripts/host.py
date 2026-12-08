@@ -91,6 +91,9 @@ REPO = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
 TICKET = re.compile(r'[1-9][0-9]{0,8}')
 TIMEOUT = 300
 BACKOFF = (1, 2)                                  # #1446: seconds before the second and third tries
+# #3034: a start that moves past its first host ends within one host's worst case (three tries and the backoff),
+# so a caller's own limit (heartbeat.py waits 1000 seconds) still outlasts a start however many hosts it tries.
+BUDGET = TIMEOUT * 3 + sum(BACKOFF)
 RETRIED = ('start', 'wake')
 FAILED = 'driver start failed'                    # the fleet note's stopped reason
 MARK = 'launch-fleet: driver start failed'        # the failure comment's first line
@@ -130,6 +133,8 @@ ROLES = {'review-ticket': ('reviewer', 'pull request', "pull request's reviewer"
 FULL = 'this host is full: start on the next host, or wait for a free place'  # driver v1, Full (F1)
 HOSTS = 8                                         # records v1, section 6: at most 8 hosts on the line
 WAITS = 'waits: every host is full (%s); the start is tried again on the next wake'
+LATE = ("refused: %s answered full and the start's %d seconds ran out before %s was tried; nothing was started, and "
+        "it is tried again on the next wake")
 
 
 class Unreadable(Exception):
@@ -489,11 +494,14 @@ def builder_env(repo, n, requester):
     return env
 
 
-def call(host, command, given):
-    """The driver's run id, or Outcome on a refusal or any answer that isn't exactly v1's."""
+def call(host, command, given, deadline=None):
+    """The driver's run id, or Outcome on a refusal or any answer that isn't exactly v1's.
+
+    With a deadline (a start past its first host, #3034), the call waits only until it, and at least 1 second."""
+    timeout = TIMEOUT if deadline is None else max(1, min(TIMEOUT, deadline - time.monotonic()))
     try:
         r = subprocess.run([str(driver(host)), command], input=json.dumps(given), capture_output=True, text=True,
-                           timeout=TIMEOUT, env=DRIVER_ENV)
+                           timeout=timeout, env=DRIVER_ENV)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise Outcome('unknown: the %s driver did not answer %s (%s); a run may exist, so reconcile before any '
                       'retry' % (host, command, type(e).__name__))
@@ -509,16 +517,16 @@ def call(host, command, given):
     return answer['run']
 
 
-def tried(host, command, given, spill=False):
+def tried(host, command, given, spill=False, deadline=None):
     """call(), with a refused start or wake tried twice more after BACKOFF (#1446); with spill, a full one never."""
     for wait in BACKOFF if command in RETRIED else ():
         try:
-            return call(host, command, given)
+            return call(host, command, given, deadline)
         except Refused as refusal:
             if cant_set(given, refusal) or (spill and full(refusal)):
                 raise
             time.sleep(wait)
-    return call(host, command, given)
+    return call(host, command, given, deadline)
 
 
 def cant_set(given, refusal):
@@ -653,12 +661,12 @@ def clear(repo, n, host, done, skill='build-ticket'):
         raise post.Stop('; '.join(failed))
 
 
-def attempt(repo, n, host, command, given, spill=False):
+def attempt(repo, n, host, command, given, spill=False, deadline=None):
     """tried(); after its last refusal, the Outcome line, with #N told (#1446). The driver's run id.
 
     With spill (a start without a Roster, #3034), a full refusal is logged privately and raises Full, untold."""
     try:
-        return tried(host, command, given, spill)
+        return tried(host, command, given, spill, deadline)
     except Refused as refusal:
         if spill and full(refusal):
             logged(repo, n, host, command, refusal)
@@ -843,11 +851,15 @@ def main(argv):
         if configured():
             DRIVER_ENV = builder_env(repo, n, requester)
         token_step(repo, n, requester)
-        for host in hosts:
+        started, deadline = time.monotonic(), None  # the first host keeps today's timing exactly
+        for i, host in enumerate(hosts):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise Outcome(LATE % (', '.join(hosts[:i]), BUDGET, host))
             try:
-                new = attempt(repo, n, host, 'start', given, spill=not picked)
+                new = attempt(repo, n, host, 'start', given, not picked, deadline)
                 break
             except Full:
+                deadline = started + BUDGET
                 continue
         else:
             raise Outcome(WAITS % ', '.join(hosts))

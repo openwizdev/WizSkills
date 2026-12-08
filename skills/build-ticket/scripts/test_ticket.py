@@ -1353,5 +1353,96 @@ class PaginatedLinks(Case):
         self.assertIn('incomplete blocker data in blocking', err)
 
 
+class ChangelogMilestone(Case):
+    def test_read_reports_semver_non_semver_and_missing_milestone(self):
+        for ms, expected in (
+            ({'title': '0.2.0'}, 'milestone: 0.2.0'),
+            ({'title': '0.2.x'}, 'milestone: 0.2.x (not a version milestone)'),
+            (None, 'milestone: none'),
+        ):
+            with self.subTest(ms=ms):
+                value = issue()
+                value['milestone'] = ms
+                self.set_issue(41, value)
+                code, out, err = self.run_ticket('read', REPO, '41')
+                self.assertEqual(code, 0, err)
+                self.assertIn(expected, out.splitlines())
+
+        self.update(
+            graphql_rate_limit=True,
+            rest_issues={'41': {
+                'number': 41, 'title': 'Export refuses an existing destination', 'state': 'open',
+                'labels': [{'name': 'ready-for-agent'}], 'body': BODY, 'milestone': {'title': '0.2.x'},
+            }},
+            rest_blocked_by={'41': []},
+            rest_blocking={'41': [{'number': 44, 'state': 'open'}]},
+            rest_parent={'41': {'number': 40}},
+        )
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, err)
+        self.assertIn('milestone: 0.2.x (not a version milestone)', out.splitlines())
+
+    def test_scope_refuses_changelog_line_without_version_milestone_and_allows_semver_or_removal(self):
+        self.write('src/export/run.py', 'x = 2\n')
+        self.write('changes/41.md', 'kind: fixed\n\nSynthetic fix.\n')
+        self.commit()
+
+        for ms, label in ((None, 'none'), ({'title': '0.2.x'}, '0.2.x')):
+            with self.subTest(ms=ms):
+                value = issue()
+                value['milestone'] = ms
+                self.set_issue(41, value)
+                code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(f'ticket #41 has no version milestone (milestone: {label})', out)
+                self.assertNotIn('scope: ok', out.splitlines())
+
+        valid = issue()
+        valid['milestone'] = {'title': '0.2.0'}
+        self.set_issue(41, valid)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+
+        self.write('changes/42.md', 'kind: fixed\n\nSecond ticket fix.\n')
+        self.commit()
+        other = issue(number=42)
+        other['milestone'] = None
+        self.set_issue(42, other)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md',
+                                         '--supporting', 'changes/42.md')
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('changes/42.md: ticket #42 has no version milestone (milestone: none)', out)
+        self.assertNotIn('scope: ok', out.splitlines())
+
+        self.git('rm', '-q', 'changes/42.md')
+        self.commit()
+        other_unreadable = self.load()
+        del other_unreadable['issues']['42']
+        self.save(other_unreadable)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+
+        self.write('changes/42.md', 'kind: fixed\n\nMissing ticket.\n')
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md',
+                                         '--supporting', 'changes/42.md')
+        self.assertEqual(code, 2, out + err)
+        self.assertNotIn('scope: ok', out.splitlines())
+
+    def test_scope_allows_deleting_an_unversioned_changelog_line_from_base(self):
+        self.git('checkout', '-q', 'main')
+        self.write('changes/41.md', 'kind: fixed\n\nOld unversioned line.\n')
+        self.commit('add unversioned line on main')
+        self.git('push', '-q', 'origin', 'main')
+        self.git('fetch', '-q', 'origin')
+        self.git('checkout', '-q', '-b', 'cleanup')
+        self.git('rm', '-q', 'changes/41.md')
+        self.commit('remove unversioned line')
+        unversioned = issue()
+        unversioned['milestone'] = None
+        self.set_issue(41, unversioned)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+
+
 if __name__ == '__main__':
     unittest.main()

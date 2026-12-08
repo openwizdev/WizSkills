@@ -79,9 +79,31 @@ class RequestedByTest(unittest.TestCase):
     def test_refuses_malformed_json_and_duplicate_fields_with_fixed_diagnostic(self):
         for data in ['{"synthetic-private":', '{"request":null,"request":{}}',
                      json.dumps(draft(labels="subscriber-request")),
-                     json.dumps(draft(listing_links=["synthetic-private"]))]:
+                     json.dumps(draft(listing_links=["synthetic-private"])),
+                     json.dumps(draft(changelog_line="Show sample settings.\nMore.\n"))]:
             with self.subTest(data=data):
                 result = run(data)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, "Invalid attribution input.\n")
+
+    def test_refuses_a_draft_crediting_anyone_the_source_does_not(self):
+        # A private, unverified or unlabelled request must never leave a credit
+        # line in a public draft, and a public one must not credit a second login.
+        stray = "Requested by @synthetic-other"
+        cases = [
+            {"request": None, "pr_body": "## Summary\n\n" + stray + "\n"},
+            {"request": {"intake": "owner-private", "author": "synthetic-private",
+                         "visibility": "private"},
+             "changelog_line": "Show sample settings. Requested by @synthetic-private\n"},
+            {"labels": [], "listing_links": [
+                LINK, {"label": CREDIT, "url": "https://github.com/synthetic-reader"}]},
+            {"pr_body": "## Summary\n\n" + stray + "\n"},
+            {"changelog_line": "Show sample settings. " + stray + "\n"},
+        ]
+        for changes in cases:
+            with self.subTest(changes=changes):
+                result = run(json.dumps(draft(**changes)))
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stderr, "Invalid attribution input.\n")

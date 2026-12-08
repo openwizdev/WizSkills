@@ -2219,7 +2219,7 @@ def ticket_lines_now($s): . as $t
                    ([$here[] | select(.r | test("^review starting\\b"))] | min_by(.id)) as $cl
                    | if ($cl | age) >= 600 then "reconcile review \($at): claimed at \($cl.at), no outcome after 10 minutes" else empty end
                  else
-                   [$rs[] | select(.givenUp or (.r | test("^review failed [0-9a-f]{40}, thread "))) | (.thread // failed_thread // "given up")] as $quiet
+                   [$rs[] | select(.givenUp or .closed or (.r | test("^review failed [0-9a-f]{40}, thread "))) | (.thread // failed_thread // "given up")] as $quiet
                    | ([$rs[] | kind("review started") | select(.closed | not) | select(thread | among($quiet) | not)] | max_by(.id)) as $first
                    | ([$here[] | kind("review refused|review failed|review given up")] | max_by(.id)) as $last
                    | (if $last == null then "" else " (retry after \"\($last.r)\")" end) as $retry
@@ -2880,7 +2880,8 @@ foreign_checks() {
       *) continue ;;
     esac
     key=$(printf '%s' "$home" | tr '[:upper:]' '[:lower:]')
-    if rest "repos/$home/contents/docs/agents/fleet.md" "$TMP/foreign-fleet.md" application/vnd.github.raw+json 2> /dev/null; then
+    rm -f "$TMP/foreign-fleet.md" "$TMP/foreign-fleet.md.http" "$TMP/foreign-fleet.err"
+    if rest "repos/$home/contents/docs/agents/fleet.md" "$TMP/foreign-fleet.md" application/vnd.github.raw+json 2> "$TMP/foreign-fleet.err"; then
       awk '/^## /{on = ($0 == "## CI checks")} on && /^[|] *`[^`]+` *[|]/' "$TMP/foreign-fleet.md" \
         | sed 's/^| *`\([^`]*\)`.*/\1/' > "$TMP/foreign-checks.txt" || die "can't read foreign CI checks"
       if [ -s "$TMP/foreign-checks.txt" ]; then
@@ -2888,6 +2889,13 @@ foreign_checks() {
         jq --arg k "$key" --slurpfile c "$TMP/foreign-checks.json" '.checksIn[$k] = $c[0]' "$TMP/world.json" > "$TMP/w2.json" \
           && mv "$TMP/w2.json" "$TMP/world.json" || die "can't write"
         continue
+      fi
+    else
+      foreign_status=''
+      [ ! -f "$TMP/foreign-fleet.md.http" ] || foreign_status=$(http_status "$TMP/foreign-fleet.md.http") || die "can't read foreign fleet.md HTTP status"
+      if [ "$foreign_status" != 404 ] || [ -e "$TMP/changed" ]; then
+        cat "$TMP/foreign-fleet.err" >&2
+        die "can't read docs/agents/fleet.md in $home"
       fi
     fi
     jq --arg k "$key" '.checksIn[$k] = null' "$TMP/world.json" > "$TMP/w2.json" \

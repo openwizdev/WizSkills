@@ -687,13 +687,12 @@ def origin_tips(env, git, *, all_refs=False):
 
 
 def allowed_message_email(address):
-    low = address.lower()
-    local, _, domain = low.rpartition('@')
+    _, _, domain = address.rpartition('@')
     if domain in ALLOWED_EMAIL_DOMAINS or domain.endswith('.example'):
         return True
     if domain == 'users.noreply.github.com':
-        return bool(re.fullmatch(r'(?:[1-9][0-9]*\+)?[a-z0-9][a-z0-9-]*(?:\[bot\])?', local))
-    return low in ALLOWED_EXACT_EMAILS
+        return bool(C3_EMAIL.fullmatch(address))
+    return address in ALLOWED_EXACT_EMAILS
 
 
 def first_identity_violation(env, git, tips, head='HEAD'):

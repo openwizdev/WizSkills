@@ -905,23 +905,40 @@ def rest(w, repo, path, page, paginate, include, accept, conditional, answer):
             path = 'repos/%s/%s' % (r, path[len(prefix):])
     home = ([r for r in foreign_repos(w) if path.startswith('repos/%s/' % r)] + [repo])[0]
     home_id = repo_id(w, home)
+    is_foreign = home != repo
     w, repo = view(w, home), home
     rest_page = path.rsplit('&page=', 1)[1] if '&page=' in path else '1'
     if not re.fullmatch(r'[0-9]+', rest_page):
         fail('bad REST page')
     rest_page = int(rest_page)
     out = []
-    try:
-        result = rest_read(w, repo, path, page, paginate, include, accept, answer, out)
-    except Fail as e:
-        sys.stderr.write('fake gh: %s\n' % e)
-        result = 1
-    except Status as e:
-        result = e.status
-    response = ''.join(out)
     http = '200'
     if '/actions/workflows/ci.yml/runs?' in path:
         http = env.get('FAKE_GH_NIGHTLY_HTTP') or '200'
+    try:
+        result = rest_read(w, repo, path, page, paginate, include, accept, answer, out)
+    except Fail as e:
+        if include == 'yes' and '/contents/' in path and str(e).startswith('HTTP 404: '):
+            http = '404'
+            out.append('{"message":"Not Found","status":"404"}\n')
+            sys.stderr.write('gh: %s\n' % e)
+            result = 1
+        else:
+            sys.stderr.write('fake gh: %s\n' % e)
+            result = 1
+    except Status as e:
+        result = e.status
+    if is_foreign and path.endswith('/contents/docs/agents/fleet.md'):
+        override = env.get('FAKE_GH_FOREIGN_FLEET_HTTP') or ''
+        if override == 'empty':
+            sys.stderr.write('gh: synthetic timeout\n')
+            return 1
+        if override and override != '200':
+            http = override
+            out = ['{"message":"Not Found","status":"404"}\n']
+            sys.stderr.write('gh: synthetic HTTP %s\n' % http)
+            result = 1
+    response = ''.join(out)
     if result != 0 and http == '200':
         sys.stdout.write(response)
         return result

@@ -989,6 +989,7 @@ class Identity(Case):
         allowed_msg = (
             'allowlisted emails\n\n'
             f'Co-Authored-By: Bot <{NOREPLY}>\n'
+            'Co-Authored-By: Upper <12345+SyntheticUser@users.noreply.github.com>\n'
             'Refs: noreply@github.com person@example.com person@sub.example person@example.invalid'
         )
         self.commit(allowed_msg)
@@ -997,6 +998,26 @@ class Identity(Case):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.remote_work('work-allowed').split()[0], self.git('rev-parse', 'HEAD').strip())
         self.assertTrue(ok_receipt.exists())
+
+        mixed_cases = (
+            ('mixed-example-com', 'person' + '@' + 'Example.com'),
+            ('upper-example-org', 'a' + '@' + 'EXAMPLE.ORG'),
+            ('upper-dot-example', 'a' + '@' + 'sub.EXAMPLE'),
+            ('mixed-github-noreply', 'NoReply' + '@' + 'GitHub.com'),
+            ('mixed-users-noreply', '12345+SyntheticUser' + '@' + 'Users.Noreply.GitHub.com'),
+        )
+        for idx, (branch, addr) in enumerate(mixed_cases, 1):
+            with self.subTest(case=branch):
+                self.git('checkout', '-q', '-b', f'work-{branch}', 'main')
+                self.write('src/export/run.py', f'x = {22 + idx}\n')
+                self.commit(f'mixed case trailer\n\nCo-Authored-By: Synthetic <{addr}>')
+                msha = self.git('rev-parse', 'HEAD').strip()
+                mreceipt = self.dir / f'r-{branch}.txt'
+                code, out, err = self.run_ticket('push', str(mreceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+                self.assertEqual((code, last(out)), (1, f'push refused: commit {msha[:12]} message contains a '
+                                                        'non-allowlisted email address; nothing pushed'), err)
+                self.assertEqual((self.remote_work(f'work-{branch}'), mreceipt.exists()), ('', False))
+                self.assertNotIn(addr, out + err)
 
     def test_push_refuses_commit_message_with_non_synthetic_thread_id(self):
         leaked_thread = 'thr_' + 'planted0001'

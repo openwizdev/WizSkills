@@ -959,6 +959,88 @@ class Identity(Case):
                 code, out, err = self.run_ticket('push', str(self.dir / 'ok.txt'), '--', *command)
                 self.assertEqual(code, 0, out + err)
 
+    def test_push_refuses_commit_message_with_non_allowlisted_email(self):
+        leaked = 'agent' + '@' + 'provider.invalid'
+        self.git('checkout', '-q', '-b', 'work-coauthor', 'main')
+        self.write('src/export/run.py', 'x = 20\n')
+        self.commit(f'merge branch\n\nCo-Authored-By: Synthetic Agent <{leaked}>')
+        sha = self.git('rev-parse', 'HEAD').strip()
+        receipt = self.dir / 'r-coauthor.txt'
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} message contains a '
+                                                'non-allowlisted email address; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-coauthor'), receipt.exists()), ('', False))
+        self.assertNotIn(leaked, out + err)
+
+        self.write('src/export/run.py', 'x = 21\n')
+        self.commit('clean follow-up')
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} message contains a '
+                                                'non-allowlisted email address; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-coauthor'), receipt.exists()), ('', False))
+
+        self.git('checkout', '-q', 'main')
+        self.write('src/other.py', 'y = 3\n')
+        self.commit(f'upstream trailer\n\nCo-Authored-By: Older <{leaked}>')
+        self.git('push', '-q', 'origin', 'main')
+
+        self.git('checkout', '-q', '-b', 'work-allowed', 'main')
+        self.write('src/export/run.py', 'x = 22\n')
+        allowed_msg = (
+            'allowlisted emails\n\n'
+            f'Co-Authored-By: Bot <{NOREPLY}>\n'
+            'Co-Authored-By: Upper <12345+SyntheticUser@users.noreply.github.com>\n'
+            'Refs: noreply@github.com person@example.com person@sub.example person@example.invalid'
+        )
+        self.commit(allowed_msg)
+        ok_receipt = self.dir / 'r-allowed.txt'
+        code, out, err = self.run_ticket('push', str(ok_receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.remote_work('work-allowed').split()[0], self.git('rev-parse', 'HEAD').strip())
+        self.assertTrue(ok_receipt.exists())
+
+        mixed_cases = (
+            ('mixed-example-com', 'person' + '@' + 'Example.com'),
+            ('upper-example-org', 'a' + '@' + 'EXAMPLE.ORG'),
+            ('upper-dot-example', 'a' + '@' + 'sub.EXAMPLE'),
+            ('mixed-github-noreply', 'NoReply' + '@' + 'GitHub.com'),
+            ('mixed-users-noreply', '12345+SyntheticUser' + '@' + 'Users.Noreply.GitHub.com'),
+        )
+        for idx, (branch, addr) in enumerate(mixed_cases, 1):
+            with self.subTest(case=branch):
+                self.git('checkout', '-q', '-b', f'work-{branch}', 'main')
+                self.write('src/export/run.py', f'x = {22 + idx}\n')
+                self.commit(f'mixed case trailer\n\nCo-Authored-By: Synthetic <{addr}>')
+                msha = self.git('rev-parse', 'HEAD').strip()
+                mreceipt = self.dir / f'r-{branch}.txt'
+                code, out, err = self.run_ticket('push', str(mreceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+                self.assertEqual((code, last(out)), (1, f'push refused: commit {msha[:12]} message contains a '
+                                                        'non-allowlisted email address; nothing pushed'), err)
+                self.assertEqual((self.remote_work(f'work-{branch}'), mreceipt.exists()), ('', False))
+                self.assertNotIn(addr, out + err)
+
+    def test_push_refuses_commit_message_with_non_synthetic_thread_id(self):
+        leaked_thread = 'thr_' + 'planted0001'
+        self.git('checkout', '-q', '-b', 'work-thread', 'main')
+        self.write('src/export/run.py', 'x = 30\n')
+        self.commit(f'fix bug from {leaked_thread}')
+        sha = self.git('rev-parse', 'HEAD').strip()
+        receipt = self.dir / 'r-thread.txt'
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} message contains a '
+                                                'thread id; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-thread'), receipt.exists()), ('', False))
+        self.assertNotIn(leaked_thread, out + err)
+
+        self.git('checkout', '-q', '-b', 'work-synth-thread', 'main')
+        self.write('src/export/run.py', 'x = 31\n')
+        self.commit('test synthetic ' + 'thr_' + 'synbuilder1 and ' + 'thr_' + 'webcase2')
+        ok_receipt = self.dir / 'r-synth-thread.txt'
+        code, out, err = self.run_ticket('push', str(ok_receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.remote_work('work-synth-thread').split()[0], self.git('rev-parse', 'HEAD').strip())
+        self.assertTrue(ok_receipt.exists())
+
 
 class Seed(Case):
     source = 'example/public-history'
@@ -1065,6 +1147,15 @@ class Seed(Case):
         code, out, err = self.seed()
         self.assertEqual((code, last(out)), (1, f'push refused: commit {head[:12]} author name is not '
                                                 "its noreply address's login; nothing pushed"), err)
+        self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
+
+    def test_seed_refuses_prefix_absent_from_pinned_commit(self):
+        self.split_source()
+        missing = self.seed_from.rsplit(':', 1)[0] + ':src/missing'
+        code, _, err = self.run_ticket('push', str(self.receipt), '--seed-from', missing,
+                                       '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual(code, 2, err)
+        self.assertIn('cannot read the public history split: nothing pushed', err)
         self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
 
 

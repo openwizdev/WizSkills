@@ -7,7 +7,7 @@ permissions:
 jobs:
   golden:
     name: attach golden records
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.OPENWIZ_RUNS_ON || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: write

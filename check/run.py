@@ -73,6 +73,7 @@ SUITES = {
     'wayfind': [['python3', '-I', 'skills/wayfind/test/test_frontier.py']],
     'research': [['python3', '-I', 'skills/research/test/test_workers.py'],
                  ['python3', '-I', 'skills/research/test/test_snapshot_commands.py']],
+    'drivers': [['python3', '-I', 'skills/drivers/tests/test_install.py']],
     'write-driver': [['python3', '-I', 'skills/write-driver/tests/test_write_driver.py'], ['python3', '-I', 'skills/write-driver/tests/test_eval.py']],
     'launch-fleet': [['sh', 'skills/launch-fleet/scripts/test.sh'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-events.py'],
@@ -138,6 +139,7 @@ ORIGINAL = "**Source:** new, original to OpenWiz. Not adapted from Matt Pocock's
 SOURCE_LINES = {
     'agent-issue': ORIGINAL,
     'agent-pr': ORIGINAL,
+    'drivers': ORIGINAL,
     'dream-cycle': ORIGINAL,
     'role-call': ORIGINAL,
     'feedback': ORIGINAL,

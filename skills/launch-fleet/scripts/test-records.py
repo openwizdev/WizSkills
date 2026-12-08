@@ -226,6 +226,38 @@ class Fleet(unittest.TestCase):
         self.pr.update(state='MERGED', mergedAt='2026-11-01T11:58:00Z')
         self.assertEqual(self.run_fleet('wake', '12'), 'archive #12: closed; archive run:12, run:31\n')
 
+    def test_finished_driver_review_without_live_run_allows_fresh_review_and_claim(self):
+        runs = self.dir / 'runs.json'
+        self.threads = [self.threads[0]]
+        self.say(f'review started {SHA}\nDriver review: other-family')
+        self.pr['comments'].append(dict(id=3102, at='2026-11-01T11:15:00Z', body=f'VERDICT: CHANGES at {SHA}'))
+        self.pr['head'] = NEW
+        for mode in ('stopped', 'unset'):
+            with self.subTest(mode=mode):
+                if mode == 'stopped':
+                    self.env['LAUNCH_FLEET_RUNS'] = str(runs)
+                    runs.write_text(json.dumps({'repo': 'example/public', 'runs': {
+                        '12': {'host': 'local', 'run': 'builder-run'},
+                        '31': {'host': 'local', 'run': 'reviewer-run', 'stopped': True},
+                    }}))
+                else:
+                    self.env.pop('LAUNCH_FLEET_RUNS', None)
+                self.assertEqual(self.run_fleet('wake', '12'),
+                                 f'review #31 for #12 at {NEW}: a fresh reviewer\n')
+                self.say('review starting ' + NEW, 3105, '11:20')
+                try:
+                    self.assertEqual(self.run_fleet('claim', '31', '3105'), 'go #31\n')
+                finally:
+                    self.pr['comments'].pop()
+
+    def test_finished_driver_review_without_live_run_allows_merge(self):
+        self.threads = [self.threads[0]]
+        self.env.pop('LAUNCH_FLEET_RUNS', None)
+        self.say(f'review started {SHA}\nDriver review: other-family')
+        self.pr['comments'].append(dict(id=3102, at='2026-11-01T11:15:00Z', body=f'VERDICT: APPROVE at {SHA}'))
+        out = self.run_fleet('wake', '12')
+        self.assertTrue(out.startswith(f'merge #31 for #12 at {SHA}:'), out)
+
     def test_recheck_finds_original_reviewer(self):
         for private, suffix in [(False, ''), (True, ''),
                                 (True, '\nSynthetic note'), (True, ' (synthetic note)')]:
@@ -782,6 +814,98 @@ class RoutedStartedClaim(unittest.TestCase):
         ]}, closedByPullRequestsReferences={'nodes': []})
         bad = self.records.annotate({'specs': [], 'singles': [inline]}, 'example/public', False, [thread], {})
         self.assertIsNone(bad['singles'][0]['comments']['nodes'][0].get('resolvedThread'))
+
+
+class FinishedDriverReview(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.records = load(HERE / 'records.py', 'fleet_records_driver_finished')
+
+    def annotate(self, comment_rows, runs_payload=None, unreadable=False, missing=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_runs = os.environ.get('LAUNCH_FLEET_RUNS')
+            try:
+                if missing:
+                    os.environ['LAUNCH_FLEET_RUNS'] = str(Path(tmp) / 'missing-runs.json')
+                elif unreadable:
+                    path = Path(tmp) / 'runs.json'
+                    path.write_text('{not-json')
+                    os.environ['LAUNCH_FLEET_RUNS'] = str(path)
+                elif runs_payload is not None:
+                    path = Path(tmp) / 'runs.json'
+                    path.write_text(json.dumps(runs_payload))
+                    os.environ['LAUNCH_FLEET_RUNS'] = str(path)
+                else:
+                    os.environ.pop('LAUNCH_FLEET_RUNS', None)
+                pr = dict(number=31, commits={'nodes': []}, comments={'nodes': [
+                    dict(databaseId=i, createdAt=f'2026-11-01T11:{i % 60:02d}:00Z', body=b)
+                    for i, b in comment_rows
+                ]})
+                ticket = dict(number=12, comments={'nodes': []}, closedByPullRequestsReferences={'nodes': [pr]})
+                world = self.records.annotate({'specs': [], 'singles': [ticket]}, 'example/public', False, [], {})
+                return world['singles'][0]['closedByPullRequestsReferences']['nodes'][0]['comments']['nodes']
+            finally:
+                if old_runs is None:
+                    os.environ.pop('LAUNCH_FLEET_RUNS', None)
+                else:
+                    os.environ['LAUNCH_FLEET_RUNS'] = old_runs
+
+    def test_settled_driver_review_closes_without_error_when_run_is_stopped_or_absent(self):
+        rows = [
+            (1, f'launch-fleet: review started {SHA}\nDriver review: other-family'),
+            (2, f'VERDICT: CHANGES at {SHA}\n\n- R1 finding'),
+        ]
+        for payload in (None, {'repo': 'example/public', 'runs': {'31': {'host': 'local', 'run': 'r1', 'stopped': True}}}):
+            nodes = self.annotate(rows, runs_payload=payload)
+            self.assertIsNone(nodes[0]['resolvedThread'])
+            self.assertIsNone(nodes[0]['recordError'])
+            self.assertTrue(nodes[0].get('reviewClosed'))
+
+    def test_live_driver_review_keeps_run_route_even_after_verdict(self):
+        rows = [
+            (1, f'launch-fleet: review started {SHA}\nDriver review: other-family'),
+            (2, f'VERDICT: CHANGES at {SHA}'),
+        ]
+        nodes = self.annotate(rows, runs_payload={'repo': 'example/public', 'runs': {'31': {'host': 'local', 'run': 'r1'}}})
+        self.assertEqual(nodes[0]['resolvedThread'], 'run:31')
+        self.assertIsNone(nodes[0]['recordError'])
+        self.assertFalse(nodes[0].get('reviewClosed'))
+
+    def test_unsettled_prose_verdict_second_round_and_unreadable_runs_keep_error(self):
+        no_verdict = [(1, f'launch-fleet: review started {SHA}\nDriver review: other-family')]
+        self.assertEqual(self.annotate(no_verdict)[0]['recordError'], 'no live private driver run for reviewer #31')
+
+        prose_verdict = [
+            (1, f'launch-fleet: review started {SHA}\nDriver review: other-family'),
+            (2, f'Example:\n\nVERDICT: CHANGES at {SHA}'),
+        ]
+        self.assertEqual(self.annotate(prose_verdict)[0]['recordError'], 'no live private driver run for reviewer #31')
+
+        earlier_verdict = [
+            (1, f'VERDICT: CHANGES at {SHA}'),
+            (2, f'launch-fleet: review started {SHA}\nDriver review: other-family'),
+        ]
+        self.assertEqual(self.annotate(earlier_verdict)[1]['recordError'], 'no live private driver run for reviewer #31')
+
+        round_two_open = [
+            (1, f'launch-fleet: review started {SHA}\nDriver review: other-family'),
+            (2, f'VERDICT: CHANGES at {SHA}'),
+            (3, f'launch-fleet: re-check sent {NEW}'),
+        ]
+        nodes = self.annotate(round_two_open)
+        self.assertIsNone(nodes[0]['recordError'])
+        self.assertTrue(nodes[0].get('reviewClosed'))
+        self.assertEqual(nodes[2]['recordError'], 'no live private driver run for reviewer #31')
+
+        settled = [
+            (1, f'launch-fleet: review started {SHA}\nDriver review: other-family'),
+            (2, f'VERDICT: CHANGES at {SHA}'),
+        ]
+        self.assertEqual(self.annotate(settled, unreadable=True)[0]['recordError'],
+                         'no live private driver run for reviewer #31')
+        self.assertEqual(self.annotate(settled, missing=True)[0]['recordError'],
+                         'no live private driver run for reviewer #31')
 
 
 if __name__ == '__main__':

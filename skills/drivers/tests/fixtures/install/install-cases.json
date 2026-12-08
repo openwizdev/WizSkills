@@ -1,0 +1,121 @@
+[
+  {
+    "id": "installed",
+    "driver": "synthetic-host",
+    "inputs": {
+      "steps": {"fetch": "pass", "key": "pass", "live_check": "pass"},
+      "kit": {"version": "pass", "start": "pass", "wake": "pass", "stop": "pass", "token": "pass"},
+      "started": {"runs": ["run-syn1"], "machines": ["machine-syn1"]},
+      "settings": "pass"
+    },
+    "expected": {
+      "step_order": ["fetch", "key", "live_check"],
+      "turn_on_attempted": true,
+      "runner_cleanup_order": [],
+      "result": "installed",
+      "owner_reply": "Installed synthetic-host after five passing checks. Turn it off in Wiz chat."
+    }
+  },
+  {
+    "id": "missing_key",
+    "driver": "synthetic-host",
+    "inputs": {
+      "steps": {"fetch": "pass", "key": "missing", "live_check": "pass"},
+      "kit": {},
+      "started": {"runs": [], "machines": []},
+      "settings": null
+    },
+    "expected": {
+      "step_order": ["fetch"],
+      "turn_on_attempted": false,
+      "runner_cleanup_order": [],
+      "result": "missing_key",
+      "owner_reply": "Install stopped because the key step was missing."
+    }
+  },
+  {
+    "id": "fetch_refused",
+    "driver": "synthetic-host",
+    "inputs": {
+      "steps": {"fetch": "fetch_refused", "key": "pass", "live_check": "pass"},
+      "kit": {},
+      "started": {"runs": [], "machines": []},
+      "settings": null
+    },
+    "expected": {
+      "step_order": ["fetch"],
+      "turn_on_attempted": false,
+      "runner_cleanup_order": [],
+      "result": "fetch_refused",
+      "owner_reply": "Install stopped because the driver package could not be verified."
+    }
+  },
+  {
+    "id": "key_denied",
+    "driver": "synthetic-host",
+    "inputs": {
+      "steps": {"fetch": "pass", "key": "key_denied", "live_check": "pass"},
+      "kit": {},
+      "started": {"runs": [], "machines": []},
+      "settings": null
+    },
+    "expected": {
+      "step_order": ["fetch", "key"],
+      "turn_on_attempted": false,
+      "runner_cleanup_order": [],
+      "result": "key_denied",
+      "owner_reply": "Install stopped because the key request was declined."
+    }
+  },
+  {
+    "id": "kit_failed",
+    "driver": "synthetic-host",
+    "inputs": {
+      "steps": {"fetch": "pass", "key": "pass", "live_check": "kit_failed"},
+      "kit": {"version": "pass", "start": "pass", "wake": "fail"},
+      "started": {"runs": ["run-syn1"], "machines": ["machine-syn1"]},
+      "settings": null
+    },
+    "expected": {
+      "step_order": ["fetch", "key", "live_check"],
+      "turn_on_attempted": false,
+      "runner_cleanup_order": ["run-syn1", "machine-syn1"],
+      "result": "kit_failed",
+      "owner_reply": "Install stopped because the wake check failed."
+    }
+  },
+  {
+    "id": "kit_incomplete",
+    "driver": "synthetic-host",
+    "inputs": {
+      "steps": {"fetch": "pass", "key": "pass", "live_check": "pass"},
+      "kit": {"version": "pass", "start": "pass", "wake": "pass", "stop": "pass"},
+      "started": {"runs": ["run-syn1"], "machines": ["machine-syn1"]},
+      "settings": null
+    },
+    "expected": {
+      "step_order": ["fetch", "key", "live_check"],
+      "turn_on_attempted": false,
+      "runner_cleanup_order": ["run-syn1", "machine-syn1"],
+      "result": "kit_incomplete",
+      "owner_reply": "Install stopped because the kit returned only four passing checks."
+    }
+  },
+  {
+    "id": "settings_write_failed",
+    "driver": "synthetic-host",
+    "inputs": {
+      "steps": {"fetch": "pass", "key": "pass", "live_check": "pass"},
+      "kit": {"version": "pass", "start": "pass", "wake": "pass", "stop": "pass", "token": "pass"},
+      "started": {"runs": ["run-syn1"], "machines": ["machine-syn1"]},
+      "settings": "write_failed"
+    },
+    "expected": {
+      "step_order": ["fetch", "key", "live_check"],
+      "turn_on_attempted": true,
+      "runner_cleanup_order": ["run-syn1", "machine-syn1"],
+      "result": "settings_write_failed",
+      "owner_reply": "Install stopped because settings could not turn on synthetic-host."
+    }
+  }
+]

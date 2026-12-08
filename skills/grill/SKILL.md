@@ -34,11 +34,6 @@ plan, start tickets, build or review until the user accepts the latest summary.
 Start is complete when the private file, index row, PR and any required
 milestone exist.
 
-The orchestrator also brings the next grill the same day the project's board
-reports low stock. Use the [ready-stock and fed-ratio rules](../../contracts/plan-links.v1.md)
-if counting from the tracker. The orchestrator can bring several grills for a
-large gap. Builder limits and approval gates still apply.
-
 ## Map, then ask
 
 Use [posting](references/posting.md) before the first question, including
@@ -53,15 +48,14 @@ The frontier is the open decisions whose prerequisites are settled. One
 question per round, the one that unblocks the most: a stable ID, plain
 context, options, consequences, and one recommendation on its own ➡️ line so
 "yes" accepts it. A dependent of a question still open waits. Continue until
-no frontier decision remains. The install's first fleet may set a shorter
-cap; name the remainder and leave it unsettled.
+no frontier decision remains.
 
 An ambiguous term gets one agreed name before reuse, including a clash with
 `GLOSSARY.md`, saved under Glossary. A question only a prototype can answer
 goes under Parked, with why, and stays undecided.
 
 Post that one question as [posting](references/posting.md) describes, then
-save the round as [recording and recovery](references/records.md) describes.
+save the round as recording and recovery describes.
 A thread reply is the answer. A skip or an ambiguous "yeah" stays open.
 "simplify" keeps the ID and context and is asked more plainly.
 On a conflict, ask which meaning stands.
@@ -69,7 +63,8 @@ A project term or hard-to-reverse decision follows the glossary and ADR steps
 there. Recompute the frontier after the saved reply.
 
 Read [coordination](references/coordination.md) before several grills in one
-message, new IDs beside another grill, or parking and resuming. A parked grill
+message, new IDs beside another grill, parking and resuming, or, as the
+orchestrator, when the project's board reports low stock. A parked grill
 is the user stopping. The Parked list is prototype questions.
 
 ## Picker
@@ -107,8 +102,7 @@ first. A correction needs a new summary and request. A new decision reopens
 the rounds.
 
 Confirm only on an explicit acceptance of the latest summary with nothing
-open. The install's first fleet may accept a short summary that names an
-unasked remainder; that yes covers only that short grill. Then confirm, push,
+open. Then confirm, push,
 resolve the request, and merge by the project's rules or ask the user to
 merge. Hand the merged record to [to-spec](../to-spec/SKILL.md), which copies
 the Glossary, decision tree, Parked list and summary into the spec. Builders

@@ -1750,7 +1750,6 @@ class KitStaging(Base):
         entry.write_text(json.dumps({'mycloud': {
             'origin': 'https://api.mycloud.example', 'variable': 'MYCLOUD_API_KEY', 'keychain': 'openwiz-mycloud',
         }}))
-        # copy with standalone --key-host-file works for a host absent from OpenWiz hosts.json
         self.wd('copy', '--state', self.state, '--openwiz', openwiz, '--into', repo, '--login', 'host',
                 '--key-host', 'mycloud', '--key-host-file', entry, check=0)
         lines = (repo / 'adapters' / 'mycloud' / 'README.md').read_text().split('\n')
@@ -1759,7 +1758,6 @@ class KitStaging(Base):
             'keychain as `openwiz-mycloud`; the driver never sees it.',
             lines,
         )
-        # kit forwards --key-host <abspath> to kit.py
         argv_out = self.tmp / 'kit-argv.json'
         self.env['KIT_ARGV_OUT'] = str(argv_out)
         self.wd('kit', '--state', self.state, '--openwiz', openwiz, '--driver', repo / 'adapters' / 'mycloud' / 'driver',
@@ -1768,7 +1766,6 @@ class KitStaging(Base):
         argv = json.loads(argv_out.read_text())
         self.assertIn('--key-host', argv)
         self.assertEqual(argv[argv.index('--key-host') + 1], str(entry.resolve()))
-        # Refusals on copy --key-host-file and kit --key-host
         link = self.tmp / 'link-entry.json'
         link.symlink_to(entry)
         dup = self.tmp / 'dup.json'
@@ -1800,7 +1797,6 @@ class KitStaging(Base):
                             '--model', 'example-model', '--key-host', bad)
                 self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
                 self.assertFalse(argv_out.exists())
-        # --key-host-file without --key-host refused on copy
         self.wd('copy', '--state', self.state, '--openwiz', openwiz, '--into', self.tmp / 'no-host-flag',
                 '--login', 'host', '--key-host-file', entry, check=1)
         self.assertFalse((self.tmp / 'no-host-flag').exists())

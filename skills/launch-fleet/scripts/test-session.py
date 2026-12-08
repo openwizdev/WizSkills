@@ -1932,6 +1932,33 @@ class ModelLessFlags(unittest.TestCase):
         with self.assertRaisesRegex(mod.NeedsYou, 'omits --model'):
             s.review('31', '12', 'a' * 40)
 
+    def test_built_with_roster_and_modelless_reviewer_row_does_not_raise_typeerror(self):
+        mod = self._load()
+        fleet = (
+            '# Fleet settings\n\n## Models\n\n'
+            '| Role | Harness | Model | Effort | `room-cli thread spawn` flags |\n'
+            '| --- | --- | --- | --- | --- |\n'
+            '| Orchestrator | Claude Code | Opus 5.5 | Medium | `--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |\n'
+            '| Builder | Claude Code | Opus 5.5 | Medium | `--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |\n'
+            '| Reviewer | Antigravity | Gemini 4 Neon | High | `--provider antigravity --reasoning-level high` |\n'
+            '| Small builder | follows Builder | | | |\n'
+            '| Fixer | follows Builder | | | |\n\n'
+            '## Roster\n\n'
+            '| Name | Kind | Driver | Roles | Writes as |\n'
+            '| --- | --- | --- | --- | --- |\n'
+            '| Claude Code | harness | local | builder, reviewer | Synthetic\'s App |\n'
+        )
+        entries = mod.host.roster(fleet)
+        s = mod.Session.__new__(mod.Session)
+        s.repo = 'synthetic/repo'
+        s.roster_settings = lambda: (fleet, entries)
+        s.builder_notes = lambda n: [{'agent': 'builder', 'harness': 'Claude Code via Synthetic', 'model': 'Opus 5.5 medium effort'}]
+        self.assertEqual(s.built('7'), 'claude')
+
+        s.builder_notes = lambda n: [{'agent': 'builder', 'harness': 'unknown-entry', 'model': 'Opus 5.5 via Synthetic'}]
+        with self.assertRaisesRegex(mod.NeedsYou, 'builder family is unknown'):
+            s.built('7')
+
 
 class QueuedReruns(unittest.TestCase):
     def test_zero_start_time_keeps_queued_rerun_pending(self):

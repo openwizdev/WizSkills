@@ -206,7 +206,12 @@ PATTERNS = (
         r'(?<![A-Za-z0-9])(?:thread:project:(?!(?:syn|web))[A-Za-z0-9_-]+'
         r'|mcp:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})')),
     ('token shape', re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+'
-                               r'|AKIA[0-9A-Z]{16}|(?:sk|xox[baprs])-[A-Za-z0-9_-]{16,})')),
+                               r'|AKIA[0-9A-Z]{16}|(?:sk|xox[baprs]|glpat)-[A-Za-z0-9_-]{16,}'
+                               r'|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.)'
+                               r'|(?<![A-Za-z0-9])(?i:bearer)[ \t]+(?=[A-Za-z0-9._~+/-]*[0-9])[A-Za-z0-9._~+/-]{20,}')),
+    ('private key', re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')),
+    ('password', re.compile(
+        r'''(?i)(?<![A-Za-z0-9])(?:password|passwd|pwd)\b["'\x60]?[ \t]*[:=][ \t]*["'\x60]?(?![<$%{*])[^\s"'\x60<>]{8,}''')),
     ('quoted decision words', re.compile(r'(?<!\*)\*\*(?=\S)(?:(?!\*\*).)+?:\*\*[ \t]*\\?["“”]')),
     ('Cursor agent session URL', re.compile(
         r'(?<![A-Za-z0-9.-])(?:https?://)?(?:www\.)?cursor\.com/(?:agents/bc-|background-agent\?[^\s"\'`<>)\]]*?\bbcId=bc-)'

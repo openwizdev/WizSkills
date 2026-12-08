@@ -41,8 +41,8 @@ large gap. Builder limits and approval gates still apply.
 
 ## Map, then ask
 
-Run [role-call](../role-call/SKILL.md) before the first question, fleet mode
-included, and record who is present before any question.
+Use [posting](references/posting.md) before the first question, including
+in fleet mode.
 
 Before any question, read the code, docs, tickets, glossary and ADRs the
 feature touches. Write the decision tree in the private file: every decision,
@@ -71,6 +71,11 @@ there. Recompute the frontier after the saved reply.
 Read [coordination](references/coordination.md) before several grills in one
 message, new IDs beside another grill, or parking and resuming. A parked grill
 is the user stopping. The Parked list is prototype questions.
+
+## Quick mode
+
+For the install's first-fleet short grill, follow [quick mode](references/quick.md)
+for the one recommended round and tiny-fleet summary.
 
 ## Fleet mode
 

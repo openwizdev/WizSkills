@@ -13,6 +13,10 @@ from urllib.parse import quote
 
 SHA = re.compile(r"[0-9a-f]{40}")
 VERDICT = re.compile(r"VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})")
+VERDICT_LINE = re.compile(
+    r"^ {0,3}(?:[-*] +)?(?:\*\*|`)?VERDICT:(?:\*\*)? +(APPROVE|CHANGES)(?:\*\*)? +at +`?([0-9a-f]{7,40})`?(?:\*\*|`)?\s*$",
+    re.I,
+)
 FINDING = re.compile(r"- \*\*(R[1-9][0-9]*) \[([a-z-]+)\]\*\* (.*)")
 NEW = re.compile(r"`[^`\s]+:[1-9][0-9]*` \((?:Standards|Spec|Sweep)\) \S")
 STATUSES = ("resolved at ", "withdrawn: ", "still open after the ", "disputed, kept: ", "Polish issue: #",
@@ -167,7 +171,7 @@ def parse(text):
 
 def open_blockers(report):
     return [f["id"] for f in report["findings"] if f["grade"] == "blocking" and not f["logged"]
-            and (f["new"] or (f["status"] or "").startswith(OPEN))]
+            and (f["new"] or f["status"] is None or (f["status"] or "").startswith(OPEN))]
 
 
 def rulings_lines(text):
@@ -343,16 +347,40 @@ def pull_snapshot(repo, number, assigned, ticket):
     return pr, ticket
 
 
+def check_runs(repo, head):
+    url = f"repos/{repo}/commits/{head}/check-runs?per_page=100"
+    code, value = gh("--paginate", "--slurp", url)
+    if code or not isinstance(value, list) or not value or not all(
+        isinstance(page, dict) and isinstance(page.get("check_runs"), list) for page in value
+    ):
+        raise Refusal(f"cannot read {url.split('?')[0]}")
+    return [run for page in value for run in page["check_runs"]]
+
+
 def require_green(repo, head, names):
-    runs = get(f"repos/{repo}/commits/{head}/check-runs?per_page=100").get("check_runs", [])
+    runs = check_runs(repo, head)
+    statuses = None
     bad = []
     for name in names:
         mine = [x for x in runs if x.get("name") == name]
         latest = max(mine, key=lambda x: (x.get("started_at") or "", x.get("id") or 0), default=None)
-        if not latest or (latest.get("status"), latest.get("conclusion")) != ("completed", "success"):
+        if latest:
+            if (latest.get("status"), latest.get("conclusion")) != ("completed", "success"):
+                bad.append(name)
+            continue
+        if statuses is None:
+            statuses = pages(f"repos/{repo}/commits/{head}/statuses?per_page=100")
+        mine_s = [x for x in statuses if x.get("context") == name]
+        latest_s = max(mine_s, key=lambda x: (x.get("updated_at") or x.get("created_at") or "", x.get("id") or 0),
+                       default=None)
+        if not latest_s or latest_s.get("state") != "success":
             bad.append(name)
     if bad:
         raise Stop(f"stop: {', '.join(bad)} is not green at {head}")
+
+
+def verdict_heads(text):
+    return [m[2].lower() for _, line in unfenced(text.replace("\r\n", "\n")) if (m := VERDICT_LINE.fullmatch(line))]
 
 
 def admit(repo, number, assigned, skip=None, ticket=None):
@@ -364,7 +392,12 @@ def admit(repo, number, assigned, skip=None, ticket=None):
     comments = pages(f"repos/{repo}/issues/{number}/comments?per_page=100")
     records = [c for c in comments if authored(c, authors)]
     reports = [(n, parse(c["body"].replace("\r\n", "\n"))) for n, c in enumerate(records)
-               if (c.get("body") or "").startswith("VERDICT: ") and not (skip and same(c, skip))]
+               if VERDICT.fullmatch((c.get("body") or "").partition("\n")[0].rstrip())
+               and not (skip and same(c, skip))]
+    head_lower = head.lower()
+    existing_at_head = [n for n, c in enumerate(records)
+                        if not (skip and same(c, skip))
+                        and any(head_lower.startswith(sha) for sha in verdict_heads(c.get("body") or ""))]
     at, last = reports[-1] if reports else (None, None)
     decision, mode = None, "full"
     if last is not None and last["state"] == "park":
@@ -381,11 +414,17 @@ def admit(repo, number, assigned, skip=None, ticket=None):
             mode = "log-and-merge"
         else:
             mode = "final"
-    elif last is not None and last["state"] is None:
-        raise Stop("stop: the last report has no Next: line; ask the orchestrator")
-    elif last is not None:
-        mode = "final" if last["state"] == "fresh" else "re-check"
-    if last is not None and last["head"] == head and mode != "log-and-merge":
+    else:
+        if existing_at_head or (last is not None and last["head"] == head):
+            raise Stop(f"stop: already reported at {head}")
+        if last is not None and last["state"] is None:
+            raise Stop("stop: the last report has no Next: line; ask the orchestrator")
+        if last is not None:
+            mode = "final" if last["state"] == "fresh" else "re-check"
+    if mode == "log-and-merge":
+        if any(n != at for n in existing_at_head):
+            raise Stop(f"stop: already reported at {head}")
+    elif existing_at_head or (last is not None and last["head"] == head):
         raise Stop(f"stop: already reported at {head}")
     return {"pr": pr, "head": head, "ticket": ticket, "checks": names, "authors": authors,
             "comments": comments, "last": last, "first": reports[0][1] if reports else None, "mode": mode,
@@ -610,9 +649,45 @@ def paced(where, *args):
         raise Stop(str(e)) from None
 
 
+def parse_pr_repo(pr, default_repo):
+    text = pr.strip()
+    if re.fullmatch(r"#?[1-9][0-9]*", text):
+        return default_repo
+    m = re.fullmatch(r"([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#[1-9][0-9]*", text)
+    if m:
+        return m.group(1)
+    m = re.fullmatch(r"https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/[1-9][0-9]*(?:[/?#].*)?", text)
+    if m:
+        return m.group(1)
+    raise Refusal("pr must be #N, OWNER/NAME#N or a GitHub pull request URL")
+
+
+def read_follow_up_visibility(repo):
+    code, data = gh(f"repos/{repo}")
+    if code == 0 and isinstance(data, dict):
+        visibility = data.get("visibility")
+        if visibility in ("public", "private", "internal") and data.get("private") is (visibility != "public"):
+            return data, visibility
+    raise Stop("pr: repository visibility could not be verified")
+
+
+def follow_up_repo_info(repo, pr_repo):
+    if pr_repo.lower() == repo.lower():
+        return get(f"repos/{repo}")
+    repo_info, ticket_visibility = read_follow_up_visibility(repo)
+    _, pr_visibility = read_follow_up_visibility(pr_repo)
+    if ticket_visibility == "private" or pr_visibility == "public":
+        return repo_info
+    if ticket_visibility == "public" and pr_visibility == "private":
+        raise Refusal("pr links a private repository on a public ticket")
+    raise Refusal("pr links a non-public repository on a public or internal ticket")
+
+
 def follow_up(a):
     repo = a.repo
-    labels = setting(repo, get(f"repos/{repo}")["default_branch"], "docs/agents/triage-labels.md")
+    pr_repo = parse_pr_repo(a.pr, repo)
+    repo_info = follow_up_repo_info(repo, pr_repo)
+    labels = setting(repo, repo_info["default_branch"], "docs/agents/triage-labels.md")
     found = [row[1].strip("` ") for line in labels.splitlines()
              if len(row := cells(line)) >= 2 and row[0] == "`needs-triage`"]
     if len(found) != 1 or not found[0]:
@@ -636,25 +711,77 @@ def follow_up(a):
         body = head + f"{finding} Found in pull request {a.pr} at {a.head}; it is polish and did not block the merge.\n"
     if PRIVATE.search(title + body):
         raise Refusal("private material: a token or thread id")
-    url = f"repos/{repo}/issues?state=all&per_page=100&labels={quote(found[0], safe='')}"
+    url = f"repos/{repo}/issues?state=all&per_page=100"
+    labeled_url = f"{url}&labels={quote(found[0], safe='')}"
+    recent_url = f"{url}&sort=created&direction=desc"
+    labeled_recent_url = f"{labeled_url}&sort=created&direction=desc"
+    needles = ([title, f"(follow-up for #{a.ticket}, {a.id})"]
+               if a.logged else [f"(polish for #{a.ticket}, {a.id})"])
 
-    def existing():
-        for issue in pages(url):
-            issue_title = issue.get("title")
-            if issue_title == title and (not a.logged or same(issue, body)):
-                return issue
-            if legacy_title and issue_title == legacy_title:
+    def matches(issue):
+        if (not isinstance(issue, dict) or "pull_request" in issue
+                or type(issue.get("number")) is not int or issue["number"] <= 0):
+            return False
+        issue_title = issue.get("title")
+        if issue_title == title and (not a.logged or same(issue, body)):
+            return True
+        return bool(legacy_title and issue_title == legacy_title)
+
+    def search_existing():
+        for needle in needles:
+            q = f'repo:{repo} is:issue "{needle}" in:title'
+            code, res = gh(f"search/issues?q={quote(q, safe='')}&per_page=100")
+            if (code != 0 or not isinstance(res, dict) or res.get("incomplete_results") is not False
+                    or not isinstance(res.get("items"), list)
+                    or not isinstance(res.get("total_count"), int)
+                    or res["total_count"] > len(res["items"])):
+                return None, False
+            for issue in res["items"]:
+                if matches(issue):
+                    return issue, True
+        return None, True
+
+    def existing(*, recovering=False):
+        first_url = labeled_recent_url if recovering else recent_url
+        page_url = labeled_url if recovering else url
+        code, recent = gh(first_url)
+        if code == 0 and isinstance(recent, list):
+            for issue in recent:
+                if matches(issue):
+                    return issue
+            found_issue, complete = search_existing()
+            if found_issue is not None or (complete and not recovering):
+                return found_issue
+        for issue in pages(page_url):
+            if matches(issue):
                 return issue
         return None
+
     if issue := existing():
         return f"already filed #{issue['number']}"
-    paced(f"{repo}'s issues", "--method", "POST", f"repos/{repo}/issues", "-f", f"title={title}", "-f", f"body={body}",
-          "-f", f"labels[]={found[0]}")
+    raw = paced(f"{repo}'s issues", "--method", "POST", f"repos/{repo}/issues", "-f", f"title={title}",
+                "-f", f"body={body}", "-f", f"labels[]={found[0]}")
+    try:
+        made = json.loads(raw) if isinstance(raw, str) and raw.strip() else None
+    except ValueError:
+        made = None
+    created = made.get("number") if isinstance(made, dict) else None
     for delay in (0, 1, 2):
         if delay:
             time.sleep(delay)
-        if issue := existing():
-            return f"filed #{issue['number']}"
+        if type(created) is int and created > 0:
+            code, back = gh(f"repos/{repo}/issues/{created}")
+            if (code == 0 and isinstance(back, dict) and type(back.get("number")) is int
+                    and back["number"] == created and back.get("title") == title
+                    and isinstance(back.get("body"), str) and same(back, body)):
+                return f"filed #{created}"
+        else:
+            try:
+                issue = existing(recovering=True)
+            except Refusal:
+                continue
+            if issue is not None:
+                return f"filed #{issue['number']}"
     raise Stop("unknown: not found on read-back; list the issues before filing again")
 
 

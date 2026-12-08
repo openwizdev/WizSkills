@@ -145,9 +145,10 @@ class Setup:
 
 
 def prepare_step(setup):
-    return ("Fix: prepare setup for %s with the install skill's Prepare step (2. Connect; it asks for the CloudRoom "
-            'project, operator, service issue, answer thread, harness, model and effort), then python3 -I -B '
-            '%s/runtime/setup/setup.py check --state-dir %s' % (REPO, setup.build, setup.state))
+    return ("Fix: prepare setup for %s with the install skill's Prepare step (2. Connect; it asks for the host, "
+            'operator, service issue, harness, model and effort — and CloudRoom project and answer thread only with '
+            'CloudRoom), then python3 -I -B %s/runtime/setup/setup.py check --state-dir %s'
+            % (REPO, setup.build, setup.state))
 
 
 class Doctor(unittest.TestCase):
@@ -351,6 +352,163 @@ class Doctor(unittest.TestCase):
                          'Fix: choose a harness, model and effort that openwiz models --json offers and prepare setup '
                          "again with them (the install skill's Prepare step, 2. Connect), then python3 -I -B "
                          '%s/runtime/setup/setup.py check --state-dir %s' % (self.s.build, self.s.state))
+
+    def test_missing_harness_executable_gets_install_and_path_advice(self):
+        self.s.observations['harness'] = 'harness_not_installed'
+        executables = (('claude-code', 'claude'), ('codex', 'codex'), ([], 'the chosen harness executable'))
+        for host in ('local', 'boat', 'synthetic-driver'):
+            for harness, program in executables:
+                with self.subTest(host=host, harness=harness):
+                    self.s.project.update(host=host, harness=harness, project=None, answer_thread=None)
+                    self.s.save()
+                    self.assertEqual(self.only(self.s.run()),
+                                     '4. Harness: not verified (harness_not_installed). '
+                                     'Fix: install %s and put it on PATH, then python3 -I -B '
+                                     '%s/runtime/setup/setup.py check --state-dir %s'
+                                     % (program, self.s.build, self.s.state))
+
+    def test_local_host_setup_for_another_repository_passes_host_and_omits_cloudroom_ids(self):
+        self.s.project.update(repository='synthetic-owner/other', host='local', project=None, answer_thread=None)
+        self.s.save()
+        lines = self.lines(self.s.run())
+        fix = lines[0].split('. Fix: ', 1)[1].split(' (a preview', 1)[0]
+        self.assertNotIn('--project=', fix)
+        self.assertNotIn('--answer-thread=', fix)
+        self.assertIn('--host=local', fix)
+        env = {'PATH': '/usr/bin:/bin', 'FAKE_DIR': str(self.s.fake), 'HOME': 'expanded'}
+        subprocess.run(['sh', '-c', fix.replace('python3', sys.executable, 1)], env=env, capture_output=True)
+        self.assertEqual(json.loads((self.s.fake / 'setup.log').read_text()),
+                         ['prepare', '--state-dir=%s' % self.s.state, '--repository=' + REPO,
+                          '--operator=synthetic-owner', '--service-issue=7', '--harness=syn-harness',
+                          '--model=syn-model', '--effort=high', '--host=local'])
+
+    def test_boat_host_setup_for_another_repository_passes_host_and_omits_cloudroom_ids(self):
+        self.s.project.update(repository='synthetic-owner/other', host='boat', project=None, answer_thread=None)
+        self.s.save()
+        fix = self.lines(self.s.run())[0].split('. Fix: ', 1)[1].split(' (a preview', 1)[0]
+        self.assertNotIn('--project=', fix)
+        self.assertNotIn('--answer-thread=', fix)
+        self.assertIn('--host=boat', fix)
+
+    def test_missing_cloudroom_ids_fall_back_to_guided_prepare(self):
+        self.s.project.update(repository='synthetic-owner/other', project=None, answer_thread=None)
+        self.s.save()
+        lines = self.lines(self.s.run())
+        self.assertNotIn('--project=None', '\n'.join(lines))
+        self.assertNotIn('--answer-thread=None', '\n'.join(lines))
+        self.assertEqual(lines, ['2. GitHub App: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                 '4. Harness: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                 'Doctor: 2 problems.'])
+
+    def test_harness_sign_in_advice_matches_prepared_host(self):
+        cases = (
+            ('local', 'sign in to syn-harness on this computer', False),
+            ('boat', "connect syn-harness in boat.dev's dashboard", False),
+            ('cloud', 'sign in to syn-harness in CloudRoom', True),
+            (None, 'sign in to syn-harness in CloudRoom', True),
+        )
+        for host, expected, mentions_cloudroom in cases:
+            with self.subTest(host=host):
+                if host is None:
+                    self.s.project.pop('host', None)
+                else:
+                    self.s.project['host'] = host
+                self.s.observations['harness'] = 'harness_unauthenticated'
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertIn(expected, line)
+                self.assertEqual('CloudRoom' in line, mentions_cloudroom, line)
+
+    def test_blank_or_non_scalar_fields_fall_back_to_guided_prepare(self):
+        cases = (
+            {'host': '', 'project': None, 'answer_thread': None},
+            {'host': '   ', 'project': None, 'answer_thread': None},
+            {'host': 'local', 'harness': '', 'project': None, 'answer_thread': None},
+            {'host': 'local', 'effort': ['high'], 'project': None, 'answer_thread': None},
+        )
+        for fields in cases:
+            with self.subTest(fields=fields):
+                self.s.project.update(repository='synthetic-owner/other', operator='synthetic-owner',
+                                      service_issue=7, harness='syn-harness', model='syn-model',
+                                      effort='high')
+                self.s.project.update(fields)
+                self.s.save()
+                lines = self.lines(self.s.run())
+                self.assertEqual(lines, ['2. GitHub App: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         '4. Harness: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         'Doctor: 2 problems.'])
+
+    def test_harness_sign_in_advice_sanitizes_missing_or_unsafe_harness(self):
+        self.s.observations['harness'] = 'harness_unauthenticated'
+        for harness in (None, '', '   ', [], LEAK):
+            with self.subTest(harness=harness):
+                self.s.project.update(host='local', harness=harness, project=None, answer_thread=None)
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertNotIn(LEAK, line)
+                self.assertIn('sign in to the chosen harness on this computer', line)
+
+    def test_harness_sign_in_advice_handles_blank_or_unsafe_non_cloud_host(self):
+        self.s.observations['harness'] = 'harness_unauthenticated'
+        for host in ('', '   ', [], LEAK, 'bad\nhost'):
+            with self.subTest(host=host):
+                self.s.project.update(host=host, harness='syn-harness', project=None, answer_thread=None)
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertNotIn(LEAK, line)
+                self.assertNotIn('CloudRoom', line)
+                self.assertIn('sign in to syn-harness on the prepared host', line)
+
+    def test_sign_in_advice_drops_unicode_line_breaks_in_harness_or_host(self):
+        self.s.observations['harness'] = 'harness_unauthenticated'
+        for brk in ('\x85', '\u2028', '\u2029', '\x7f', '\u200e'):
+            for field, value, expected in (
+                    ('harness', 'syn' + brk + 'harness', 'sign in to the chosen harness on this computer'),
+                    ('host', 'syn' + brk + 'host', 'sign in to syn-harness on the prepared host')):
+                with self.subTest(field=field, brk=hex(ord(brk))):
+                    self.s.project.update(host='local', harness='syn-harness', project=None, answer_thread=None)
+                    self.s.project[field] = value
+                    self.s.save()
+                    line = self.only(self.s.run())
+                    self.assertNotIn(brk, line)
+                    self.assertIn(expected, line)
+
+    def test_unavailable_harness_line_drops_unicode_line_breaks(self):
+        self.s.observations['harness'] = 'harness_unavailable'
+        for field in ('harness', 'model', 'effort'):
+            with self.subTest(field=field):
+                self.s.project.update(harness='syn-harness', model='syn-model', effort='high')
+                self.s.project[field] = 'syn\x85value'
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertNotIn('\x85', line)
+                self.assertTrue(line.startswith('4. Harness: the saved harness, model or effort is not offered '
+                                                '(harness_unavailable). Fix: '), line)
+
+    def test_unavailable_harness_line_falls_back_on_missing_blank_or_non_scalar_fields(self):
+        self.s.observations['harness'] = 'harness_unavailable'
+        for field in ('harness', 'model', 'effort'):
+            for bad in (None, '', '   ', ['bad'], {'bad': True}, True):
+                with self.subTest(field=field, bad=bad):
+                    self.s.project.update(harness='syn-harness', model='syn-model', effort='high')
+                    self.s.project[field] = bad
+                    self.s.save()
+                    line = self.only(self.s.run())
+                    self.assertTrue(line.startswith('4. Harness: the saved harness, model or effort is not offered '
+                                                    '(harness_unavailable). Fix: '), line)
+
+    def test_prepare_preview_falls_back_on_control_characters(self):
+        for field, value in (('host', 'bad\nhost'), ('harness', 'syn\x85harness'), ('model', 'syn\u2028model')):
+            with self.subTest(field=field):
+                self.s.project.update(repository='synthetic-owner/other', operator='synthetic-owner',
+                                      service_issue=7, host='local', harness='syn-harness', model='syn-model',
+                                      effort='high', project=None, answer_thread=None)
+                self.s.project[field] = value
+                self.s.save()
+                lines = self.lines(self.s.run())
+                self.assertEqual(lines, ['2. GitHub App: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         '4. Harness: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         'Doctor: 2 problems.'])
 
     def test_driver_does_not_answer_version(self):
         write(self.s.driver, BAD_DRIVER, 0o755)
@@ -1135,6 +1293,15 @@ class InstallHostReleaseTests(unittest.TestCase):
         resume = skill.split('## Resume\n', 1)[1].split('## 1. Preflight', 1)[0]
         self.assertLess(resume.index('<root>/current/openwiz --build-identity'),
                         resume.index('Ask the host question'))
+
+    def test_install_phrase_and_step_3_setup_check_host_and_next_step(self):
+        skill = SKILL.read_text()
+        self.assertIn('\n> Install OpenWiz\n', skill)
+        self.assertNotIn('Install OpenWiz from github.com/openwizdev/OpenWiz', skill)
+        step3 = skill[skill.index('## 3. Setup and connections'):skill.index('## 4. ')]
+        self.assertNotIn('no next step', step3)
+        self.assertIn('--host <host>', step3)
+        self.assertIn('`next`', step3)
 
 
 if __name__ == '__main__':

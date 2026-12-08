@@ -1051,6 +1051,138 @@ class ModelsTable(unittest.TestCase):
             (0, '--provider antigravity --model gemini-4-neon --reasoning-level medium\n'),
         )
 
+    def review_order(self, fleet, *args):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, _ = run_cli(tmp, fleet, 'reviewer-order', '--repo', 'synthetic/ops', *args)
+        return run.returncode, run.stdout.splitlines()
+
+    def test_reviewer_order_resolves_primary_before_usage_fallbacks(self):
+        claude = '--provider claude-code --model claude-opus-5-5 --reasoning-level medium'
+        gemini = '--provider antigravity --model gemini-4-neon --reasoning-level medium'
+        fleet = self.one.split('\n\n## Loop', 1)[0] + (
+            f'\n| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | Medium | `{gemini}` |\n'
+        )
+        for case, settings, args, expected in (
+            ('Builder is primary', fleet, ('--built', 'gpt'), (0, [claude, gemini])),
+            ('independent Reviewer refused', self.one, ('--built', 'gemini', '--refused', 'gpt'), (1, [])),
+            ('substitute primary refused', fleet, ('--built', 'gpt', '--refused', 'claude'), (0, [gemini])),
+            ('no eligible primary', fleet, ('--built', 'claude', '--built', 'codex'), (1, [])),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self.review_order(settings, *args), expected)
+
+    def test_reviewer_order_uses_applicable_legacy_assignments(self):
+        five = (MODELS / 'five-tables/fleet.md').read_text()
+        gemini_table = (
+            '\n## Reviewer for Gemini-built\n\n'
+            '| Setting | Value | `room-cli thread spawn` flag |\n'
+            '| --- | --- | --- |\n'
+            '| Harness | Claude Code | `--provider claude-code` |\n'
+            '| Model | Opus 5.5 | `--model claude-opus-5-5` |\n'
+            '| Effort | Medium | `--reasoning-level medium` |\n'
+        )
+        six = five + gemini_table
+        claude = '--provider claude-code --model claude-opus-5-5 --reasoning-level medium'
+        for case, settings, args, expected in (
+            ('explicit Gemini reviewer', six, ('--built', 'gemini'), (0, [claude])),
+            ('absent Gemini reviewer', five, ('--built', 'gemini'), (1, [])),
+            ('refused Gemini reviewer', six, ('--built', 'gemini', '--refused', 'claude'), (1, [])),
+            ('excluded by another contribution', six, ('--built', 'gemini', '--built', 'claude'), (1, [])),
+            ('missing applicable table', five, ('--built', 'gpt', '--built', 'gemini'), (1, [])),
+            ('shared assignment', six, ('--built', 'codex', '--built', 'gemini'), (0, [claude])),
+            ('different assignments', five + gemini_table.replace('Medium', 'High').replace('medium', 'high'),
+             ('--built', 'codex', '--built', 'gemini'), (1, [])),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self.review_order(settings, *args), expected)
+
+    def test_reviewer_order_without_built_preserves_duplicate_rows(self):
+        codex = '--provider codex --model gpt-6.2-sol --reasoning-level medium'
+        fleet = self.one.split('\n\n## Loop', 1)[0] + (
+            f'\n| Reviewer fall-back 1 | Codex | Sol 6.2 | Medium | `{codex}` |\n'
+        )
+        self.assertEqual(self.review_order(fleet), (0, [codex, codex]))
+
+    def test_reviewer_order_enforces_independent_family_and_multi_family_exclusion(self):
+        neon_fallback = (
+            '# Fleet settings\n\n'
+            '## Models\n\n'
+            '| Role | Harness | Model | Effort | `room-cli thread spawn` flags |\n'
+            '| --- | --- | --- | --- | --- |\n'
+            '| Orchestrator | Claude Code | Opus 5.5 | Medium | '
+            '`--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |\n'
+            '| Builder | Antigravity | Gemini 4 Neon | Medium | '
+            '`--provider antigravity --reasoning-level medium` |\n'
+            '| Reviewer | Claude Code | Opus 5.5 | Medium | '
+            '`--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |\n'
+            '| Small builder | follows Builder | | | |\n'
+            '| Fixer | follows Builder | | | |\n'
+            '| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | '
+            '`--provider antigravity --reasoning-level high` |\n'
+            '| Reviewer fall-back 2 | Codex | Sol 6.2 | Medium | '
+            '`--provider codex --model gpt-6.2-sol --reasoning-level medium` |\n'
+        )
+        same_family = self.one.replace(
+            '| Reviewer | Codex | Sol 6.2 | Medium | `--provider codex --model gpt-6.2-sol --reasoning-level medium` |',
+            '| Reviewer | Claude Code | Opus 5.5 | Medium | `--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            res, _ = run_cli(tmp, self.one, 'reviewer-order', '--repo', 'synthetic/ops', '--built', 'gpt')
+            self.assertEqual(
+                (res.returncode, res.stdout.splitlines()),
+                (0, ['--provider claude-code --model claude-opus-5-5 --reasoning-level medium']),
+            )
+            alias, _ = run_cli(tmp, self.one, 'reviewer-order', '--repo', 'synthetic/ops', '--built', 'codex')
+            self.assertEqual(
+                (alias.returncode, alias.stdout.splitlines()),
+                (0, ['--provider claude-code --model claude-opus-5-5 --reasoning-level medium']),
+            )
+            gem, _ = run_cli(tmp, self.one, 'reviewer-order', '--repo', 'synthetic/ops', '--built', 'gemini')
+            self.assertEqual(
+                (gem.returncode, gem.stdout.splitlines()),
+                (0, [
+                    '--provider codex --model gpt-6.2-sol --reasoning-level medium',
+                ]),
+            )
+            same, _ = run_cli(tmp, same_family, 'reviewer-order', '--repo', 'synthetic/ops', '--built', 'claude')
+            self.assertEqual(
+                (same.returncode, same.stdout, same.stderr),
+                (1, '', 'ops-starts: reviewer-order waits: no independent-family reviewer available\n'),
+            )
+            fb, _ = run_cli(
+                tmp, neon_fallback, 'reviewer-order', '--repo', 'synthetic/ops',
+                '--built', 'gemini', '--refused', 'claude',
+            )
+            self.assertEqual(
+                (fb.returncode, fb.stdout.splitlines()),
+                (0, ['--provider codex --model gpt-6.2-sol --reasoning-level medium']),
+            )
+            multi, _ = run_cli(
+                tmp, neon_fallback, 'reviewer-order', '--repo', 'synthetic/ops',
+                '--built', 'claude', '--built', 'gemini', '--built', 'codex',
+            )
+            self.assertEqual(
+                (multi.returncode, multi.stdout, multi.stderr),
+                (1, '', 'ops-starts: reviewer-order waits: no independent-family reviewer available\n'),
+            )
+            bad, _ = run_cli(tmp, self.one, 'reviewer-order', '--repo', 'synthetic/ops', '--built', 'unknown')
+            self.assertEqual((bad.returncode, bad.stdout), (2, ''))
+            self.assertIn('unknown builder family', bad.stderr)
+            usage, _ = run_cli(tmp, self.one)
+            self.assertEqual(usage.returncode, 2)
+            self.assertIn('reviewer-order', usage.stderr)
+        five = (MODELS / 'five-tables/fleet.md').read_text()
+        older_gemini_builder = five.replace(
+            '| Harness | Claude Code | `--provider claude-code` |\n| Model | Opus 5.5 | `--model claude-opus-5-5` |',
+            '| Harness | Antigravity | `--provider antigravity` |\n| Model | Gemini 4 Neon | `--model gemini-4-neon` |',
+            1,
+        )
+        models = self.api.read_models(older_gemini_builder)
+        self.assertIsNone(models['roles']['reviewer']['choice'])
+        self.assertEqual(self.api.reviewer_order(models), [])
+        self.assertEqual(self.api.reviewer_order(models, built=('gemini',)), [])
+        self.assertEqual(self.api.reviewer_order(models, built=('claude', 'gpt')), [])
+
 
 if __name__ == '__main__':
     unittest.main()

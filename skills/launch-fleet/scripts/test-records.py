@@ -268,6 +268,35 @@ class Fleet(unittest.TestCase):
         out = self.run_fleet('wake', '12')
         self.assertTrue(out.startswith(f'merge #31 for #12 at {NEW}:'), out)
 
+    def test_settled_non_driver_review_without_thread_allows_fresh_review_and_claim(self):
+        self.threads = [self.threads[0]]
+        self.say(f'review started {SHA}')
+        self.pr['comments'].append(dict(id=3102, at='2026-11-01T11:15:00Z', body=f'VERDICT: CHANGES at {SHA}'))
+        self.pr['head'] = NEW
+        self.assertEqual(self.run_fleet('wake', '12'),
+                         f'review #31 for #12 at {NEW}: a fresh reviewer\n')
+        self.say('review starting ' + NEW, 3105, '11:20')
+        try:
+            self.assertEqual(self.run_fleet('claim', '31', '3105'), 'go #31\n')
+        finally:
+            self.pr['comments'].pop()
+
+    def test_settled_non_driver_review_without_thread_allows_merge(self):
+        self.threads = [self.threads[0]]
+        self.say(f'review started {SHA}')
+        self.pr['comments'].append(dict(id=3102, at='2026-11-01T11:15:00Z', body=f'VERDICT: APPROVE at {SHA}'))
+        out = self.run_fleet('wake', '12')
+        self.assertTrue(out.startswith(f'merge #31 for #12 at {SHA}:'), out)
+
+    def test_settled_non_driver_review_after_recheck_allows_merge(self):
+        self.threads = [self.threads[0]]
+        self.say(f'review started {SHA}')
+        self.pr['head'] = NEW
+        self.say(f're-check sent {NEW}', 3102, '11:10')
+        self.pr['comments'].append(dict(id=3103, at='2026-11-01T11:15:00Z', body=f'VERDICT: APPROVE at {NEW}'))
+        out = self.run_fleet('wake', '12')
+        self.assertTrue(out.startswith(f'merge #31 for #12 at {NEW}:'), out)
+
     def test_recheck_finds_original_reviewer(self):
         for private, suffix in [(False, ''), (True, ''),
                                 (True, '\nSynthetic note'), (True, ' (synthetic note)')]:
@@ -955,6 +984,118 @@ class FinishedDriverReview(unittest.TestCase):
             self.assertIsNone(nodes[idx]['recordError'])
             self.assertTrue(nodes[idx].get('reviewClosed'))
         self.assertEqual(nodes[4]['recordError'], 'no live private driver run for reviewer #31')
+        self.assertFalse(nodes[4].get('reviewClosed'))
+
+
+class FinishedNonDriverReview(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.records = load(HERE / 'records.py', 'fleet_records_non_driver_finished')
+
+    def annotate(self, comment_rows, threads=(), state=None, pr_repo=None, state_env=None):
+        old_state = os.environ.get('LAUNCH_FLEET_STATE')
+        try:
+            if state_env is None:
+                os.environ.pop('LAUNCH_FLEET_STATE', None)
+            else:
+                os.environ['LAUNCH_FLEET_STATE'] = state_env
+            pr = dict(number=31, commits={'nodes': []}, comments={'nodes': [
+                dict(databaseId=i, createdAt=f'2026-11-01T11:{i % 60:02d}:00Z', body=b)
+                for i, b in comment_rows
+            ]})
+            if pr_repo:
+                pr['repository'] = {'nameWithOwner': pr_repo}
+            ticket = dict(number=12, comments={'nodes': []}, closedByPullRequestsReferences={'nodes': [pr]})
+            thread_list = None if threads is None else list(threads)
+            world = self.records.annotate(
+                {'specs': [], 'singles': [ticket]}, 'example/public', False, thread_list, dict(state or {}))
+            return world['singles'][0]['closedByPullRequestsReferences']['nodes'][0]['comments']['nodes']
+        finally:
+            if old_state is None:
+                os.environ.pop('LAUNCH_FLEET_STATE', None)
+            else:
+                os.environ['LAUNCH_FLEET_STATE'] = old_state
+
+    def test_settled_non_driver_review_closes_without_error_when_no_thread_matches(self):
+        for verdict in ('CHANGES', 'APPROVE'):
+            for pr_repo in (None, 'example/skills'):
+                with self.subTest(verdict=verdict, pr_repo=pr_repo):
+                    rows = [
+                        (1, f'launch-fleet: review started {SHA}'),
+                        (2, f'VERDICT: {verdict} at {SHA}\n\nSummary.'),
+                    ]
+                    nodes = self.annotate(rows, threads=[], pr_repo=pr_repo)
+                    self.assertIsNone(nodes[0]['resolvedThread'])
+                    self.assertIsNone(nodes[0]['recordError'])
+                    self.assertTrue(nodes[0].get('reviewClosed'))
+
+    def test_live_non_driver_thread_keeps_route_even_after_verdict(self):
+        rows = [
+            (1, f'launch-fleet: review started {SHA}'),
+            (2, f'VERDICT: CHANGES at {SHA}'),
+        ]
+        threads = [{'id': 'thr_rev1', 'title': f'Review #31 at {SHA[:12]}'}]
+        nodes = self.annotate(rows, threads=threads)
+        self.assertEqual(nodes[0]['resolvedThread'], 'thr_rev1')
+        self.assertIsNone(nodes[0]['recordError'])
+        self.assertFalse(nodes[0].get('reviewClosed'))
+
+    def test_unsettled_ambiguous_disagreeing_and_unreachable_cases_keep_error(self):
+        no_verdict = [(1, f'launch-fleet: review started {SHA}')]
+        self.assertEqual(self.annotate(no_verdict, threads=[])[0]['recordError'],
+                         f'no thread matches review:31:{SHA}')
+
+        prose_verdict = [
+            (1, f'launch-fleet: review started {SHA}'),
+            (2, f'Example:\n\nVERDICT: CHANGES at {SHA}'),
+        ]
+        self.assertEqual(self.annotate(prose_verdict, threads=[])[0]['recordError'],
+                         f'no thread matches review:31:{SHA}')
+
+        earlier_verdict = [
+            (1, f'VERDICT: CHANGES at {SHA}'),
+            (2, f'launch-fleet: review started {SHA}'),
+        ]
+        self.assertEqual(self.annotate(earlier_verdict, threads=[])[1]['recordError'],
+                         f'no thread matches review:31:{SHA}')
+
+        settled = [
+            (1, f'launch-fleet: review started {SHA}'),
+            (2, f'VERDICT: APPROVE at {SHA}'),
+        ]
+        self.assertEqual(
+            self.annotate(settled, threads=None, state_env='/tmp/state.json')[0]['recordError'],
+            'thread discovery is out of reach',
+        )
+        two_threads = [
+            {'id': 'thr_rev1', 'title': f'Review #31 at {SHA[:12]}'},
+            {'id': 'thr_rev2', 'title': f'Review #31 at {SHA[:12]}'},
+        ]
+        self.assertEqual(
+            self.annotate(settled, threads=two_threads)[0]['recordError'],
+            f'two threads match review:31:{SHA}',
+        )
+        disagree = [{'id': 'thr_rev2', 'title': f'Review #31 at {SHA[:12]}'}]
+        self.assertEqual(
+            self.annotate(settled, threads=disagree, state={f'review:31:{SHA}': 'thr_rev1'})[0]['recordError'],
+            f'private state and CloudRoom disagree for review:31:{SHA}',
+        )
+
+    def test_settled_non_driver_recheck_closes_earlier_span_without_closing_later_open_round(self):
+        third = '3' * 40
+        settled_recheck = [
+            (1, f'launch-fleet: review started {SHA}'),
+            (2, f'launch-fleet: review told again {SHA}'),
+            (3, f'launch-fleet: re-check sent {NEW}'),
+            (4, f'VERDICT: CHANGES at {NEW}\n\n- R1 finding'),
+            (5, f'launch-fleet: re-check sent {third}'),
+        ]
+        nodes = self.annotate(settled_recheck, threads=[])
+        for idx in (0, 1, 2):
+            self.assertIsNone(nodes[idx]['resolvedThread'])
+            self.assertIsNone(nodes[idx]['recordError'])
+            self.assertTrue(nodes[idx].get('reviewClosed'))
+        self.assertEqual(nodes[4]['recordError'], f'no thread matches review:31:{SHA}')
         self.assertFalse(nodes[4].get('reviewClosed'))
 
 

@@ -257,6 +257,71 @@ class Starts(unittest.TestCase):
                 self.assertEqual(entry['result']['state'], 'disabled')
         self.assertEqual(self.calls, [])
 
+    def test_hand_back_accepts_default_branch_merge_over_green_or_verdict_parent(self):
+        p0, p1 = '1' * 40, '2' * 40
+        for subject in (
+            "Merge branch 'main' into fix/9002-widget",
+            "Merge remote-tracking branch 'origin/main' into fix/9002-widget",
+            'Merge origin/main into fix/9002-widget',
+        ):
+            with self.subTest(kind='green-parent', subject=subject):
+                self.world = copy.deepcopy(self.base)
+                self.world['reviews'][0]['subject'] = subject
+                self.world['reviews'][0]['parents'] = [
+                    {'oid': p0, 'subject': '#9002: widget green'},
+                    {'oid': p1, 'subject': 'main tip'},
+                ]
+                entry = self.only(self.plan(), 'review_start')
+                self.assertEqual(entry['decision'], 'dispatch', entry['reason'])
+        with self.subTest(kind='verdict-parent'):
+            self.world = copy.deepcopy(self.base)
+            self.world['reviews'][0]['subject'] = 'Merge origin/main into fix/9002-widget'
+            self.world['reviews'][0]['verdict'] = 'VERDICT: APPROVE at ' + p0
+            self.world['reviews'][0]['parents'] = [
+                {'oid': p0, 'subject': '#9002: widget fix'},
+                {'oid': p1, 'subject': 'main tip'},
+            ]
+            entry = self.only(self.plan(), 'review_start')
+            self.assertEqual(entry['decision'], 'dispatch', entry['reason'])
+
+    def test_hand_back_refuses_non_default_single_parent_or_wip_merges(self):
+        p0, p1 = '1' * 40, '2' * 40
+        cases = {
+            'one parent fake merge': (
+                'Merge origin/main into fix/9002',
+                [{'oid': p0, 'subject': '#9002: widget green'}],
+                None,
+            ),
+            'non-default branch merge': (
+                "Merge branch 'other' into fix/9002",
+                [{'oid': p0, 'subject': '#9002: widget green'}, {'oid': p1, 'subject': 'other tip'}],
+                None,
+            ),
+            'wip unreviewed parent': (
+                'Merge origin/main into fix/9002',
+                [{'oid': p0, 'subject': '#9002: wip'}, {'oid': p1, 'subject': 'main tip'}],
+                None,
+            ),
+            'verdict on older commit not p0': (
+                'Merge origin/main into fix/9002',
+                [{'oid': p0, 'subject': '#9002: wip'}, {'oid': p1, 'subject': 'main tip'}],
+                'VERDICT: APPROVE at ' + '3' * 40,
+            ),
+            'no target branch after into': (
+                'Merge origin/main into ',
+                [{'oid': p0, 'subject': '#9002: widget green'}, {'oid': p1, 'subject': 'main tip'}],
+                None,
+            ),
+        }
+        for name, (subject, parents, verdict) in cases.items():
+            with self.subTest(name):
+                self.world = copy.deepcopy(self.base)
+                self.world['reviews'][0]['subject'] = subject
+                self.world['reviews'][0]['parents'] = parents
+                self.world['reviews'][0]['verdict'] = verdict
+                entry = self.only(self.plan(), 'review_start')
+                self.assertEqual(entry['decision'], 'refused')
+
     # A reader takes only the exact shape: a missing or extra fact refuses that start alone.
     def test_malformed_candidates_are_refused_alone(self):
         for name, edit in (('missing', lambda c: c.pop('holds')), ('extra', lambda c: c.update(enabled=True)),

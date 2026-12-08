@@ -823,6 +823,36 @@ EOF
 expect 'review subject: older open claim still withdraws' 0 check.json "$LONG31 | pr_say(31; 3104; \"11:58\"; \"launch-fleet: review starting \(sha(31))\") | $LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: an older review claim: "review starting $S31"
 EOF
+MERGE_GREEN31='pr31
+  | .files["docs/agents/fleet.md"] = "## CI checks\n| `ci` | selected suites | `main` |\n\n## GitHub identity\n\n| Record authors | `synthetic-factory[bot]` |\n"
+  | pull(31; .headline = "Merge origin/main into fix/12-widget"
+      | .message = "Merge origin/main into fix/12-widget"
+      | .parents = [{oid: sha(99), message: "#12: widget proof green"}, {oid: sha(90), message: "main tip"}]
+      | .checks = [{name: "ci", status: "COMPLETED", conclusion: "SUCCESS"}])'
+expect 'review subject: merge of default branch over green parent emits review' 0 check.json "$MERGE_GREEN31" -- check <<EOF
+review #31 for #12 at $S31: first review
+EOF
+expect 'review subject: merge of default branch over green parent allows claim' 0 check.json "$MERGE_GREEN31 | $LONG_CLAIM" -- claim 31 3105 <<EOF
+go #31
+EOF
+MERGE_BRANCH31="$MERGE_GREEN31"' | pull(31; .headline = "Merge branch '\''main'\'' into fix/12-widget" | .message = "Merge branch '\''main'\'' into fix/12-widget")'
+expect 'review subject: Merge branch default over green parent emits review' 0 check.json "$MERGE_BRANCH31" -- wake 31 <<EOF
+review #31 for #12 at $S31: first review
+EOF
+MERGE_REMOTE31="$MERGE_GREEN31"' | pull(31; .headline = "Merge remote-tracking branch '\''origin/main'\'' into fix/12-widget" | .message = "Merge remote-tracking branch '\''origin/main'\'' into fix/12-widget")'
+expect 'review subject: Merge remote-tracking default over green parent emits review' 0 check.json "$MERGE_REMOTE31" -- check <<EOF
+review #31 for #12 at $S31: first review
+EOF
+MERGE_VERDICT31="$MERGE_GREEN31"' | pull(31; .parents = [{oid: sha(99), message: "#12: widget fix"}, {oid: sha(90), message: "main tip"}]) | pr_say(31; 3101; "10:30"; "launch-fleet: review started \(sha(99)), thread thr_synrev31") | pr_say(31; 3102; "11:20"; "VERDICT: APPROVE at \(sha(99))")'
+expect 'review subject: merge of default branch over exact-verdict parent emits re-check' 0 check.json "$MERGE_VERDICT31" -- check <<EOF
+re-check #31 for #12 at $S31: tell its reviewer, thread thr_synrev31
+EOF
+MERGE_WIP31="$MERGE_GREEN31"' | pull(31; .parents = [{oid: sha(99), message: "#12: wip\n\ngreen only in body"}, {oid: sha(90), message: "main tip"}])'
+expect 'review subject: merge of default branch over non-green unreviewed parent stays quiet' 0 check.json "$MERGE_WIP31" -- check < /dev/null
+MERGE_ONE_PARENT31="$MERGE_GREEN31"' | pull(31; .parents = [{oid: sha(99), message: "#12: widget green"}])'
+expect 'review subject: single-parent commit with fake merge subject stays quiet' 0 check.json "$MERGE_ONE_PARENT31" -- check < /dev/null
+MERGE_OTHER31="$MERGE_GREEN31"' | pull(31; .headline = "Merge branch '\''other'\'' into fix/12-widget" | .message = "Merge branch '\''other'\'' into fix/12-widget")'
+expect 'review subject: merge of non-default branch stays quiet' 0 check.json "$MERGE_OTHER31" -- check < /dev/null
 expect 'duplicate verdict: bottom-line short approval withdraws claim' 0 check.json "$LONG31"' | pr_say(31; 3102; "11:30"; "Review complete.\n\nVERDICT: APPROVE at \(sha(31)[:7])") | '"$LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: it is not due a review at $S31
 EOF

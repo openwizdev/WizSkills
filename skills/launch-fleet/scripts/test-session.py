@@ -2489,6 +2489,161 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.assertEqual(self.starts(), [])
         self.assertEqual(self.records(5), ['launch-fleet: start withdrawn'])
 
+    def install_settings_fixture(self, *, version=3, reserved_builder=False):
+        driver_src = (
+            'import json, os, sys\n'
+            'host = os.environ["FAKE_DRIVER_HOST"]\n'
+            'cmd = sys.argv[1] if len(sys.argv) > 1 else ""\n'
+            'given = sys.stdin.read() if cmd in ("start", "wake", "stop") else ""\n'
+            'with open(os.environ["FAKE_DRIVER_LOG"], "a", encoding="utf-8") as log:\n'
+            '    log.write(json.dumps({"host": host, "command": cmd, "input": json.loads(given) if given else None}) + "\\n")\n'
+            'if cmd == "version":\n'
+            '    print(json.dumps({"driver": host, "records": ["openwiz:records v1"], "can": ["start", "wake", "stop", "effort"]}))\n'
+            'elif cmd == "start":\n'
+            '    print(json.dumps({"run": "%s-run-%d" % (host, json.loads(given)["ticket"])}))\n'
+            'elif cmd == "wake":\n'
+            '    print(json.dumps({"run": json.loads(given)["run"], "woke": True}))\n'
+            'elif cmd == "stop":\n'
+            '    print(json.dumps({"run": json.loads(given)["run"], "stopped": True}))\n'
+        )
+        driver = self.home / 'adapters/local/driver'
+        (self.home / 'adapters/local/driver.py').write_text(driver_src, encoding='utf-8')
+        driver.write_text('#!/bin/sh\nFAKE_DRIVER_HOST=local exec "%s" -I "%s" "$@"\n'
+                          % (sys.executable, self.home / 'adapters/local/driver.py'), encoding='utf-8')
+        driver.chmod(0o755)
+        settings_doc = {
+            'schema': 'openwiz.settings.v1',
+            'roles': {
+                'orchestrator': {'harness': 'claude-code', 'model': 'claude-opus-5-5', 'effort': 'high', 'account': 'work', 'fallback': []},
+                'builder': {'harness': 'claude-code', 'model': 'claude-opus-5-5', 'effort': 'medium',
+                            'account': 'family' if reserved_builder else 'work', 'fallback': []},
+                'fixer': 'follows builder',
+                'reviewer': {'harness': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'medium', 'account': 'codex-work', 'fallback': []},
+                'small_builder': 'follows builder',
+            },
+            'accounts': {
+                'work': {'harness': 'claude-code', 'host': 'local', 'reserved': False,
+                         'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-work'}},
+                'codex-work': {'harness': 'codex', 'host': 'local', 'reserved': False},
+                'family': {'harness': 'claude-code', 'host': 'local', 'reserved': True,
+                           'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-family'}},
+            },
+            'hosts': {'home': {'orchestrator': 'local', 'builder': 'local', 'reviewer': 'local'},
+                      'overflow': None, 'max_agents': None, 'projects': {}},
+            'drivers': {'local': True},
+            'budgets': {},
+            'keys': {},
+            'channels': {'t3': True},
+            'telemetry': False,
+            'updates': 'ask',
+            'version': version,
+            'changed_at': '2026-11-28T09:30:00Z',
+            'changed_by': 'settings tab',
+            'history': [
+                {
+                    'roles': {
+                        'orchestrator': {'harness': 'claude-code', 'model': 'claude-opus-5-5', 'effort': 'high', 'account': 'work', 'fallback': []},
+                        'builder': {'harness': 'claude-code', 'model': 'claude-opus-5-5', 'effort': 'medium', 'account': 'work', 'fallback': []},
+                        'fixer': 'follows builder',
+                        'reviewer': {'harness': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'medium', 'account': 'codex-work', 'fallback': []},
+                        'small_builder': 'follows builder',
+                    },
+                    'accounts': {
+                        'work': {'harness': 'claude-code', 'host': 'local', 'reserved': False},
+                        'codex-work': {'harness': 'codex', 'host': 'local', 'reserved': False},
+                    },
+                    'hosts': {'home': {'orchestrator': 'local', 'builder': 'local', 'reviewer': 'local'},
+                              'overflow': None, 'max_agents': None, 'projects': {}},
+                    'drivers': {'local': True},
+                    'budgets': {},
+                    'keys': {},
+                    'channels': {'t3': True},
+                    'telemetry': False,
+                    'updates': 'ask',
+                    'version': v,
+                    'changed_at': '2026-11-28T08:00:00Z',
+                    'changed_by': 'fill',
+                }
+                for v in range(1, version)
+            ],
+        }
+        payload = json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show', 'settings': settings_doc})
+        log_path = self.home / 'openwiz.log'
+        self.program(
+            self.home / 'bin/openwiz',
+            'import json, sys\n'
+            f'with open({str(log_path)!r}, "a", encoding="utf-8") as log:\n'
+            '    log.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+            f'print({payload!r})\n',
+        )
+        return log_path
+
+    def test_builder_start_records_settings_version_and_start_checked_preserves_it(self):
+        log_path = self.install_settings_fixture(version=3)
+        self.tickets(5)
+        process = self.session('--idle', '10')
+        try:
+            self.until(lambda: len(self.records(5)) == 1
+                       and self.records(5)[0].splitlines()[0] == 'launch-fleet: started',
+                       'builder started', process)
+            self.assertEqual(self.records(5), ['launch-fleet: started\nsettings: v3'])
+            self.change(lambda w: w['branches'].update({'5': 'room/5-synthetic'}))
+            self.note(5, 'builder', state='done')
+            self.until(lambda: len(self.records(5)) == 1
+                       and self.records(5)[0].splitlines()[0] == 'launch-fleet: start checked, branch room/5-synthetic',
+                       'start checked', process)
+            self.assertEqual(self.records(5), ['launch-fleet: start checked, branch room/5-synthetic\nsettings: v3'])
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+            process.communicate(timeout=30)
+        self.assertEqual([json.loads(l) for l in log_path.read_text(encoding='utf-8').splitlines()],
+                         [['settings', 'show', '--json']])
+
+    def test_reviewer_start_carries_settings_version_after_driver_review_line(self):
+        log_path = self.install_settings_fixture(version=3)
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic\nsettings: v3')
+        self.note(5, 'builder', pr=12)
+        self.green(12, 5)
+        process = self.session('--idle', '10')
+        try:
+            self.until(lambda: len(self.records(12)) == 1
+                       and self.records(12)[0].startswith('launch-fleet: review started ' + HEAD),
+                       'review started', process)
+            lines = self.records(12)[0].splitlines()
+            self.assertEqual(lines[:3], [
+                'launch-fleet: review started ' + HEAD,
+                'Driver review: other-family',
+                'settings: v3',
+            ])
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+            process.communicate(timeout=30)
+        self.assertEqual([json.loads(l) for l in log_path.read_text(encoding='utf-8').splitlines()],
+                         [['settings', 'show', '--json']])
+
+    def test_reserved_account_in_settings_refuses_start_without_settings_version(self):
+        log_path = self.install_settings_fixture(version=3, reserved_builder=True)
+        self.tickets(5)
+        process = self.session('--idle', '1')
+        try:
+            self.until(lambda: len(self.records(5)) == 1 and self.records(5)[0] != 'launch-fleet: starting',
+                       'start settled', process)
+            self.assertEqual(self.records(5), ['launch-fleet: start refused: the host refused it'])
+            out, err = process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 3, out + err)
+            self.assertIn('roles.builder.account', out)
+            self.assertIn('accounts.family.reserved', out)
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+                process.communicate(timeout=30)
+        self.assertEqual(self.starts(), [])
+        self.assertEqual([json.loads(l) for l in log_path.read_text(encoding='utf-8').splitlines()],
+                         [['settings', 'show', '--json']])
+
 
 if __name__ == '__main__':
     unittest.main()

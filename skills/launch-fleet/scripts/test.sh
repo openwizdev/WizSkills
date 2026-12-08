@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1145
+CASES=1156
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -1991,12 +1991,12 @@ EOF
 expect 'an open issue approved on its own, past the first page of the search, starts (#259)' 0 check.json 'own_approval(70; 7002; "09:00") | reduce range(71; 91) as $n (.; closed_single($n; "11:00"))' FAKE_GH_PAGE=5 -- check <<EOF
 start #70: Fix the broken link in the widget docs (approved on its own)
 EOF
-log_has 'an open issue approved on its own, past the first page of the search, starts (#259)' 6 '^graphql Search cursor='
+log_has 'an open issue approved on its own, past the first page of the search, starts (#259)' 7 '^graphql Search cursor='
 
 expect 'a closed issue approved on its own is archived, even past the first page of closed issues (Sol R2)' 0 check.json 'own_approval(70; 7002; "09:00") | say(70; 7003; "09:10"; "launch-fleet: start checked, thread thr_syn70, branch room/70-fix-eeee") | issue(70; .state = "CLOSED" | .updatedAt = at("09:30")) | reduce range(71; 91) as $n (.; closed_single($n; "11:00"))' FAKE_GH_PAGE=5 -- check <<EOF
 archive #70: closed; archive thr_syn70
 EOF
-log_has 'a closed issue approved on its own is archived, even past the first page of closed issues (Sol R2)' 6 '^graphql Search cursor='
+log_has 'a closed issue approved on its own is archived, even past the first page of closed issues (Sol R2)' 7 '^graphql Search cursor='
 expect 'a search that lists fewer issues outside specs than it counts fails loudly' 2 check.json 'own_approval(70; 7002; "09:00") | issue(70; .state = "CLOSED" | .updatedAt = at("09:30")) | reduce range(71; 91) as $n (.; closed_single($n; "11:00"))' FAKE_GH_SEARCH_CAP=10 -- check <<EOF
 the search listed 10 of 21 issues outside specs
 EOF
@@ -3064,12 +3064,12 @@ EOF
 
 ### Budget: GitHub's allowance (ClosedWiz#189)
 
-ERR='fleet.sh: used 9 GitHub points in 15 questions, 0 unchanged; 5000 of 5000 left'
+ERR='fleet.sh: used 10 GitHub points in 16 questions, 0 unchanged; 5000 of 5000 left'
 expect 'budget: the check reports the points and questions it used, on stderr' 0 check.json . -- check < /dev/null
 log_has 'budget: the check reports the points and questions it used, on stderr' 0 '^graphql Singles cursor=none$'
-log_has 'budget: the check reports the points and questions it used, on stderr' 2 '^graphql Search cursor=none$'
+log_has 'budget: the check reports the points and questions it used, on stderr' 3 '^graphql Search cursor=none$'
 log_has 'budget: the check reports the points and questions it used, on stderr' 1 '^graphql Nodes count=1$'
-ERR='fleet.sh: used 19 GitHub points in 26 questions, 0 unchanged; 5000 of 5000 left'
+ERR='fleet.sh: used 20 GitHub points in 27 questions, 0 unchanged; 5000 of 5000 left'
 expect 'budget: revision.sh'"'"'s questions are counted, a point each' 0 check.json 'merge12' -- check <<EOF
 start #13: W3: widget page (spec #10)
 EOF
@@ -3079,7 +3079,7 @@ EOF
 ERR='fleet.sh: backing off: 1249 of 5000 GitHub points left, under the 1250 kept for builders and reviewers, until 2026-11-01T13:00:00Z'
 expect 'budget: a low allowance backs off: one line, exit 0, nothing more asked' 0 check.json 'merge12' FAKE_GH_REMAINING=1249 -- check < /dev/null
 log_has 'budget: a low allowance backs off: one line, exit 0, nothing more asked' 1 '.'
-ERR='fleet.sh: used 19 GitHub points in 26 questions, 0 unchanged; 1250 of 5000 left'
+ERR='fleet.sh: used 20 GitHub points in 27 questions, 0 unchanged; 1250 of 5000 left'
 expect 'budget: a quarter of the allowance left still checks' 0 check.json 'merge12' FAKE_GH_REMAINING=1250 -- check <<EOF
 start #13: W3: widget page (spec #10)
 EOF
@@ -3096,7 +3096,7 @@ expect 'budget: an allowance GitHub does not give as a number fails loudly' 2 ch
 the GitHub query Specs did not say what it cost and what is left
 EOF
 
-ERR='fleet.sh: used 47 GitHub points in 52 questions, 0 unchanged; 5000 of 5000 left'
+ERR='fleet.sh: used 48 GitHub points in 53 questions, 0 unchanged; 5000 of 5000 left'
 expect 'budget: several fleets, the first check' 0 frontier.json . -- check <<EOF
 start #41: G1: gadget reader (spec #40)
 start #45: G5: gadget import (spec #40)
@@ -3109,7 +3109,7 @@ re-approve #50: changed since revision 1 (fingerprint now $(fp12 frontier.json .
 look #50: open sub-issue #53 is not in the approved plan
 look #60: planned #62 is closed without a verified merge
 EOF
-ERR='fleet.sh: used 10 GitHub points in 15 questions, 4 unchanged; 5000 of 5000 left'
+ERR='fleet.sh: used 11 GitHub points in 16 questions, 4 unchanged; 5000 of 5000 left'
 again 'budget: several fleets, the next check: the same lines, about a quarter of the points' . -- check <<EOF
 start #41: G1: gadget reader (spec #40)
 start #45: G5: gadget import (spec #40)
@@ -3122,7 +3122,7 @@ re-approve #50: changed since revision 1 (fingerprint now $(fp12 frontier.json .
 look #50: open sub-issue #53 is not in the approved plan
 look #60: planned #62 is closed without a verified merge
 EOF
-log_has 'budget: several fleets, the next check: the same lines, about a quarter of the points' 14 '.'
+log_has 'budget: several fleets, the next check: the same lines, about a quarter of the points' 15 '.'
 log_has 'budget: several fleets, the next check: the same lines, about a quarter of the points' 0 '^issue view'
 log_has 'budget: several fleets, the next check: the same lines, about a quarter of the points' 0 '^graphql Spec number=80'
 
@@ -3631,8 +3631,8 @@ elif hour; then
   today=762
   cases=$((cases + 1))
   search_points=$(grep -c '^graphql Search ' "$H/gh-wakes.log")
-  budget="an hour of the fake fleet: the wakes use at most 45% of the old timer's $today points plus 24 search points, in at most 600 questions"
-  if [ $(((wp - search_points) * 100)) -le $((today * 45)) ] && [ "$search_points" -le 24 ] && [ "$wq" -le 600 ]; then
+  budget="an hour of the fake fleet: the wakes use at most 45% of the old timer's $today points plus 27 search points, in at most 600 questions"
+  if [ $(((wp - search_points) * 100)) -le $((today * 45)) ] && [ "$search_points" -le 27 ] && [ "$wq" -le 600 ]; then
     echo "ok   $budget: $summary, $search_points search points"
   else
     bad "$budget" "$summary, $search_points search points"
@@ -3709,7 +3709,7 @@ cache_case() {
     if grep -q '^graphql Singles' "$d/gh.log" || [ "$(wc -l < "$d/http.log")" -ne 4 ] \
       || [ "$(grep -c '^search/issues?' "$d/http.log")" -ne 0 ] \
       || [ "$(grep -c '/issues?state=open' "$d/http.log")" -ne 0 ] \
-      || [ "$(grep -c '^graphql Search cursor=none$' "$d/gh.log")" -ne 2 ] \
+      || [ "$(grep -c '^graphql Search cursor=none$' "$d/gh.log")" -ne 3 ] \
       || [ "$(grep -c '/issues/[0-9]*/comments?' "$d/http.log")" -ne 0 ] \
       || [ "$(grep -c '/dependencies/blocked_by?' "$d/http.log")" -ne 0 ] \
       || [ "$(grep -c '^graphql Facts count=' "$d/gh.log")" -ne 2 ]; then
@@ -4816,7 +4816,7 @@ FR9_HELD="${OWN13-}"' claim13 | other_spec | '"${HELD81-}"
 expect 'FR9: the check reads the open issues and the issues outside specs with no REST call' 0 check.json "$FR9_SINGLES" FAKE_GH_PAGE=5 FAKE_GH_FAIL=issues_page= -- check <<EOF
 start #70: Fix the broken link in the widget docs (approved on its own)
 EOF
-log_has 'FR9: the check reads the open issues and the issues outside specs with no REST call' 6 '^graphql Search cursor='
+log_has 'FR9: the check reads the open issues and the issues outside specs with no REST call' 7 '^graphql Search cursor='
 expect 'FR9: every reads the open issues and the issues outside specs with no REST call' 0 check.json "$FR9_SINGLES" FAKE_GH_FAIL=issues_page= -- every <<EOF
 start #70: Fix the broken link in the widget docs (approved on its own)
 EOF
@@ -4860,6 +4860,31 @@ if selected 'FR9: a saved full read never replays a spec done line, so a new fol
   else bad "$name" "${gi1_why:-setup}"; fi
 fi
 
+S71=$(sha 71)
+expect 'merge admission: standalone own-approved PR without ready-for-agent merges on check' 0 check.json 'issue(70; .labels = ["needs-triage"]) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "#70: fix wording, green") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: standalone own-approved PR without ready-for-agent merges on wake' 0 check.json 'issue(70; .labels = ["needs-triage"]) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "#70: fix wording, green") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- wake 71 <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: exact-head APPROVE without green in subject merges on planned ticket' 0 check.json 'open_pr(31; 12; "Fix #12: update widget docs") | pr_say(31; 3101; "11:10"; "VERDICT: APPROVE at \(sha(31))")' -- check <<EOF
+merge #31 for #12 at $S31: APPROVE and CI green
+EOF
+expect 'merge admission: exact-head APPROVE without green in subject merges on standalone ticket' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: refer to OpenWiz in help text") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: standalone own-approved PR without ready-for-agent or green in subject merges on check' 0 check.json 'issue(70; .labels = []) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: update egress hash") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: standalone own-approved PR without ready-for-agent or green in subject merges on wake' 0 check.json 'issue(70; .labels = []) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: update egress hash") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- wake 71 <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: unapproved standalone PR without ready-for-agent stays refused' 0 check.json 'issue(70; .labels = []) | open_pr(71; 70; "#70: unapproved, green") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check < /dev/null
+expect 'merge admission: standalone own-approved issue without ready-for-agent and no PR starts no builder' 0 check.json 'issue(70; .labels = []) | own_approval(70; 7001; "10:00")' -- check < /dev/null
+expect 'merge admission: short-SHA APPROVE without green in subject stays refused' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: short sha") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71)[:7])")' -- check < /dev/null
+expect 'merge admission: stale-head APPROVE without green in subject stays refused' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: stale sha") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(99))")' -- check < /dev/null
+expect 'merge admission: CHANGES verdict without green in subject stays held' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: changes pending") | pr_say(71; 7101; "11:10"; "VERDICT: CHANGES at \(sha(71))")' -- check < /dev/null
+
 ### Every case ran, and every call was a read
 
 if [ -n "$WORKER" ]; then
@@ -4885,6 +4910,7 @@ case ${TEST_ONLY:-} in
   'cross-repository PR:*') expected=12 ;;
   'base red:*') expected=29 ;;
   'FR9:*') expected=11 ;;
+  'merge admission:*') expected=11 ;;
 esac
 cases=$((cases - support))
 [ "$cases" = "$expected" ] || bad 'the selected cases ran' "$cases cases ran, not $expected: is \"$TEST_ONLY\" a case's name?"

@@ -2136,7 +2136,8 @@ def ticket_lines_now($s): . as $t
               | max_by(.databaseId)) as $v
            | ([$v.body // "" | first_line | capture("^VERDICT: (?<verdict>APPROVE|CHANGES) at (?<commit>[0-9a-f]{40})\\s*$")] | first) as $verdict
            | [$p.comments.nodes[] | select(.body | has_head_verdict($head)) | .databaseId] as $reported
-           | if ($handback | not) and $ci != "failed" then empty
+           | ($verdict != null and $verdict.commit == $head and $verdict.verdict == "CHANGES") as $changes
+           | if ($handback | not) and ($changes | not) and $ci != "failed" then empty
              elif $ci == "unreadable" then
                look($p.number; $rs; "can'"'"'t read required CI checks for \($p.repository.nameWithOwner) from docs/agents/fleet.md")
              elif $ci != "green" then

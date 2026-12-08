@@ -5,6 +5,7 @@ import sys
 
 
 LOGIN = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
+CREDITED = re.compile(r"requested\s+by\s+@([A-Za-z0-9-]*)", re.IGNORECASE)
 FIELDS = {"labels", "request", "pr_body", "changelog_line", "listing_links"}
 HELP = """Follow the verified triage record to the original GitHub request.
 Confirm the source repository is public and in the subscriber requests contract
@@ -19,12 +20,15 @@ Pass one JSON object on stdin:
                    original request omits it. Use null for a private,
                    missing or unverified source.
   pr_body          Public pull request draft body.
-  changelog_line   Public changelog draft summary line.
-  listing_links    Public listing's links array, or null without a listing.
+  changelog_line   Public changelog draft summary line (one line).
+  listing_links    Public listing's links array ([] when it has none), or
+                   null without a listing.
 
 stdout returns pr_body, changelog_line and listing_links. Use those values
 before committing the changelog and opening or updating the PR or listing.
-Exit 2 means the input was invalid.
+Exit 2 means the input was invalid, or a draft already credits a login
+the verified source does not (a private request gets no credit): remove that
+line and run again.
 """
 
 
@@ -62,10 +66,15 @@ def render(data):
     labels = data["labels"]
     body, changelog, links = data["pr_body"], data["changelog_line"], data["listing_links"]
     if (not isinstance(labels, list) or not all(isinstance(label, str) for label in labels)
-            or not isinstance(body, str) or not isinstance(changelog, str) or not valid_links(links)):
+            or not isinstance(body, str) or not isinstance(changelog, str) or not valid_links(links)
+            or "\n" in changelog.rstrip("\n")):
         raise ValueError
 
     login = credit_login(labels, data["request"])
+    drafts = [body, changelog, *(link["label"] for link in links or [])]
+    if any(found.lower() != (login or "").lower()
+           for text in drafts for found in CREDITED.findall(text)):
+        raise ValueError
     if login:
         credit = f"Requested by @{login}"
         if body.rstrip().split("\n")[-1] != credit:

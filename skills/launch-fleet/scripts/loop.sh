@@ -48,9 +48,9 @@ restore_today_account() {
     restore_list=$(set +x; unset OPENWIZ_GITHUB_APP_KEY GH_TOKEN GITHUB_TOKEN; restore_list=$(set)
       while [ -n "$restore_list" ]; do
         restore_line=${restore_list%%"$restore_nl"*}
-        case $restore_list in *"$restore_nl"*) restore_list=${restore_list#*"$restore_nl"} ;; *) restore_list= ;; esac
-        case $restore_line in GIT_CONFIG_KEY_[0-9]*=* | GIT_CONFIG_VALUE_[0-9]*=*) restore_name=${restore_line%%=*} ;; *) continue ;; esac
-        case ${restore_name#GIT_CONFIG_*_} in *[!0-9]*) ;; *) printf '%s\n' "$restore_name" ;; esac
+        case $restore_list in (*"$restore_nl"*) restore_list=${restore_list#*"$restore_nl"} ;; (*) restore_list= ;; esac
+        case $restore_line in (GIT_CONFIG_KEY_[0-9]*=* | GIT_CONFIG_VALUE_[0-9]*=*) restore_name=${restore_line%%=*} ;; (*) continue ;; esac
+        case ${restore_name#GIT_CONFIG_*_} in (*[!0-9]*) ;; (*) printf '%s\n' "$restore_name" ;; esac
       done)
     while [ -n "$restore_list" ]; do
       restore_name=${restore_list%%"$restore_nl"*}
@@ -331,11 +331,12 @@ git_() {
     git "$@"
   fi
 }
-# Guard with the invoking installation (or pinned runtime), before touching
-# the consumer checkout. Missing observations/state refuse; no ungated fallback.
-# Both actions use the same repository-scoped durable state as merge admission.
 guard_scripts=${LAUNCH_FLEET_RUNTIME:-$(cd -P "$(dirname "$0")/../.." && pwd)}
+overload_admission_configured() {
+  [ -n "${LAUNCH_FLEET_OVERLOAD_STATE:-}${LAUNCH_FLEET_OVERLOAD_SUPPLY:-}${LAUNCH_FLEET_OVERLOAD_INPUT:-}" ]
+}
 overload() {
+  overload_admission_configured || return 0
   sh "$guard_scripts/launch-fleet/scripts/fleet.sh" overload "$1" > /dev/null \
     || die "overload refuses $1"
 }

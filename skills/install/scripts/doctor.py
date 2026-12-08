@@ -34,6 +34,10 @@ TOKEN_LIKE = re.compile(r'[A-Za-z0-9_+/=-]{20,}')
 def unsafe(text, free=False):
     return any(p.search(text) for p in CREDENTIAL) or bool(free and TOKEN_LIKE.search(text))
 
+
+def shown(text):
+    return isinstance(text, str) and bool(text.strip()) and text.isprintable() and not unsafe(text)
+
 MISSING_LABEL = re.compile(r'triage-labels\.md: [^:]+: label (.+) is not in the tracker')
 
 
@@ -78,22 +82,34 @@ def setup_state(folder):
 def recorded(args, value, why, component):
     check = 'python3 -I -B %s --state-dir %s' % (
         shlex.quote(str(Path(args.build) / 'runtime/setup/setup.py')) + ' check', shlex.quote(args.state_dir))
-    guided = ("prepare setup for %s with the install skill's Prepare step (2. Connect; it asks for the CloudRoom "
-              'project, operator, service issue, answer thread, harness, model and effort), then %s'
-              % (args.repo, check))
+    guided = ("prepare setup for %s with the install skill's Prepare step (2. Connect; it asks for the host, "
+              'operator, service issue, harness, model and effort — and CloudRoom project and answer thread only with '
+              'CloudRoom), then %s' % (args.repo, check))
     if value is None:
         return why, guided if why == 'setup has not run yet' else check
     project = value.get('project')
     step = "the install skill's Prepare step, 2. Connect"
     if not isinstance(project, dict) or not isinstance(project.get('repository'), str):
         return 'setup has no prepared project', guided
+    host = project.get('host')
+    non_cloud = isinstance(host, str) and host != 'cloud'
     if project['repository'].lower() != args.repo.lower():
+        if host is not None and not isinstance(host, str):
+            return 'setup is prepared for %s' % project['repository'], guided
+        fields = (
+            (('--operator', 'operator'), ('--service-issue', 'service_issue'),
+             ('--harness', 'harness'), ('--model', 'model'), ('--effort', 'effort'), ('--host', 'host'))
+            if non_cloud else
+            (('--project', 'project'), ('--operator', 'operator'), ('--service-issue', 'service_issue'),
+             ('--answer-thread', 'answer_thread'), ('--harness', 'harness'), ('--model', 'model'),
+             ('--effort', 'effort'))
+        )
+        raw = [(flag, project.get(key)) for flag, key in fields]
+        if any(val is None or isinstance(val, (bool, dict, list)) or not str(val).strip() for _, val in raw):
+            return 'setup is prepared for %s' % project['repository'], guided
         flags = [('--state-dir', args.state_dir), ('--repository', args.repo)] + [
-            (flag, str(project.get(key))) for flag, key in (
-                ('--project', 'project'), ('--operator', 'operator'), ('--service-issue', 'service_issue'),
-                ('--answer-thread', 'answer_thread'), ('--harness', 'harness'), ('--model', 'model'),
-                ('--effort', 'effort'))]
-        if any(unsafe(text, flag == '--operator') for flag, text in flags[2:]):
+            (flag, str(val)) for flag, val in raw]
+        if any(unsafe(text, flag == '--operator') or not text.isprintable() for flag, text in flags[2:]):
             return 'setup is prepared for %s' % project['repository'], guided
         prepare = 'python3 -I -B %s prepare %s' % (shlex.quote(str(Path(args.build) / 'runtime/setup/setup.py')),
                                                    ' '.join(shlex.quote('%s=%s' % pair) for pair in flags))
@@ -138,11 +154,28 @@ def recorded(args, value, why, component):
                 "set up OpenWiz's GitHub App for %s with %s, as the setup skill's \"The App\" says, then %s" % (
                     args.repo, shlex.quote(str(Path(args.build) / 'runtime/github-app/setup.py')), check))
     if code == 'harness_unavailable':
-        chosen = '%s, %s, %s effort' % (project.get('harness'), project.get('model'), project.get('effort'))
-        return ('%s is not offered (%s)' % ('the saved harness, model or effort' if unsafe(chosen) else chosen, code),
+        parts = (project.get('harness'), project.get('model'), project.get('effort'))
+        chosen = '%s, %s, %s effort' % parts
+        return ('%s is not offered (%s)' % (chosen if all(shown(part) for part in parts) and shown(chosen) else 'the saved harness, model or effort', code),
                 'choose a harness, model and effort that openwiz models --json offers and prepare setup again '
                 'with them (%s), then %s' % (step, check))
-    return 'not verified (%s)' % code, 'sign in to %s in CloudRoom, then %s' % (project.get('harness'), check)
+    harness = project.get('harness')
+    if code == 'harness_not_installed':
+        program = first_fleet.PROGRAMS.get(harness) if isinstance(harness, str) else None
+        return ('not verified (%s)' % code,
+                'install %s and put it on PATH, then %s' % (program or 'the chosen harness executable', check))
+    chosen_harness = harness if shown(harness) else 'the chosen harness'
+    if host == 'local':
+        sign_in = 'sign in to %s on this computer' % chosen_harness
+    elif host == 'boat':
+        sign_in = "connect %s in boat.dev's dashboard" % chosen_harness
+    elif host in (None, 'cloud'):
+        sign_in = 'sign in to %s in CloudRoom' % chosen_harness
+    elif shown(host):
+        sign_in = 'sign in to %s on %s' % (chosen_harness, host)
+    else:
+        sign_in = 'sign in to %s on the prepared host' % chosen_harness
+    return 'not verified (%s)' % code, '%s, then %s' % (sign_in, check)
 
 
 def author(args):

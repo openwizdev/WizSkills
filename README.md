@@ -6,10 +6,10 @@ Part of [OpenWiz](https://openwiz.dev), the open source agent factory.
 
 The skills coding agents follow to run an [OpenWiz](https://github.com/openwizdev/OpenWiz) agent factory: grill, spec, tickets, build, review, merge. Each skill is a `SKILL.md` that Claude Code, Codex or any agent can read.
 
-## Install (Claude Code, release v0.4.2)
+## Install (Claude Code, release v0.6.0)
 
 ```sh
-claude plugin marketplace add https://github.com/openwizdev/WizSkills.git#v0.4.2
+claude plugin marketplace add https://github.com/openwizdev/WizSkills.git#v0.6.0
 claude plugin install openwiz@wizskills --scope project
 ```
 
@@ -24,5 +24,6 @@ claude plugin install openwiz@wizskills --scope project
 - [`where-are-we`](skills/where-are-we/SKILL.md): tells you where things stand.
 
 All skills and how to check a change: [skills/README.md](skills/README.md).
+Serve skills over MCP from any MCP-speaking client: [mcp/README.md](mcp/README.md).
 
 [Releases](docs/versions.md) · [Changelog](CHANGELOG.md) · [openwiz.dev](https://openwiz.dev) · [Apache-2.0](LICENSE) · [NOTICE](NOTICE)

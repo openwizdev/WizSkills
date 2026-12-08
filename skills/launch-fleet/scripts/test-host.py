@@ -566,9 +566,20 @@ class Failures(unittest.TestCase):
 
     def test_a_refused_start_is_tried_three_times_with_backoff_then_reported_once(self):
         p = Project(self)
-        began = time.monotonic()
+        stamps = p.dir / 'driver-times.log'
+        timed = p.dir / 'timed-driver.py'
+        timed.write_text('import runpy, time\n'
+                         'with open(%r, "a") as f:\n'
+                         '    f.write("%%r\\n" %% time.monotonic())\n'
+                         'runpy.run_path(%r, run_name="__main__")\n'
+                         % (str(stamps), str(HERE / 'fixtures/driver.py')))
+        (p.dir / 'adapters/local/driver').write_text(
+            '#!/bin/sh\nFAKE_DRIVER_HOST=local exec "%s" -I "%s" "$@"\n' % (sys.executable, timed))
         code, out, _ = p.host('start', REPO, 7, 'claude', 'm', FAKE_DRIVER_MODE='refuse')
-        self.assertGreaterEqual(time.monotonic() - began, 3, 'two waits, of 1 and 2 seconds')
+        times = [float(line) for line in stamps.read_text().splitlines()]
+        self.assertEqual(len(times), 3)
+        self.assertGreaterEqual(times[1] - times[0], 1, 'first retry waits 1 second')
+        self.assertGreaterEqual(times[2] - times[1], 2, 'second retry waits 2 seconds')
         self.assertEqual((code, out), (1, '%s: the local driver refused #7\'s start 3 times; next: %s' % (STOPPED, NEXT)))
         self.assertEqual([c['command'] for c in p.calls()], ['start'] * 3)
         self.assertIsNone(p.saved())
@@ -1182,6 +1193,138 @@ class SelectedRow(unittest.TestCase):
             with self.subTest(args):
                 self.assertEqual(p.host('start', REPO, n, *args), (1, line, ''))
         self.assertEqual((p.calls(), p.saved()), ([], None))
+
+    def antigravity_fleet(self):
+        return (
+            '# Fleet settings\n\n'
+            '## Models\n\n'
+            '| Role | Harness | Model | Effort | `room-cli thread spawn` flags |\n'
+            '| --- | --- | --- | --- | --- |\n'
+            '| Orchestrator | Claude Code | Opus 5.5 | High | '
+            '`--provider claude-code --model claude-opus-5-5 --reasoning-level high` |\n'
+            '| Builder | Claude Code | Opus 5.5 | Medium | '
+            '`--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |\n'
+            '| Reviewer | Codex | Sol 6.2 | Medium | '
+            '`--provider codex --model gpt-6.2-sol --reasoning-level medium` |\n'
+            '| Small builder | follows Builder | | | |\n'
+            '| Fixer | follows Builder | | | |\n'
+            '| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | '
+            '`--provider antigravity --model gemini-4-neon --reasoning-level high` |\n'
+            '| Reviewer fall-back 2 | Antigravity | Gemini 4 Flash | Low | '
+            '`--provider antigravity --model gemini-4-flash --reasoning-level low` |\n\n'
+            '## Roster\n\n'
+            '| Name | Kind | Driver | Roles | Writes as |\n'
+            '| --- | --- | --- | --- | --- |\n'
+            "| Claude Code | harness | takes-effort | builder | syn-owner's App |\n"
+            "| Codex | harness | takes-effort | reviewer | syn-owner's App |\n"
+            "| Antigravity | harness | takes-effort | reviewer | syn-owner's App |\n"
+        )
+
+    def test_antigravity_roster_entry_admits_configured_driver_review(self):
+        fleet = self.antigravity_fleet()
+        primary_neon = fleet.replace(
+            '| Reviewer | Codex | Sol 6.2 | Medium | '
+            '`--provider codex --model gpt-6.2-sol --reasoning-level medium` |',
+            '| Reviewer | Antigravity | Gemini 4 Neon | High | '
+            '`--provider antigravity --model gemini-4-neon --reasoning-level high` |',
+            1,
+        )
+        p = Project(self, hosts=())
+        effort_drivers(p, **{'takes-effort': 'takes'})
+        serve(p, primary_neon + FLEET_MD[len('# Fleet settings\n'):])
+        self.assertEqual(
+            p.host('start', REPO, 43, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer'),
+            (0, 'started #43 on takes-effort as Antigravity via syn-owner, Gemini 4 Neon high effort', ''),
+        )
+
+        serve(p, primary_neon.replace('| Antigravity | harness |', '| antigravity | harness |', 1)
+              + FLEET_MD[len('# Fleet settings\n'):])
+        self.assertEqual(
+            p.host('start', REPO, 44, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer'),
+            (0, 'started #44 on takes-effort as antigravity via syn-owner, Gemini 4 Neon high effort', ''),
+        )
+
+        no_antigravity = primary_neon.replace("| Antigravity | harness | takes-effort | reviewer | syn-owner's App |\n", '')
+        serve(p, no_antigravity + FLEET_MD[len('# Fleet settings\n'):])
+        self.assertEqual(
+            p.host('start', REPO, 45, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer'),
+            (1, 'roster: no entry may take the reviewer role with Antigravity', ''),
+        )
+
+    def test_reviewer_fallback_rows_admit_driver_reviews_and_refuse_invalid_rows(self):
+        fleet = self.antigravity_fleet()
+        p = Project(self, hosts=())
+        effort_drivers(p, **{'takes-effort': 'takes'})
+        serve(p, fleet + FLEET_MD[len('# Fleet settings\n'):])
+
+        self.assertEqual(
+            p.host('start', REPO, 41, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer fall-back 1'),
+            (0, 'started #41 on takes-effort as Antigravity via syn-owner, Gemini 4 Neon high effort', ''),
+        )
+        self.assertEqual(
+            p.host('start', REPO, 42, 'antigravity', 'gemini-4-flash', 'review-ticket', '--row', 'Reviewer fall-back 2'),
+            (0, 'started #42 on takes-effort as Antigravity via syn-owner, Gemini 4 Flash low effort', ''),
+        )
+        self.assertEqual(start_inputs(p), [
+            ('takes-effort', {'repository': REPO, 'ticket': 41, 'skill': 'review-ticket',
+                              'harness': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}),
+            ('takes-effort', {'repository': REPO, 'ticket': 42, 'skill': 'review-ticket',
+                              'harness': 'antigravity', 'model': 'gemini-4-flash', 'effort': 'low'}),
+        ])
+
+        order = subprocess.run(
+            [sys.executable, '-I', str(HERE / 'ops-starts.py'), 'reviewer-order', '--repo', REPO,
+             '--host', '--built', 'claude', '--refused', 'codex'],
+            cwd=p.dir / 'repo', env=p.env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual((order.returncode, order.stdout.splitlines(), order.stderr), (0, [
+            'antigravity gemini-4-neon Reviewer fall-back 1',
+            'antigravity gemini-4-flash Reviewer fall-back 2',
+        ], ''))
+
+        self.assertEqual(
+            p.host('start', REPO, 46, 'antigravity', 'gemini-4-neon', 'build-ticket', '--row', 'Reviewer fall-back 1'),
+            (1, "refused: --row Reviewer fall-back 1 is not one of the builder role's Models rows: "
+                'Builder, Small builder, Fixer, Reviewer', ''),
+        )
+        self.assertEqual(
+            p.host('start', REPO, 47, 'antigravity', 'gemini-4-neon', 'launch-fleet', '--row', 'Reviewer fall-back 1'),
+            (1, "refused: --row Reviewer fall-back 1 is not one of the orchestrator role's Models rows: "
+                'Orchestrator', ''),
+        )
+        self.assertEqual(
+            p.host('start', REPO, 48, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer fall-back 0')[0],
+            2,
+        )
+        self.assertEqual(
+            p.host('start', REPO, 49, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer fall-back 3'),
+            (1, "refused: the Models table's Reviewer fall-back 3 row does not start antigravity gemini-4-neon", ''),
+        )
+
+        broken_cases = (
+            ('fallback follows builder', fleet.replace(
+                '| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | '
+                '`--provider antigravity --model gemini-4-neon --reasoning-level high` |',
+                '| Reviewer fall-back 1 | follows Builder | | | |', 1), 'Reviewer fall-back 1'),
+            ('skipped fallback index', fleet.replace(
+                '| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | '
+                '`--provider antigravity --model gemini-4-neon --reasoning-level high` |\n',
+                '', 1), 'Reviewer fall-back 2'),
+            ('duplicate fallback row', fleet.replace(
+                '| Reviewer fall-back 2 | Antigravity | Gemini 4 Flash | Low | '
+                '`--provider antigravity --model gemini-4-flash --reasoning-level low` |',
+                '| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | '
+                '`--provider antigravity --model gemini-4-neon --reasoning-level high` |', 1), 'Reviewer fall-back 1'),
+        )
+        for n, (name, broken, row_name) in enumerate(broken_cases, 50):
+            with self.subTest(name):
+                serve(p, broken + FLEET_MD[len('# Fleet settings\n'):])
+                model = 'gemini-4-flash' if row_name == 'Reviewer fall-back 2' else 'gemini-4-neon'
+                self.assertEqual(
+                    p.host('start', REPO, n, 'antigravity', model, 'review-ticket', '--row', row_name),
+                    (1, f"refused: the Models table's {row_name} row does not start antigravity {model}", ''),
+                )
+        self.assertEqual(len(start_inputs(p)), 2)
 
 
 if __name__ == '__main__':

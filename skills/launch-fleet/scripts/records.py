@@ -9,6 +9,7 @@ import sys
 
 ID = re.compile(r'\bthr_[A-Za-z0-9][A-Za-z0-9_-]*')
 SHA = r'[0-9a-f]{40}'
+VERDICT_LINE = re.compile(rf'^VERDICT: (?:APPROVE|CHANGES) at ({SHA})\s*$')
 
 
 def unique(pairs):
@@ -176,6 +177,15 @@ def annotate(world, repo, private, threads, state):
         routes = dict(state)
         key = pull_key(repo, obj)
         comments = sorted(obj.get('comments', {}).get('nodes', []), key=lambda c: (c['createdAt'], c['databaseId']))
+        settled_at = {}
+        for c in comments:
+            body = c.get('body') or ''
+            if body.startswith('VERDICT: '):
+                matched = VERDICT_LINE.fullmatch(body.splitlines()[0])
+                if matched:
+                    pos = (c['createdAt'], c['databaseId'])
+                    if pos > settled_at.get(matched[1], ('', -1)):
+                        settled_at[matched[1]] = pos
         for c in comments:
             line = first(c['body']).removeprefix('launch-fleet: ')
             c['recordError'] = None
@@ -233,6 +243,12 @@ def annotate(world, repo, private, threads, state):
                     c['recordError'] = 'review record has no readable start on this pull request'
                 elif driver_review and not legacy and not any(record.get('givenUp') for record in span):
                     c['resolvedThread'], c['recordError'] = reviewer_run(obj['number'], runs)
+                    if (c['recordError'] is not None and runs not in (UNREADABLE, MISSING)
+                            and settled_at.get(commit, ('', -1)) > (c['createdAt'], c['databaseId'])):
+                        for record in span:
+                            record['resolvedThread'] = None
+                            record['recordError'] = None
+                            record['reviewClosed'] = True
                 elif not legacy and not driver_review:
                     c['resolvedThread'], c['recordError'] = reviewer_thread(obj['number'], start, threads, routes, start_claim, retired, key, repo)
                 if c.get('resolvedThread') in retired:

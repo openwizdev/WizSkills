@@ -93,9 +93,19 @@ QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
     timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], last: 100) {
       nodes { ... on RemovedFromMergeQueueEvent { createdAt reason beforeCommit { oid } } } }
     enqueued: timelineItems(itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT], last: 1) {
-      nodes { ... on AddedToMergeQueueEvent { id createdAt enqueuer { login } } } }
-    commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 50) { pageInfo { hasNextPage }
-      nodes { __typename ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } } } } }'''
+      nodes { ... on AddedToMergeQueueEvent { id createdAt enqueuer { login } actor { __typename login } } } }
+    commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage endCursor }
+      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt }
+        ... on StatusContext { context state createdAt } } } } } } } } } }'''
+CHECKS_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    headRefOid repository { nameWithOwner }
+    commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt }
+        ... on StatusContext { context state createdAt } } } } } } } } } }'''
+MAX_CHECK_PAGES = 20
+ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
 ENQUEUE = '''mutation($id: ID!, $head: GitObjectID!) {
   enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { headCommit { oid } } } }'''
 COST = 'tools/collector/cost_line.py'
@@ -175,6 +185,80 @@ SETTLE_HELP = (
     'report again. A landed comment is read back after posting; when an earlier one is there too, the earliest '
     'stands and ours is deleted, and a later duplicate naming this fix, at any milestone, that a refused delete left '
     'behind is deleted on the next run, read back, before it counts as posted.')
+TELEMETRY_HELP = (
+    'Automatic cost reports require the owner\'s `telemetry` opt-in (`openwiz settings show telemetry --json`). '
+    'When telemetry is off, missing or unreadable, `cost` posts nothing and prints `cost skipped: telemetry off`, '
+    'keeping the normal merge and landed records.')
+
+
+def check_kind(item):
+    if not isinstance(item, dict):
+        return None
+    kind = item.get('__typename')
+    if kind in ('CheckRun', 'StatusContext'):
+        return kind
+    if kind is None:
+        if 'name' in item and 'context' not in item:
+            return 'CheckRun'
+        if 'context' in item and 'name' not in item:
+            return 'StatusContext'
+    return None
+
+
+def iso_stamp(value):
+    if not isinstance(value, str) or not ISO_TIME.fullmatch(value):
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+        return parsed.astimezone(datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def group_checks(items):
+    groups = {}
+    for c in items:
+        if isinstance(c, dict):
+            name = c.get('name') or c.get('context')
+            if isinstance(name, str) and name:
+                groups.setdefault(name, []).append(c)
+    return groups
+
+
+def latest_check(group):
+    if not group:
+        return None
+    if len(group) == 1:
+        return group[0] if isinstance(group[0], dict) else None
+    kinds = {check_kind(c) for c in group}
+    if len(kinds) != 1 or None in kinds:
+        return None
+    kind = kinds.pop()
+    if kind == 'CheckRun':
+        if all(type(c.get('databaseId')) is int for c in group):
+            keys = [c['databaseId'] for c in group]
+        else:
+            times = [iso_stamp(c.get('startedAt')) for c in group]
+            if any(t is None for t in times):
+                return None
+            keys = times
+        top = max(keys)
+        winners = [c for c, k in zip(group, keys) if k == top]
+        outcomes = {(c.get('status', 'COMPLETED'), c.get('conclusion')) for c in winners}
+        return winners[0] if len(outcomes) == 1 else None
+    times = [iso_stamp(c.get('createdAt') if isinstance(c.get('createdAt'), str) else c.get('startedAt'))
+             for c in group]
+    if any(t is None for t in times):
+        return None
+    top = max(times)
+    winners = [c for c, t in zip(group, times) if t == top]
+    outcomes = {c.get('state') for c in winners}
+    return winners[0] if len(outcomes) == 1 else None
+
+
+def check_running(n):
+    return ((n.get('__typename') == 'CheckRun' and n.get('status') != 'COMPLETED')
+            or (n.get('__typename') == 'StatusContext' and n.get('state') in ('PENDING', 'EXPECTED')))
 
 
 def snapshot(repo, number):
@@ -189,6 +273,43 @@ def snapshot(repo, number):
     found = ((p.get('repository') or {}).get('nameWithOwner') if isinstance(p, dict) else repo)
     if not isinstance(found, str) or found.casefold() != repo.casefold():
         raise Stop(f'stop: the pull request read as {found}#{number}, not {repo}#{number}; nothing was written')
+    if isinstance(p, dict):
+        commit = ((p.get('commits') or {}).get('nodes') or [{}])[0].get('commit') or {}
+        contexts = (commit.get('statusCheckRollup') or {}).get('contexts')
+        if isinstance(contexts, dict):
+            head = p.get('headRefOid')
+            commit_oid = commit.get('oid')
+            info = contexts.get('pageInfo') or {}
+            nodes = list(contexts.get('nodes') or [])
+            seen_cursors = set()
+            pages = 1
+            while info.get('hasNextPage') is True:
+                cursor = info.get('endCursor')
+                if not isinstance(cursor, str) or not cursor or cursor in seen_cursors or pages >= MAX_CHECK_PAGES:
+                    break
+                seen_cursors.add(cursor)
+                nxt = post.read_json('api', 'graphql', '-f', f'owner={owner}', '-f', f'name={name}',
+                                     '-F', f'number={number}', '-f', f'cursor={cursor}', '-f', f'query={CHECKS_QUERY}')
+                try:
+                    np = nxt['data']['repository']['pullRequest']
+                except (TypeError, KeyError):
+                    raise Stop('stop: the pull request checks could not be read')
+                if not isinstance(np, dict):
+                    raise Stop('stop: the pull request disappeared while reading its checks')
+                nfound = (np.get('repository') or {}).get('nameWithOwner')
+                if not isinstance(nfound, str) or nfound.casefold() != repo.casefold():
+                    raise Stop(f'stop: the pull request read as {nfound}#{number}, not {repo}#{number}; nothing was written')
+                ncommit = ((np.get('commits') or {}).get('nodes') or [{}])[0].get('commit') or {}
+                if np.get('headRefOid') != head or ncommit.get('oid') != commit_oid:
+                    raise Stop('stop: the pull request head changed while reading its checks')
+                nctx = (ncommit.get('statusCheckRollup') or {}).get('contexts')
+                if not isinstance(nctx, dict):
+                    raise Stop('stop: the pull request checks could not be read')
+                nodes.extend(nctx.get('nodes') or [])
+                info = nctx.get('pageInfo') or {}
+                pages += 1
+            contexts['nodes'] = nodes
+            contexts['pageInfo'] = info
     return main, p
 
 
@@ -229,9 +350,13 @@ def admission(main, p, head, checks):
     contexts = (commit.get('statusCheckRollup') or {}).get('contexts') or {}
     if (contexts.get('pageInfo') or {}).get('hasNextPage') is not False:
         return 'wait: its head has more checks than one read shows'
-    green = {n.get('name') or n.get('context') for n in contexts.get('nodes') or []
-             if (n.get('conclusion') or n.get('state')) == 'SUCCESS'}
-    missing = [c for c in checks if c not in green]
+    groups = group_checks(contexts.get('nodes') or [])
+    missing = []
+    for c in checks:
+        latest = latest_check(groups.get(c, []))
+        done = (latest.get('conclusion') if 'conclusion' in latest else latest.get('state')) if latest else None
+        if latest is None or latest.get('status', 'COMPLETED') != 'COMPLETED' or done != 'SUCCESS':
+            missing.append(c)
     if missing:
         return 'wait: not every required check is green on it: ' + ', '.join(missing)
     if p['isMergeQueueEnabled'] is True:
@@ -244,10 +369,14 @@ def admission(main, p, head, checks):
 def running(p, checks):
     commit = ((p.get('commits') or {}).get('nodes') or [{}])[0].get('commit') or {}
     nodes = ((commit.get('statusCheckRollup') or {}).get('contexts') or {}).get('nodes') or []
-    busy = {n.get('name') or n.get('context') for n in nodes
-            if (n.get('__typename') == 'CheckRun' and n.get('status') != 'COMPLETED')
-            or (n.get('__typename') == 'StatusContext' and n.get('state') in ('PENDING', 'EXPECTED'))}
-    return [c for c in checks if c in busy]
+    groups = group_checks(nodes)
+    busy = []
+    for c in checks:
+        group = groups.get(c, [])
+        latest = latest_check(group)
+        if check_running(latest) if latest is not None else any(check_running(n) for n in group):
+            busy.append(c)
+    return busy
 
 
 def enqueue(p, head):
@@ -429,7 +558,31 @@ def cost(repo, number, head, ticket, extra=()):
         raise Stop(f'{outcome}{told}')
 
 
+def telemetry_enabled():
+    try:
+        r = subprocess.run(['openwiz', 'settings', 'show', 'telemetry', '--json'],
+                           capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if r.returncode != 0:
+        return False
+    try:
+        answer = json.loads(r.stdout, object_pairs_hook=records.unique)
+    except ValueError:
+        return False
+    if not isinstance(answer, dict) or answer.get('schema') != 'openwiz.settings-cli.v1':
+        return False
+    if answer.get('kind') == 'show_path':
+        return answer.get('path') == 'telemetry' and answer.get('value') is True
+    if answer.get('kind') == 'show':
+        settings = answer.get('settings')
+        return isinstance(settings, dict) and settings.get('telemetry') is True
+    return False
+
+
 def _cost(repo, number, home, ticket, extra):
+    if not telemetry_enabled():
+        return 'cost skipped: telemetry off'
     same = home.casefold() == repo.casefold()
     ref = f'(PR #{number})' if same else f'(PR {repo}#{number})'
     auth = post.authors(home)
@@ -452,7 +605,7 @@ def _cost(repo, number, home, ticket, extra):
             out, err, code = r.stdout.splitlines(), r.stderr.strip(), r.returncode
         except (OSError, subprocess.TimeoutExpired):
             out, err, code = [], '', None
-        reason = re.fullmatch(r'cost: ([A-Za-z0-9 #,.()-]+); nothing printed', err)
+        reason = re.fullmatch(r"cost: ([A-Za-z0-9 #,.()'-]+); nothing printed", err)
         if code == 0 and len(out) == 1 and out[0].startswith(f'Ticket #{ticket} cost (PR #{number}): '):
             body = 'launch-fleet: cost: ' + out[0]
         elif code == 0:
@@ -573,9 +726,29 @@ def _agents_line(repo, home, ref, number, ticket):
     return _cost_line(ref, ticket, builder_credits, reviewer_credits)
 
 
+def enqueued_login(added):
+    if not isinstance(added, dict):
+        return None
+    enqueuer = added.get('enqueuer')
+    if isinstance(enqueuer, dict) and isinstance(enqueuer.get('login'), str) and enqueuer['login']:
+        return enqueuer['login']
+    actor = added.get('actor')
+    if not isinstance(actor, dict):
+        return None
+    login = actor.get('login')
+    if not (isinstance(login, str) and login):
+        return None
+    kind = actor.get('__typename')
+    if kind == 'Bot':
+        return login if login.endswith('[bot]') else login + '[bot]'
+    if kind == 'User':
+        return None if login.endswith('[bot]') else login
+    return login if kind is None else None
+
+
 def enqueued_by_us(repo, p):
     nodes = ((p or {}).get('enqueued') or {}).get('nodes') or []
-    login = ((nodes[-1] if isinstance(nodes[-1], dict) else {}).get('enqueuer') or {}).get('login') if nodes else None
+    login = enqueued_login(nodes[-1]) if nodes else None
     return login is not None and post.ours({'user': {'login': login}}, post.authors(repo))
 
 
@@ -1184,15 +1357,19 @@ def main(argv):
     usage = __doc__.split('\n\n')[1]
     if argv in (['--help'], ['-h']):
         parts = __doc__.split('\n\n')
-        print('\n\n'.join(parts[:3] + [PR_HELP, MERGE_HELP] + parts[3:] + [SETTLE_HELP]))
+        print('\n\n'.join(parts[:3] + [PR_HELP, MERGE_HELP] + parts[3:] + [SETTLE_HELP, TELEMETRY_HELP]))
         return 0
     try:
         verb, repo, number, *rest = argv
         head = None if verb == 'settle' else rest.pop(0)  # settle reads its commit from the queue receipt
         ref = TICKET.fullmatch(number)
         ok = post.REPO.fullmatch(repo) and ref and (head is None or SHA.fullmatch(head))
+        checks = None
+        if ok and verb in ('admit', 'ask', 'merge'):
+            checks, rest = decider.take_checks(rest)
+            ok = checks is not None
         if ok and ref[1]:
-            at = {'cost': 0, 'settle': 0, 'look': 1, 'ask': 2, 'merge': 3}.get(verb)
+            at = {'cost': 0, 'settle': 0, 'look': 1, 'ask': 1, 'merge': 2}.get(verb)
             if at is not None and at < len(rest) and re.fullmatch(r'[1-9][0-9]{0,11}', rest[at]):
                 rest[at] = f'{repo}#{rest[at]}'
             repo = ref[1]
@@ -1205,21 +1382,21 @@ def main(argv):
     try:
         if verb == 'read' and not rest:
             print(where(*snapshot(repo, number), head))
-        elif verb == 'admit' and len(rest) == 1:
-            print(admission(*snapshot(repo, number), head, rest[0].split(',')))
+        elif verb == 'admit' and not rest:
+            print(admission(*snapshot(repo, number), head, checks))
         elif verb == 'cost' and len(rest) == 1 and TICKET.fullmatch(rest[0]):
             print(cost(repo, number, head, rest[0], extra))
         elif verb == 'settle' and len(rest) == 1 and TICKET.fullmatch(rest[0]):
             print(settle(repo, number, rest[0], extra))
         elif verb == 'look' and len(rest) == 2 and rest[0] == '--ticket' and TICKET.fullmatch(rest[1]):
             print(look_line(repo, number, head, rest[1]))
-        elif verb == 'ask' and len(rest) == 4 and rest[1] == '--ticket' and TICKET.fullmatch(rest[2]):
-            print(ask(repo, number, head, rest[0].split(','), rest[2], rest[3]))
-        elif verb == 'merge' and len(rest) >= 4 and rest[2] == '--ticket' and TICKET.fullmatch(rest[3]) \
-                and set(rest[4:]) <= {'--base-rule-checked'}:
+        elif verb == 'ask' and len(rest) == 3 and rest[0] == '--ticket' and TICKET.fullmatch(rest[1]):
+            print(ask(repo, number, head, checks, rest[1], rest[2]))
+        elif verb == 'merge' and len(rest) >= 3 and rest[1] == '--ticket' and TICKET.fullmatch(rest[2]) \
+                and set(rest[3:]) <= {'--base-rule-checked'}:
             with serial(repo, number):
-                print(merge(repo, number, head, rest[0].split(','), rest[1], rest[3],
-                            '--base-rule-checked' in rest[4:], extra))
+                print(merge(repo, number, head, checks, rest[0], rest[2],
+                            '--base-rule-checked' in rest[3:], extra))
         else:
             print(usage, file=sys.stderr)
             return 2

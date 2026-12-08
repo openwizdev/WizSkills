@@ -42,7 +42,7 @@ class ContextTests(unittest.TestCase):
     def test_role_sections_and_sources(self):
         builder = ['Supporting edits', 'Test commands', 'Approval rules']
         reviewer = ['Supporting edits', 'Test commands', 'CI checks', 'Approval rules']
-        planner = ['Labels', 'Supporting edits', 'Approval rules']
+        planner = ['Labels', 'Supporting edits']
         fleet = ['Models', 'CI checks', 'Labels', 'Other', 'Approval rules']
         legacy = ['Builder', 'Builder for small tickets', 'Reviewer for Claude-built',
                   'Reviewer for GPT-built', 'Fixer']
@@ -70,9 +70,9 @@ class ContextTests(unittest.TestCase):
                               (host, '# Host\n\nSynthetic host.')]),
             ('planner', planner, [(tracker, section('Where things live').strip() + '\n\n'
                                     + section('Repositories').strip()),
-                                   (LABELS, TABLE.strip()), (domain, section('Private storage').strip()),
+                                   (domain, section('Private storage').strip()),
                                    (roads, '# Roads\n\nSynthetic roads.'),
-                                   ('GLOSSARY.md', 'Cherry, Pear\n\n' + glossary)]),
+                                   ('GLOSSARY.md', glossary)]),
         ]
         for role, sections, extras in cases:
             with self.subTest(role=role):
@@ -102,6 +102,78 @@ class ContextTests(unittest.TestCase):
             ]) + '\n')
             self.assertEqual((result.returncode, result.stderr), (0, ''))
 
+    def test_compacts_fleet_source_paragraphs_for_reviewer_and_fleet(self):
+        self.put(CARD, '# Public writes\n\nSynthetic card.\n')
+        self.put(FLEET, '\n\n'.join([
+            '## Models\n\nModel rule.\n\n'
+            'Source: Synthetic author, 2030-01-01 ([private record](https://github.com/example/private/issues/1#issuecomment-100)); '
+            'also ([private record](https://github.com/example/private/issues/2#issuecomment-200)).\n\n'
+            'Keep this trailing rule.',
+            '## Supporting edits\n\nSupporting rule. '
+            'Source: Synthetic author, 2030-01-02 ([private record](https://github.com/example/private/issues/3#issuecomment-300)).',
+            '## Test commands\n\n```sh\nSource: keep inside fence\n```\n\n'
+            'Source: [AGENTS.md](../../AGENTS.md).',
+            '## CI checks\n\nDraft rule. Source: [ci.yml](../../.github/workflows/ci.yml).',
+            '## Approval rules\n\nApproval table.\n\n'
+            'Source: provenance ([private record](https://github.com/example/private/issues/4#issuecomment-400)).',
+            '## Standing merge rules\n\nMerge rule.\n\n'
+            'Source: provenance ([private record](https://github.com/example/private/issues/5#issuecomment-500)); [ADR](adr.md).',
+        ]) + '\n')
+        reviewer = self.run_cli('reviewer')
+        self.assertEqual((reviewer.returncode, reviewer.stderr), (0, ''))
+        self.assertIn('Model rule.\n\nKeep this trailing rule.\n\n'
+                      'Source: https://github.com/example/private/issues/1#issuecomment-100, '
+                      'https://github.com/example/private/issues/2#issuecomment-200', reviewer.stdout)
+        self.assertIn('## Supporting edits\n\nSupporting rule.\n\n'
+                      'Source: https://github.com/example/private/issues/3#issuecomment-300', reviewer.stdout)
+        self.assertIn('Source: keep inside fence', reviewer.stdout)
+        self.assertNotIn('[AGENTS.md]', reviewer.stdout)
+        self.assertIn('## CI checks\n\nDraft rule.\n\n## Approval rules', reviewer.stdout)
+        self.assertIn('## Approval rules\n\nApproval table.\n\n'
+                      'Source: https://github.com/example/private/issues/4#issuecomment-400', reviewer.stdout)
+        self.assertNotIn('Synthetic author', reviewer.stdout)
+        fleet = self.run_cli('fleet')
+        self.assertEqual((fleet.returncode, fleet.stderr), (0, ''))
+        self.assertIn('## Standing merge rules\n\nMerge rule.\n\n'
+                      'Source: https://github.com/example/private/issues/5#issuecomment-500', fleet.stdout)
+        self.assertNotIn('provenance', fleet.stdout)
+        self.assertNotIn('Synthetic author', fleet.stdout)
+
+    def test_keeps_ci_rule_sharing_a_source_line_for_reviewer_and_fleet(self):
+        clause = 'no bypass, no force-push, no branch deletion'
+        self.put(CARD, '# Public writes\n\nSynthetic card.\n')
+        self.put(FLEET, (
+            '## CI checks\n\n'
+            'A draft fails the plan and `ci`; marking it ready starts a full run. '
+            'Source: [the workflow](../../.github/workflows/ci.yml) and the repository ruleset '
+            f'"CI must pass": {clause}.\n'
+        ))
+        for role in ('reviewer', 'fleet'):
+            with self.subTest(role=role):
+                result = self.run_cli(role)
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
+                self.assertIn(clause, result.stdout)
+
+    def test_keeps_approval_rows_and_linked_rules_alongside_sources(self):
+        row = ('| Read the release policy. Source: [policy](https://example.com/policy) '
+               '| Release lead |')
+        rule = '[Release approval](https://example.com/approval) is required before publishing.'
+        standalone = 'Source: [Use the release checklist before publishing](https://example.com/checklist).'
+        pointer = 'https://github.com/example/private/issues/1#issuecomment-100'
+        self.put(FLEET, (
+            '## Approval rules\n\n| Rule | Approver |\n| --- | --- |\n'
+            f'{row}\n\n'
+            f'Source: Synthetic author, 2030-01-01 ([private record]({pointer})). {rule}\n\n'
+            f'{standalone}\n'
+        ))
+        for role in ('reviewer', 'fleet'):
+            result = self.run_cli(role)
+            self.assertEqual((result.returncode, result.stderr), (0, ''))
+            for kept in (row, rule, standalone, f'Source: {pointer}'):
+                with self.subTest(role=role, kept=kept):
+                    self.assertIn(kept, result.stdout)
+            self.assertNotIn('Synthetic author', result.stdout)
+
     def test_missing_sources_and_legacy_only_settings(self):
         missing = self.run_cli('builder')
         self.assertIn('read the open-development contract before your first public write.', missing.stdout)
@@ -130,13 +202,21 @@ class ContextTests(unittest.TestCase):
                    ('AKIA' + '0' * 16, 'token shape'), ('sk-' + 'X' * 16, 'token shape'),
                    ('xoxb-' + 'X' * 16, 'token shape'),
                    ('**Synthetic decision:** \\"Fixture words"', 'quoted decision words'),
-                   ('**Synthetic decision:** “Fixture words”', 'quoted decision words')]
+                   ('**Synthetic decision:** “Fixture words”', 'quoted decision words'),
+                   ('https://github.com/jparker2006/ClosedWiz/blob/main/private/synthetic-note.md', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/tree/main/private', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/pull/1', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/commit/1234567', 'non-pointer ClosedWiz URL'),
+                   ('https://github.com/jparker2006/ClosedWiz/issues/12', 'non-pointer ClosedWiz URL'),
+                   ('See docs/grills/synthetic-grill.md for details.', 'private grill path')]
         self.put('comment.md', '\n'.join(value for value, _ in planted))
         self.put('other.md', 'Plain text\n' + planted[0][0])
-        result = self.run_cli('check', 'comment.md', 'other.md')
+        private_filename = 'ClosedWiz/docs/grills/synthetic-input.md'
+        self.put(private_filename, planted[0][0])
+        result = self.run_cli('check', 'comment.md', 'other.md', private_filename)
         self.assertEqual(result.stdout.splitlines(), [
             *(f'comment.md:{i}: {kind}' for i, (_, kind) in enumerate(planted, 1)),
-            'other.md:2: thread id', f'check: refused ({len(planted) + 1})'])
+            'other.md:2: thread id', 'file 3:1: thread id', f'check: refused ({len(planted) + 2})'])
         self.assertEqual((result.returncode, result.stderr), (1, ''))
 
     def test_allows_synthetic_forms(self):
@@ -149,9 +229,124 @@ class ContextTests(unittest.TestCase):
             'fixture@two.host.example 123+fixture@users.noreply.github.com noreply@github.com',
             'Ordinary prose:** "A quotation without a bold lead."',
             '**Ordinary emphasis** followed by prose:** "An unrelated quotation."',
+            'https://github.com/jparker2006/ClosedWiz/issues/12#issuecomment-34',
+            '(https://github.com/jparker2006/ClosedWiz/issues/12#issuecomment-34).',
+            'https://github.com/jparker2006/ClosedWiz',
+            'docs/grills/README.md',
+            'any file under docs/grills/ (bar its README)',
         ]))
         result = self.run_cli('check', 'comment.md')
         self.assertEqual((result.stdout, result.returncode, result.stderr), ('check: ok\n', 0, ''))
+
+    def test_closedwiz_comment_pointers(self):
+        repo = 'https://github.com/jparker2006/ClosedWiz'
+        cases = [
+            ('issue pointer', f'({repo}/issues/12#issuecomment-34).', None),
+            ('pull request pointer', f'({repo}/pull/12#issuecomment-34).', None),
+            ('bare pull request', f'{repo}/pull/12', 'non-pointer ClosedWiz URL'),
+            ('review comment', f'{repo}/pull/12#discussion_r34', 'non-pointer ClosedWiz URL'),
+            ('leading zero', f'{repo}/pull/12#issuecomment-034', 'non-pointer ClosedWiz URL'),
+        ]
+        for description, body, kind in cases:
+            with self.subTest(case=description):
+                self.assert_public_text(body, kind)
+
+    def test_grill_path_references(self):
+        cases = [
+            ('current directory', 'See ./docs/grills/synthetic.md.', 'private grill path'),
+            ('parent directory', 'See ../docs/grills/synthetic.md.', 'private grill path'),
+            ('nested parent directory', 'See ../../docs/grills/synthetic.md.', 'private grill path'),
+            ('home directory', 'See ~/ClosedWiz/docs/grills/synthetic.md.', 'private grill path'),
+            ('repository directory', 'See ClosedWiz/docs/grills/synthetic.md.', 'private grill path'),
+            ('absolute path', 'See /docs/grills/synthetic.md.', 'private grill path'),
+            ('nested directories', 'See synthetic/work/docs/grills/synthetic.md.', 'private grill path'),
+            ('prefixed README', 'See ClosedWiz/docs/grills/README.md.', None),
+            ('prefixed directory mention', 'See ClosedWiz/docs/grills/.', None),
+            ('other directory component', 'See synthetic/notdocs/grills/synthetic.md.', None),
+            ('README fragment', 'See docs/grills/README.md#scope.', None),
+            ('private file fragment', 'See docs/grills/synthetic.md#scope.', 'private grill path'),
+            ('sentence-final README', 'See docs/grills/README.md.', None),
+            ('relative README', 'See [the README](./docs/grills/README.md).', None),
+            ('parent-relative README', 'See ../docs/grills/README.md.', None),
+            ('directory mention', 'See docs/grills/.', None),
+            ('nested README', 'See docs/grills/synthetic/README.md.', 'private grill path'),
+            ('README as path prefix', 'See docs/grills/README.md/synthetic.md.', 'private grill path'),
+            ('README filename prefix', 'See docs/grills/README.md-synthetic.', 'private grill path'),
+        ]
+        for description, body, kind in cases:
+            with self.subTest(case=description):
+                self.assert_public_text(body, kind)
+
+    def test_private_paths_and_sandbox_or_t3_ids(self):
+        cases = [
+            ('private file path', 'See private/synthetic-note.md.', 'private folder path'),
+            ('nested private file', 'See private/map/synthetic.md.', 'private folder path'),
+            ('private README is also refused', 'See private/README.md.', 'private folder path'),
+            ('home ClosedWiz private path', 'See ~/ClosedWiz/private/synthetic-note.md.', 'private folder path'),
+            ('relative private path', 'See ./private/synthetic/file.md.', 'private folder path'),
+            ('private path with fragment', 'See private/synthetic.md#section.', 'private folder path'),
+            ('bare private directory mention', 'Never commit under private/.', None),
+            ('backticked bare private directory', 'Any file under `private/` stays private.', None),
+            ('other directory component', 'See notprivate/synthetic.md.', None),
+            ('macos system /private/tmp', 'Temp file at /private/tmp/synthetic.txt.', None),
+            ('macos system /private/var', 'Socket at /private/var/folders/synthetic.', None),
+            ('macos system /private/etc', 'Config at /private/etc/hosts.', None),
+            ('live sandbox id', 'Sandbox bx_a1b2c3d4 failed.', 'sandbox id'),
+            ('synthetic sandbox id syn', 'Sandbox bx_syn123 passed.', None),
+            ('synthetic sandbox id web', 'Sandbox bx_web123 passed.', None),
+            ('live T3 project thread id', 'Thread thread:project:abc12345 stalled.', 'T3 thread id'),
+            ('live T3 mcp uuid', 'Session mcp:12345678-1234-1234-1234-123456789abc ran.', 'T3 thread id'),
+            ('synthetic T3 thread syn', 'Thread thread:project:syn-1 passed.', None),
+            ('synthetic T3 thread syn1', 'Thread thread:project:syn1 passed.', None),
+            ('synthetic T3 thread synthetic-1', 'Thread thread:project:synthetic-1 passed.', None),
+            ('synthetic T3 thread web', 'Thread thread:project:web-1 passed.', None),
+            ('synthetic T3 thread web1', 'Thread thread:project:web1 passed.', None),
+            ('generic mcp prose', 'Configure mcp:server locally.', None),
+        ]
+        for description, body, kind in cases:
+            with self.subTest(case=description):
+                self.assert_public_text(body, kind)
+
+    def test_unlisted_openwizdev_repos_and_cursor_agent_urls(self):
+        cases = [
+            ('unlisted shorthand ref', 'See openwizdev/unlisted-internal#86.', 'unlisted openwizdev repository'),
+            ('unlisted pull URL', 'PR https://github.com/openwizdev/unlisted-internal/pull/94.', 'unlisted openwizdev repository'),
+            ('unlisted actions run URL', 'Run https://github.com/openwizdev/unlisted-internal/actions/runs/12345.', 'unlisted openwizdev repository'),
+            ('unlisted git clone URL', 'Clone https://github.com/openwizdev/unlisted-internal.git.', 'unlisted openwizdev repository'),
+            ('unlisted mixed case', 'Check OPENWIZDEV/Unlisted-Repo.', 'unlisted openwizdev repository'),
+            ('unlisted driver prefix mismatch', 'Driver openwizdev/openwiz-driver-other failed.', 'unlisted openwizdev repository'),
+            ('public OpenWiz shorthand', 'See openwizdev/OpenWiz#123.', None),
+            ('public WizSkills git URL', 'Clone https://github.com/openwizdev/WizSkills.git.', None),
+            ('public dot-github at sentence end', 'Profile in openwizdev/.github.', None),
+            ('public WizMarket lowercase', 'Listing in openwizdev/wizmarket#72.', None),
+            ('public WizSite and WizPlugins and WizLoops', 'Repos openwizdev/WizSite, openwizdev/WizPlugins, openwizdev/WizLoops.', None),
+            ('public remaining repos', 'Also openwizdev/driver-template, openwizdev/todo-demo, openwizdev/lakers, openwizdev/marketplace.', None),
+            ('synthetic example placeholder', 'Demo openwizdev/example-repo#99.', None),
+            ('synthetic placeholder', 'Fixture openwizdev/synthetic-app.', None),
+            ('documented driver placeholder', 'Driver openwizdev/driver-custom.', None),
+            ('angle-bracket placeholder', 'Target openwizdev/<repo>.', None),
+            ('ellipsis prose', 'Under openwizdev/...', None),
+            ('other org prefix', 'Fork my-openwizdev/unlisted-internal.', None),
+            ('cursor agents session URL', 'Footer https://cursor.com/agents/bc-12345678-1234-1234-1234-123456789abc?cursor_ref=pr_footer.', 'Cursor agent session URL'),
+            ('cursor background-agent bcId URL', 'Link https://cursor.com/background-agent?bcId=bc-12345678-1234-1234-1234-123456789abc&cursor_ref=pr_footer.', 'Cursor agent session URL'),
+            ('cursor www background-agent URL', 'Link https://www.cursor.com/background-agent?tab=1&bcId=bc-abcdef01-2345-6789-abcd-ef0123456789.', 'Cursor agent session URL'),
+            ('schemeless cursor agents session URL', 'Bare cursor.com/agents/bc-12345678-1234-1234-1234-123456789abc leak.', 'Cursor agent session URL'),
+            ('schemeless cursor www agents URL', 'Bare www.cursor.com/agents/bc-abcdef01-2345-6789-abcd-ef0123456789.', 'Cursor agent session URL'),
+            ('schemeless cursor background-agent bcId URL', 'Bare cursor.com/background-agent?bcId=bc-12345678-1234-1234-1234-123456789abc.', 'Cursor agent session URL'),
+            ('schemeless synthetic cursor session URL', 'Fixture cursor.com/agents/bc-00000000-0000-4000-8000-00000000c0de.', None),
+            ('unrelated host ending in cursor.com', 'Other host notcursor.com/agents/bc-12345678-1234-1234-1234-123456789abc.', None),
+            ('synthetic cursor session URL', 'Fixture https://cursor.com/agents/bc-00000000-0000-4000-8000-00000000c0de.', None),
+            ('generic cursor agents URL', 'See https://cursor.com/agents for docs.', None),
+        ]
+        for description, body, kind in cases:
+            with self.subTest(case=description):
+                self.assert_public_text(body, kind)
+
+    def assert_public_text(self, body, kind):
+        self.put('fixture.md', body)
+        result = self.run_cli('check', 'fixture.md')
+        expected = (f'fixture.md:1: {kind}\ncheck: refused (1)\n', 1, '') if kind else ('check: ok\n', 0, '')
+        self.assertEqual((result.stdout, result.returncode, result.stderr), expected)
 
     def test_delegate_is_read_only_and_fails_closed(self):
         self.put('tools/privacy-check/check.py', """import argparse

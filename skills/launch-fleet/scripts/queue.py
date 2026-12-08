@@ -289,11 +289,48 @@ def read(repo, number, head, checks):
     return cause(head, removal, added[0] if added else None, runs, checks), 0
 
 
+def parse_checks(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    if raw.startswith('['):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(parsed, list) or not parsed or not all(isinstance(c, str) and c for c in parsed):
+            return None
+        checks = parsed
+    else:
+        checks = raw.split(',')
+        if not checks or not all(checks):
+            return None
+    return checks if len(set(checks)) == len(checks) else None
+
+
+def take_checks(rest):
+    if not rest:
+        return None, rest
+    if rest[0] == '--check':
+        checks, i = [], 0
+        while i < len(rest) and rest[i] == '--check':
+            if i + 1 >= len(rest) or not rest[i + 1]:
+                return None, rest
+            checks.append(rest[i + 1])
+            i += 2
+        if not checks or len(set(checks)) != len(checks) or '--check' in rest[i:]:
+            return None, rest
+        return checks, rest[i:]
+    if '--check' in rest:
+        return None, rest
+    checks = parse_checks(rest[0])
+    return (checks, rest[1:]) if checks is not None else (None, rest)
+
+
 def main(argv):
-    checks = argv[4].split(',') if len(argv) == 5 else []
-    if len(argv) != 5 or argv[0] != 'read' or not post.REPO.fullmatch(argv[1]) \
+    checks, tail = take_checks(argv[4:]) if len(argv) >= 5 else (None, [])
+    if len(argv) < 5 or tail or argv[0] != 'read' or not post.REPO.fullmatch(argv[1]) \
             or not re.fullmatch(r'[1-9][0-9]{0,11}', argv[2]) or not SHA.fullmatch(argv[3]) \
-            or not all(checks) or len(set(checks)) != len(checks):
+            or checks is None:
         print(USAGE, end='', file=sys.stderr)
         return 2
     try:

@@ -1,7 +1,7 @@
 ---
 name: ghost
 description: Set up ghost text on this machine and learn phrases from what you send, keeping a change only when the bench does not drop.
-version: 0.1.0
+version: 0.2.0
 ---
 
 # Ghost

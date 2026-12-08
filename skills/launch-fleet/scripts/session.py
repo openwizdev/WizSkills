@@ -1136,9 +1136,10 @@ class Session:
         if not ready:
             return moved
         self.batch(checks)
+        encoded_checks = json.dumps(checks) if any(',' in c or c.startswith('[') for c in checks) else ','.join(checks)
         for found in ready:
             p, n, head = found.groups()
-            admit = script('merge.py', 'admit', self.repo, p, head, ','.join(checks)).stdout.strip().split('\n')[0]
+            admit = script('merge.py', 'admit', self.repo, p, head, encoded_checks).stdout.strip().split('\n')[0]
             extra = []
             if admit.startswith('base rule: '):
                 every = run(['sh', str(HERE / 'fleet.sh'), 'every'])
@@ -1153,7 +1154,7 @@ class Session:
                 raise NeedsYou('#%s was not merged: %s' % (p, admit or 'merge.py admit gave no answer'))
             body = 'VERDICT: APPROVE at %s from the selected reviewer, after the plan approval of spec #%s' % (
                 head, self.spec)
-            r = script('merge.py', 'merge', self.repo, p, head, ','.join(checks), body, '--ticket', n, *extra)
+            r = script('merge.py', 'merge', self.repo, p, head, encoded_checks, body, '--ticket', n, *extra)
             line = r.stdout.strip().split('\n')[0]
             if r.returncode == 0 and line.startswith('merged '):
                 self.release(n, p)

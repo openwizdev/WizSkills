@@ -2490,5 +2490,25 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.assertEqual(self.records(5), ['launch-fleet: start withdrawn'])
 
 
+    def test_comma_check_name_is_encoded_for_merge_admit_and_merge(self):
+        comma_check = 'Build, links, resources and privacy'
+        fleet_text = FLEET_MD.replace('| `check` |', f'| `{comma_check}` |')
+        self.approved()
+        self.change(lambda w: (
+            w.update(fleet_md=fleet_text),
+            w['prs']['12'].update(checks=[
+                {'__typename': 'CheckRun', 'name': comma_check, 'status': 'COMPLETED', 'conclusion': 'SUCCESS'},
+            ]),
+        ))
+        self.env.update(self.git_origin(self.home, {REPO: fleet_text}))
+        out = self.ended(self.session(**self.guard()), 0)
+        self.assertIn('session: tick 1: #12 merged\n', out)
+        merges = self.merges()
+        self.assertEqual([m[0] for m in merges], ['admit', 'merge'])
+        want_checks = json.dumps([comma_check])
+        self.assertEqual(merges[0][4], want_checks)
+        self.assertEqual(merges[1][4], want_checks)
+
+
 if __name__ == '__main__':
     unittest.main()

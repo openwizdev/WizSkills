@@ -44,6 +44,22 @@ class CheckSuites(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('suite inventory: check/test_synthetic.py: unlisted', out.getvalue())
 
+    def test_drivers_suite_discovers_sibling_unittest_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests_dir = root / 'skills' / 'drivers' / 'tests'
+            tests_dir.mkdir(parents=True)
+            for name in ('test_install.py', 'test_fetch.py'):
+                (tests_dir / name).write_text(
+                    'import unittest\n\nclass Case(unittest.TestCase):\n    def test_ok(self):\n        pass\n',
+                    encoding='utf-8',
+                )
+            self.assertEqual(run.unlisted_tests(root), [])
+        self.assertEqual(
+            run.SUITES.get('drivers'),
+            [['python3', '-I', '-m', 'unittest', 'discover', '-s', 'skills/drivers/tests']],
+        )
+
 
 SYNTHETIC = {
     'alpha': [['python3', '-I', 'skills/alpha/test_one.py'],

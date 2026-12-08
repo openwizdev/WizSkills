@@ -4,7 +4,7 @@
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 FIX=$HERE/fixtures
-work=$(mktemp -d)
+work=$(cd -P "$(mktemp -d)" && pwd)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/plugin cache/skills/launch-fleet/scripts/carried" \
   "$work/plugin cache/skills/to-tickets" "$work/remote" "$work/runtime"
@@ -52,6 +52,19 @@ fingerprint=$(sha256sum < "$work/revision" | cut -d' ' -f1)
 jq --arg fp "$fingerprint" '(.issues[].comments[]?.body) |= gsub("@@FP@@"; $fp)' \
   "$work/world.json" > "$work/approved.json"
 mv "$work/approved.json" "$work/world.json"
+
+sed -n '/<!-- GI7 identity -->/,/^  ```$/p' "$HERE/../references/identity.md" | sed '1,2d;$d;s/^  //' > "$work/identity-block.sh"
+for copy in "$HERE/loop.sh" "$work/identity-block.sh"; do
+  sed -n '/^ *restore_list=\$(set +x;/,/^ *done)$/p' "$copy" > "$work/substitution"
+  [ "$(grep -c '^ *case ' "$work/substitution")" = 3 ]
+  if grep -nE ' in [^(]|;; [^(e]' "$work/substitution" >&2; then
+    echo "a case pattern inside a command substitution has no opening parenthesis, which bash 3.2 cannot parse: $copy" >&2
+    exit 1
+  fi
+  sh -n "$copy"
+  if command -v bash > /dev/null 2>&1; then bash -n "$copy"; fi
+done
+echo 'ok   loop.sh and the identity block parse under bash 3.2, the sh of macOS: every case pattern inside a command substitution opens with a parenthesis (#5449)'
 
 # This is the setup command's public seam. The uploaded file must carry all
 # three scripts; neither the install nor the consumer provides them at run time.

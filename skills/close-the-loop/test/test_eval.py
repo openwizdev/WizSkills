@@ -162,8 +162,10 @@ from pathlib import Path
 class StoreError(ValueError):
     pass
 DIRS = {"transcript": "transcripts", "recap": "recaps", "ledger-item": "ledger"}
+def _state_dir():
+    return Path(os.environ["OPENWIZ_STATE_DIR"])
 def _root():
-    return Path(os.environ["OPENWIZ_STATE_DIR"]) / "context"
+    return _state_dir() / "context"
 def _ident(record):
     if record["kind"] == "recap":
         return [record["pillar"], record["period"]["start"], record["period"]["end"]]
@@ -178,6 +180,10 @@ def read(kind):
         return []
     return [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))]
 def write(record):
+    global WRITES
+    WRITES = globals().get("WRITES", 0) + 1
+    if os.environ.get("STUB_FAIL_WRITE") == str(WRITES):
+        raise StoreError("could not safely access the context store")
     folder = _root() / DIRS[record["kind"]]
     folder.mkdir(parents=True, exist_ok=True)
     name = "-".join(_ident(record)).replace(":", "_").replace("/", "_") + ".json"
@@ -202,7 +208,7 @@ class Write(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
-        self.plugins = root / 'plugins'
+        self.plugins = root / "plug ins 'q"
         (self.plugins / 'context' / 'store').mkdir(parents=True)
         (self.plugins / 'context' / 'ledger').mkdir(parents=True)
         (self.plugins / 'context' / 'store' / 'store.py').write_text(textwrap.dedent(STUB_STORE))
@@ -275,6 +281,20 @@ class Write(unittest.TestCase):
                 self.assertIn('could not read the store', got.stderr)
                 self.assertEqual(got.stdout, '')
                 self.assertEqual(self.stored(), {})
+
+    def test_partial_write_then_identical_retry_keeps_the_stored_records(self):
+        got = self.close(env={'STUB_FAIL_WRITE': '3'})
+        self.assertEqual(got.returncode, 3, got.stdout + got.stderr)
+        self.assertIn('stored 2 of 7; an identical retry is safe', got.stderr)
+        self.assertEqual(got.stdout, '')
+        partial = self.stored()
+        self.assertEqual(len(partial), 2)
+        got = self.close()
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertIn('stored: 5; already stored: 2', got.stdout)
+        after = self.stored()
+        self.assertEqual({k: after[k] for k in partial}, partial)
+        self.assertEqual(len(after), 7)
 
     def test_missing_plugins_root_writes_nothing(self):
         got = subprocess.run(

@@ -11,6 +11,7 @@
     "./skills/agent-pr",
     "./skills/ask-wiz",
     "./skills/build-ticket",
+    "./skills/close-the-loop",
     "./skills/diagnose",
     "./skills/dream-cycle",
     "./skills/drivers",

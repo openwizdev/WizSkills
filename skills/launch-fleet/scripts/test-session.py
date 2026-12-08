@@ -2489,6 +2489,73 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.assertEqual(self.starts(), [])
         self.assertEqual(self.records(5), ['launch-fleet: start withdrawn'])
 
+    def fallback_fleet_md(self, fallback_row):
+        return FLEET_MD.replace(
+            '| Small builder | Claude Code | Actual | Medium | `--provider claude-code --model synthetic-actual-builder --reasoning-level medium` |\n',
+            '| Small builder | Claude Code | Actual | Medium | `--provider claude-code --model synthetic-actual-builder --reasoning-level medium` |\n'
+            + fallback_row + '\n',
+        )
+
+    def test_usage_limit_refusal_selects_independent_fallback_reviewer_and_merges(self):
+        fleet = self.fallback_fleet_md(
+            '| Reviewer fall-back 1 | Claude Code | Opus 5.5 | Medium | '
+            '`--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |'
+        )
+        self.change(lambda w: w.update(fleet_md=fleet))
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Google Antigravity', model='Gemini 4 Neon')
+        self.comment(12, 'launch-fleet: review refused %s: codex usage limit' % HEAD, at='2026-11-01T11:40:00Z')
+        self.green(12, 5)
+        self.ended(self.session('--idle', '1'), 3)
+        self.assertEqual([(s['harness'], s['model']) for s in self.starts()], [('claude', 'claude-opus-5-5')])
+        self.assertIn('Driver review: other-family', self.records(12)[-1])
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='Claude Code', model='Opus 5.5 Medium')
+        self.ended(self.session(**self.guard()), 0)
+        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
+
+    def test_usage_limit_refusal_blocks_wrong_family_note_at_merge(self):
+        fleet = self.fallback_fleet_md(
+            '| Reviewer fall-back 1 | Claude Code | Opus 5.5 | Medium | '
+            '`--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |'
+        )
+        self.change(lambda w: w.update(fleet_md=fleet))
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Google Antigravity', model='Gemini 4 Neon')
+        self.comment(12, 'launch-fleet: review refused %s: codex usage limit' % HEAD, at='2026-11-01T11:40:00Z')
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='Codex', model='Sol 6.2 Medium')
+        self.green(12, 5)
+        out = self.ended(self.session(**self.guard()), 3)
+        self.assertIn('no done note from its selected claude reviewer', out)
+        self.assertEqual(self.merges(), [])
+
+    def test_usage_limit_refusal_without_fallback_waits_and_never_uses_same_family(self):
+        (self.home / 'bin/codex').unlink()
+        self.built(harness='Claude Code', model='Opus 5.5')
+        self.comment(12, 'launch-fleet: review refused %s: codex usage limit' % HEAD, at='2026-11-01T11:40:00Z')
+        self.green(12, 5)
+        out = self.ended(self.session('--idle', '1'), 3)
+        self.assertIn('no independent-family reviewer available', out)
+        self.assertEqual(self.starts(), [])
+
+    def test_usage_limit_refusal_on_older_head_keeps_primary_reviewer(self):
+        fleet = self.fallback_fleet_md(
+            '| Reviewer fall-back 1 | Claude Code | Opus 5.5 | Medium | '
+            '`--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |'
+        )
+        self.change(lambda w: w.update(fleet_md=fleet))
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Google Antigravity', model='Gemini 4 Neon')
+        self.comment(12, 'launch-fleet: review refused %s: codex usage limit' % ('b' * 40), at='2026-11-01T11:40:00Z')
+        self.green(12, 5)
+        self.ended(self.session('--idle', '1'), 3)
+        self.assertEqual([(s['harness'], s['model']) for s in self.starts()], [('codex', 'synthetic-table-reviewer')])
+
 
 if __name__ == '__main__':
     unittest.main()

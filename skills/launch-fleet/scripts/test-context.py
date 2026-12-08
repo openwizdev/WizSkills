@@ -307,6 +307,36 @@ class ContextTests(unittest.TestCase):
             with self.subTest(case=description):
                 self.assert_public_text(body, kind)
 
+    def test_unlisted_openwizdev_repos_and_cursor_agent_urls(self):
+        cases = [
+            ('unlisted shorthand ref', 'See openwizdev/unlisted-internal#86.', 'unlisted openwizdev repository'),
+            ('unlisted pull URL', 'PR https://github.com/openwizdev/unlisted-internal/pull/94.', 'unlisted openwizdev repository'),
+            ('unlisted actions run URL', 'Run https://github.com/openwizdev/unlisted-internal/actions/runs/12345.', 'unlisted openwizdev repository'),
+            ('unlisted git clone URL', 'Clone https://github.com/openwizdev/unlisted-internal.git.', 'unlisted openwizdev repository'),
+            ('unlisted mixed case', 'Check OPENWIZDEV/Unlisted-Repo.', 'unlisted openwizdev repository'),
+            ('unlisted driver prefix mismatch', 'Driver openwizdev/openwiz-driver-other failed.', 'unlisted openwizdev repository'),
+            ('public OpenWiz shorthand', 'See openwizdev/OpenWiz#123.', None),
+            ('public WizSkills git URL', 'Clone https://github.com/openwizdev/WizSkills.git.', None),
+            ('public dot-github at sentence end', 'Profile in openwizdev/.github.', None),
+            ('public WizMarket lowercase', 'Listing in openwizdev/wizmarket#72.', None),
+            ('public WizSite and WizPlugins and WizLoops', 'Repos openwizdev/WizSite, openwizdev/WizPlugins, openwizdev/WizLoops.', None),
+            ('public remaining repos', 'Also openwizdev/driver-template, openwizdev/todo-demo, openwizdev/lakers, openwizdev/marketplace.', None),
+            ('synthetic example placeholder', 'Demo openwizdev/example-repo#99.', None),
+            ('synthetic placeholder', 'Fixture openwizdev/synthetic-app.', None),
+            ('documented driver placeholder', 'Driver openwizdev/driver-custom.', None),
+            ('angle-bracket placeholder', 'Target openwizdev/<repo>.', None),
+            ('ellipsis prose', 'Under openwizdev/...', None),
+            ('other org prefix', 'Fork my-openwizdev/unlisted-internal.', None),
+            ('cursor agents session URL', 'Footer https://cursor.com/agents/bc-12345678-1234-1234-1234-123456789abc?cursor_ref=pr_footer.', 'Cursor agent session URL'),
+            ('cursor background-agent bcId URL', 'Link https://cursor.com/background-agent?bcId=bc-12345678-1234-1234-1234-123456789abc&cursor_ref=pr_footer.', 'Cursor agent session URL'),
+            ('cursor www background-agent URL', 'Link https://www.cursor.com/background-agent?tab=1&bcId=bc-abcdef01-2345-6789-abcd-ef0123456789.', 'Cursor agent session URL'),
+            ('synthetic cursor session URL', 'Fixture https://cursor.com/agents/bc-00000000-0000-4000-8000-00000000c0de.', None),
+            ('generic cursor agents URL', 'See https://cursor.com/agents for docs.', None),
+        ]
+        for description, body, kind in cases:
+            with self.subTest(case=description):
+                self.assert_public_text(body, kind)
+
     def assert_public_text(self, body, kind):
         self.put('fixture.md', body)
         result = self.run_cli('check', 'fixture.md')

@@ -23,6 +23,7 @@
     "./skills/image",
     "./skills/install",
     "./skills/jev",
+    "./skills/keys",
     "./skills/launch-fleet",
     "./skills/persona",
     "./skills/research",

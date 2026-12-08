@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Eval case tests for skills/keys/ (KY1, Y3)."""
 import json
 from pathlib import Path
 import shutil

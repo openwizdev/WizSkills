@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Proof tests for skills/keys/scripts/keys.py (KY1, Y1/Y2)."""
 import json
 import os
 from pathlib import Path
@@ -448,7 +447,7 @@ class KeysScriptTest(unittest.TestCase):
                     self.assertNotIn(secret, cmdline)
         for folder in (self.scratch_tmp, self.card_dir):
             for leftover in folder.rglob('*'):
-                if leftover.is_file():
+                if leftover.is_file() and not leftover.is_symlink():
                     self.assertNotIn(secret, leftover.read_text(encoding='utf-8', errors='replace'))
 
     def test_token_service_key_store_permissions_and_remove(self):
@@ -1007,6 +1006,124 @@ class KeysScriptTest(unittest.TestCase):
         self.assertIn('linux-secret-service', res.stdout)
         self.assertIn('openwiz-devin', res.stdout)
         self.assertIn(SYN_UTC, res.stdout)
+
+        res_all = self.run_keys([
+            'check', '--openwiz', str(self.openwiz_bin), '--json',
+        ])
+        self.assertEqual(res_all.returncode, 0, res_all.stderr)
+        payload = json.loads(res_all.stdout)
+        self.assertEqual(payload['action'], 'check')
+        self.assertTrue(any(row['key'] == 'devin' for row in payload['keys']))
+
+    def test_atomic_partial_write_mid_stream_preserves_existing_file(self):
+        import importlib.util
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location('keys_mod', SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        app_dir = self.state_dir / 'service' / 'app'
+        app_dir.mkdir(parents=True, mode=0o700)
+        (self.state_dir / 'service').chmod(0o700)
+        app_dir.chmod(0o700)
+        target = app_dir / 'private-key.pem'
+        original = b'syn-existing-key-before-partial-write\n'
+        target.write_bytes(original)
+        target.chmod(0o600)
+
+        real_write = os.write
+        calls = {'n': 0}
+
+        def failing_write(fd, data):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return real_write(fd, bytes(data)[:4])
+            raise OSError('simulated mid-write disk full')
+
+        with mock.patch.object(mod.os, 'write', side_effect=failing_write):
+            with self.assertRaises(mod.KeysError) as ctx:
+                mod.store_token_service_key(self.state_dir, 'service/app/private-key.pem', b'syn-new-key-bytes-0020')
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(sorted(p.name for p in app_dir.iterdir()), ['private-key.pem'])
+
+    def test_env_file_quoting_and_permissions_guard(self):
+        env_path = self.state_dir / 'keys.env'
+        secret = 'syn val "quoted" $VAR'
+        card = self.make_card(secret, name='quoted-env.txt')
+        res = self.run_keys([
+            'store', '--key', 'eval',
+            '--secret-file', str(card),
+            '--openwiz', str(self.openwiz_bin),
+            '--env-file', str(env_path),
+            '--now', SYN_UTC,
+        ])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(card.exists())
+        self.assertEqual(env_path.read_text(encoding='utf-8'), f"OPENWIZ_EVAL_KEY='{secret}'\n")
+        self.assert_no_secret_leak(secret, res)
+
+        env_path.chmod(0o644)
+        card2 = self.make_card('syn-wont-write-loose-env', name='loose-env.txt')
+        res2 = self.run_keys([
+            'store', '--key', 'eval',
+            '--secret-file', str(card2),
+            '--openwiz', str(self.openwiz_bin),
+            '--env-file', str(env_path),
+            '--now', SYN_UTC,
+        ])
+        self.assertEqual(res2.returncode, 5)
+        self.assertFalse(card2.exists())
+        self.assertEqual(env_path.read_text(encoding='utf-8'), f"OPENWIZ_EVAL_KEY='{secret}'\n")
+
+    def test_macos_keychain_line_error_and_settings_set_and_git_dir_guards(self):
+        store_bin, kind = self.make_store_bin('security', 'macos-keychain')
+        store_log = self.tmp / 'sec-err.log'
+        store_db = self.tmp / 'sec-err.db.json'
+        card = self.make_card('syn-sec-line-err-0021', name='sec-err.txt')
+        res = self.run_keys([
+            'store', '--key', 'conductor',
+            '--secret-file', str(card),
+            '--openwiz', str(self.openwiz_bin),
+            '--store-bin', str(store_bin),
+            '--now', SYN_UTC,
+        ], extra_env={
+            'FAKE_STORE_KIND': kind,
+            'FAKE_STORE_MODE': 'security-line-error',
+            'FAKE_STORE_LOG': str(store_log),
+            'FAKE_STORE_DB': str(store_db),
+        })
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse(card.exists())
+        self.assertIsNone(self.read_settings()['keys']['conductor']['set_at'])
+        self.assert_no_secret_leak('syn-sec-line-err-0021', res, store_log=store_log)
+
+        set_fail_card = self.make_card('syn-set-fail-0022', name='set-fail.txt')
+        res_sf = self.run_keys([
+            'store', '--key', 'github-app',
+            '--secret-file', str(set_fail_card),
+            '--openwiz', str(self.openwiz_bin),
+            '--state-dir', str(self.state_dir),
+            '--now', SYN_UTC,
+        ], extra_env={'FAKE_OPENWIZ_MODE': 'set-fail'})
+        self.assertEqual(res_sf.returncode, 1)
+        self.assertFalse(set_fail_card.exists())
+        self.assert_no_secret_leak('syn-set-fail-0022', res_sf)
+
+        git_state = self.tmp / 'repo-state'
+        git_state.mkdir(mode=0o700)
+        (git_state / '.git').mkdir(mode=0o700)
+        git_card = self.make_card('syn-git-dir-0023', name='git-dir.txt')
+        res_git = self.run_keys([
+            'store', '--key', 'github-app',
+            '--secret-file', str(git_card),
+            '--openwiz', str(self.openwiz_bin),
+            '--state-dir', str(git_state),
+            '--now', SYN_UTC,
+        ])
+        self.assertEqual(res_git.returncode, 5)
+        self.assertFalse(git_card.exists())
 
 
 if __name__ == '__main__':

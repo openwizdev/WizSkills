@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1142
+CASES=1145
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -877,6 +877,13 @@ expect 'CI failed: tell the builder' 0 check.json 'pr31 | pull(31; .rollup = "FA
 CI failed #31 for #12 at $S31: tell its builder, thread thr_syn12
 EOF
 expect 'a CI failure already sent is not sent again' 0 check.json 'pr31 | pull(31; .rollup = "FAILURE" | .checks[1].conclusion = "FAILURE") | pr_say(31; 3101; "11:10"; "launch-fleet: CI failure sent \(sha(31))")' -- check < /dev/null
+expect 'CI failed without green subject: tell the builder' 0 check.json 'red31 | pull(31; .headline = "#12: drop disallowed comment") | main_green' -- check <<EOF
+CI failed #31 for #12 at $S31: tell its builder, thread room-12
+EOF
+expect 'CI failed without green subject: red base still pauses the PR' 0 check.json 'red31 | pull(31; .headline = "#12: drop disallowed comment") | main_red' -- check <<EOF
+base red #31 for #12 at $S31: test fails on main at $S77 too; record paused, base red $S77 test; head $S31, and leave its builder be; open issue "Main is red: test" labelled ready-for-agent, naming test and its first red run https://github.com/synthetic-owner/synthetic-repo/actions/runs/71/job/701
+EOF
+expect 'CI failed without green subject: already sent is not sent again' 0 check.json 'red31 | pull(31; .headline = "#12: drop disallowed comment") | pr_say(31; 3101; "11:10"; "launch-fleet: CI failure sent \(sha(31))") | main_green' -- check < /dev/null
 RUN70=https://github.com/synthetic-owner/synthetic-repo/actions/runs/70/job/700
 RUN71=https://github.com/synthetic-owner/synthetic-repo/actions/runs/71/job/701
 expect 'base red: a check that also fails on main pauses the PR' 0 check.json 'red31 | main_red' -- check <<EOF

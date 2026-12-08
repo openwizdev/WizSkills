@@ -23,6 +23,7 @@ TICKET = 'synthetic-owner/synthetic-tracker#12'
 PR = 'synthetic-owner/synthetic-code#31'
 PASS_REPO = ("Every ticket and pull request above is written as OWNER/NAME#N: pass that OWNER/NAME with `--repo` on "
              "every `gh` command (in `gh api`, as the `repos/OWNER/NAME/` path), never your sandbox's own repository.")
+REPORT_TARGET = 'Report every result only to its GitHub record, and file a Needs-you card when the owner is needed.'
 
 
 SERVICE = '/synthetic/openwiz/tools/github-app/token-service.py'
@@ -78,7 +79,7 @@ class Brief(unittest.TestCase):
                 self.assertIn(lookup(skill), text)
         code, text = brief('tick', 'synthetic-owner/synthetic-repo', 'thr_syn-orch')
         self.assertTrue(text.endswith("do its Each wake section for the due lines below. "
-                                      "The orchestrator's thread is thr_syn-orch. " + PASS_REPO), text)
+                                      + PASS_REPO + ' ' + REPORT_TARGET), text)
         answer = 'https://github.com/synthetic-owner/synthetic-code/pull/31#issuecomment-5001'
         for value in ('none', answer):
             with self.subTest(answer=value):
@@ -264,7 +265,7 @@ class Token(unittest.TestCase):
 
     def test_with_no_service_every_brief_is_exactly_as_today(self):
         expected = ('You are the builder for %s. Use the build-ticket skill. ' % TICKET + lookup_build() + '. '
-                    + PASS_REPO)
+                    + PASS_REPO + ' ' + REPORT_TARGET)
         for env in ({}, {'OPENWIZ_TOKEN_SERVICE': ''}):
             with self.subTest(env=env):
                 self.assertEqual(brief('builder', TICKET, **env), (0, expected))
@@ -377,7 +378,7 @@ class Snapshot(unittest.TestCase):
 
     def test_without_the_option_the_brief_is_byte_for_byte_today(self):
         expected = ('You are the builder for %s. Use the build-ticket skill. ' % TICKET + lookup_build() + '. '
-                    + PASS_REPO + '\n')
+                    + PASS_REPO + ' ' + REPORT_TARGET + '\n')
         r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), 'builder', TICKET],
                            capture_output=True, timeout=30,
                            env={k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_')})
@@ -516,6 +517,99 @@ class HarnessSkillPaths(unittest.TestCase):
                 self.assertIn(tagged, ran.stdout)
                 self.assertNotIn('--branch v9.8.7', ran.stdout)
                 self.assertNotIn('git clone --depth 1 https://github.com/openwizdev/WizSkills.git', ran.stdout)
+
+
+class QuietChat(unittest.TestCase):
+    ROLES = [
+        ('builder', TICKET),
+        ('reviewer', PR, HEAD),
+        ('reviewer', PR, HEAD, 'same-family'),
+        ('re-check', PR, HEAD, OLD, 'R1,R2', 'none'),
+        ('fresh', TICKET, PR, 'room/12-synthetic', HEAD),
+        ('diagnose',),
+        ('fleet', 4001, 'synthetic-owner/synthetic-repo'),
+        ('wake', 4001, 'synthetic-owner/synthetic-repo'),
+        ('tick', 'synthetic-owner/synthetic-repo'),
+        ('tick', 'synthetic-owner/synthetic-repo', 'thr_syn-orch'),
+        ('wakes', 'synthetic-owner/synthetic-repo'),
+        ('wakes', 'synthetic-owner/synthetic-repo', 'thr_syn-orch'),
+    ]
+    FORBIDDEN = (
+        re.compile(r'\bthr_[A-Za-z0-9_-]+'),
+        re.compile(r"orchestrator's thread", re.I),
+        re.compile(r'\bcallback\b', re.I),
+        re.compile(r'\breport(?:ing)?\s+(?:back\s+)?to\b', re.I),
+        re.compile(r'\bwiz\s+(?:thread|chat)\b', re.I),
+    )
+
+    def test_no_role_brief_names_a_callback_thread_or_the_wiz_chat(self):
+        for env in ({}, {'OPENWIZ_TOKEN_SERVICE': SERVICE}):
+            for args in self.ROLES:
+                with self.subTest(args=args, env=env):
+                    code, text = brief(*args, **env)
+                    self.assertEqual(code, 0, text)
+                    for pattern in self.FORBIDDEN:
+                        self.assertIsNone(pattern.search(text), f'{pattern.pattern} matched in: {text}')
+                    self.assertEqual(text.count(REPORT_TARGET), 1, text)
+
+    def test_tick_and_wakes_accept_repo_alone_or_legacy_thread_and_refuse_malformed(self):
+        repo = 'synthetic-owner/synthetic-repo'
+        base = {k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_') and k != 'GH_REPO'}
+        for kind in ('tick', 'wakes'):
+            with self.subTest(kind=kind):
+                one = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), kind, repo],
+                                     capture_output=True, text=True, timeout=30, env=base)
+                legacy = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), kind, repo, 'thr_syn-orch'],
+                                        capture_output=True, text=True, timeout=30, env=base)
+                self.assertEqual((one.returncode, one.stderr), (0, ''))
+                self.assertEqual((legacy.returncode, legacy.stderr), (0, ''))
+                self.assertEqual(one.stdout, legacy.stdout)
+                self.assertNotIn('thr_syn-orch', legacy.stdout)
+                self.assertIn(REPORT_TARGET, one.stdout)
+            for bad in (
+                (kind,),
+                (kind, repo, 'me'),
+                (kind, repo, ''),
+                (kind, repo, 'thr_syn-bad;id'),
+                (kind, repo, 'thr_syn-a b'),
+                (kind, repo, 'thr_syn-orch', 'thr_syn-extra'),
+                (kind, 'synthetic-owner/synthetic-repo;echo hi', 'thr_syn-orch'),
+                (kind, repo, '--snapshot', '/synthetic/no-such.json'),
+            ):
+                with self.subTest(bad=bad):
+                    r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), *bad],
+                                       capture_output=True, text=True, timeout=30, env=base)
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (2, '', ''))
+
+    def test_failed_snapshot_read_preserves_file_and_keeps_github_only_brief(self):
+        base = {k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_') and k != 'GH_REPO'}
+        with tempfile.TemporaryDirectory() as tmp:
+            partial = Path(tmp) / 'partial-snapshot.json'
+            raw = '{"repo": "synthetic-owner/synthetic-tracker", "read_at": "2026-01-02T03:04:05Z", "items": ['
+            partial.write_text(raw)
+            r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), 'builder', TICKET,
+                                '--snapshot', str(partial)],
+                               capture_output=True, text=True, timeout=30, env=base)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+            self.assertEqual(partial.read_text(), raw)
+            self.assertIn(REPORT_TARGET, r.stdout)
+            for pattern in self.FORBIDDEN:
+                self.assertIsNone(pattern.search(r.stdout), r.stdout)
+
+    def test_fleet_threads_reference_has_the_wiz_chat_rule_section(self):
+        doc = (HERE.parent / 'references' / 'fleet-threads.md').read_text()
+        heading = "### The Wiz chat is the owner's"
+        self.assertEqual(doc.count(heading), 1, doc)
+        section = doc.split(heading, 1)[1].split('\n### ', 1)[0].split('\n## ', 1)[0]
+        flat = ' '.join(section.split())
+        for expected in (
+            'fleet thread, builder, reviewer or fixer',
+            'Wiz thread',
+            'GitHub record',
+            'Needs-you card',
+            '#3410',
+        ):
+            self.assertIn(expected, flat, section)
 
 
 if __name__ == '__main__':

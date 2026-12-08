@@ -56,7 +56,7 @@ def driver(harness):
     return DRIVERS.get(harness.strip().lower()) if isinstance(harness, str) else None
 REVIEWS = {'claude': 'review_of_claude_built', 'codex': 'review_of_gpt_built', 'gemini': 'review_of_gemini_built'}
 WORKERS = ('Builder', 'Small builder', 'Fixer', 'Reviewer')
-FLAGS = re.compile(r'--provider (\S+) --model (\S+) --reasoning-level \S+')
+FLAGS = re.compile(r'--provider (\S+)(?: --model (\S+))? --reasoning-level \S+')
 PR = re.compile(r'https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)')
 STATE = Path.home() / '.local/state/openwiz-heartbeat'
 TIMEOUT = 1000
@@ -625,7 +625,7 @@ class Session:
         return (text, entries) if entries else None
 
     def roster_assignment(self, roster, number, skill, harness, model, row):
-        if roster is None or row is None:
+        if roster is None or row is None or model is None:
             return None, None
         text, entries = roster
         try:
@@ -737,7 +737,7 @@ class Session:
         recorded = note['model']
         if driver(note['harness']):
             matched = [(cli, row) for harness, names, cli, row in self.identities()
-                       if harness == built and recorded in names]
+                       if harness == built and cli is not None and recorded in names]
         else:
             matched = [(cli, row) for harness, cli, row in self.roster_builder_models(n, note, roster)
                        if harness == built]
@@ -783,8 +783,9 @@ class Session:
             cells = [c.strip() for c in row.strip().strip('|').split('|')] if row.startswith('|') else []
             flags = FLAGS.search(cells[-1]) if cells else None
             if section == 'Models' and len(cells) == 5 and flags:
-                found.append((PROVIDERS.get(flags[1]), {flags[2], cells[2], '%s %s' % (cells[2], cells[3])}, flags[2],
-                              cells[0]))
+                model_id = flags[2]
+                names = ({model_id} if model_id else set()) | {cells[2], '%s %s' % (cells[2], cells[3])}
+                found.append((PROVIDERS.get(flags[1]), names, model_id, cells[0]))
             elif len(cells) == 3 and cells[0] in ('Harness', 'Model', 'Effort'):
                 value = re.fullmatch(r'`--(?:provider|model|reasoning-level) (\S+)`', cells[2])
                 setting[cells[0]] = (cells[1], value[1] if value else None)
@@ -792,6 +793,8 @@ class Session:
 
     def review(self, p, n, head, line=None):
         harness, model, family, row = self.reviewer(p, n)
+        if model is None:
+            raise NeedsYou('the review of #%s waits: the models rule omits --model for its %s reviewer' % (p, harness))
         claim = self.claim(p, 'launch-fleet: review starting %s' % head, 'launch-fleet: review withdrawn %s' % head,
                            line=line)
         if not claim:

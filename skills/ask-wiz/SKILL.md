@@ -60,6 +60,7 @@ Done when the user has one named recommendation with its start words, and nothin
 | `write-driver` | Write and prove an OpenWiz driver for your own host, from one pasted line |
 | `dream-cycle` | Run an organization-wide read-only review into a private report and confirmed tickets |
 | `ghost` | Set up ghost text and keep a phrase change only when the bench does not drop |
+| `leaderboard` | Compute this factory's shipped-work score on this machine |
 | `ask-wiz` | Choose a skill or flow when unsure, started by the user |
 | `wait-what` | Re-pitch the last message when you are lost |
 

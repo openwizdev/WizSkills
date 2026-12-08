@@ -229,7 +229,8 @@ class EntryPoint(unittest.TestCase):
         self.assert_kept()
 
     def test_bad_arguments_are_refused_before_any_read(self):
-        for extra in (['--handle', '-bad-'], ['--from', '2030-01-09'], ['--from', '2030-02-30']):
+        for extra in (['--handle=-bad-'], ['--from', '2030-01-09'], ['--from', '2030-02-30'], ['--budget', '0'],
+                      ['--repo', 'not a repo'], ['--unknown']):
             with self.subTest(extra):
                 r = self.run_score(*extra)
                 self.assertEqual((r.returncode, r.stdout), (1, ''))

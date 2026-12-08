@@ -1,0 +1,3 @@
+interface:
+  display_name: "Leaderboard"
+  short_description: "Compute this factory's shipped-work score on this machine"

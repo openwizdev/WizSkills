@@ -26,6 +26,7 @@
     "./skills/jev",
     "./skills/keys",
     "./skills/launch-fleet",
+    "./skills/leaderboard",
     "./skills/persona",
     "./skills/research",
     "./skills/review-ticket",

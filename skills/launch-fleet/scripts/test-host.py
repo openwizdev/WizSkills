@@ -683,7 +683,10 @@ class Overflow(unittest.TestCase):
                 self.assertTrue(err.startswith('host.py: '), err)
                 self.assertEqual((p.calls(), p.saved()), ([], None))
                 if name != 'no boat driver':
-                    self.assertEqual(p.host('which')[:2], (2, ''))
+                    code, out, err = p.host('which')
+                    self.assertEqual((code, out), (2, ''))
+                    # install's first fleet (first_fleet.py and its onboarding test) reads this exact phrase.
+                    self.assertIn('needs exactly one `Host: <name>` line', err)
 
     def budgeted(self, p, budget, *args):
         """host.py with its cross-host BUDGET set to `budget` seconds, run as the fleet runs it."""

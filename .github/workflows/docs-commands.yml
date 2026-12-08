@@ -1,0 +1,47 @@
+# Runs OpenWiz's docs-commands check on this repository's docs sources.
+# Tool: https://github.com/openwizdev/OpenWiz/tree/b66a00783dd3c3c6b9ed02177d04fce9f7fc6146/tools/docs-commands
+# Part of openwizdev/OpenWiz#3521 (WS8 of spec openwizdev/OpenWiz#3513).
+name: Docs commands
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  docs-commands:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the docs-commands tool at its pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openwizdev/OpenWiz
+          ref: b66a00783dd3c3c6b9ed02177d04fce9f7fc6146
+          path: .docs-commands-tool
+          sparse-checkout: tools/docs-commands
+          persist-credentials: false
+      # External: Ubuntu 24.04 requires a profile to grant unprivileged user namespaces.
+      # https://discourse.ubuntu.com/t/ubuntu-24-04-lts-noble-numbat-release-notes/39890
+      - name: Allow unshare to create the offline sandbox
+        run: |
+          sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile openwiz-docs-unshare /usr/bin/unshare flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+      - name: Verify a planted broken command is rejected
+        run: |
+          probe=$(mktemp --suffix=.md)
+          trap 'unlink "$probe"' EXIT
+          printf '%s\n' '```sh' 'exit 7' '```' > "$probe"
+          status=0
+          output=$(python3 -I .docs-commands-tool/tools/docs-commands/docs_commands.py "$probe") || status=$?
+          printf '%s\n' "$output"
+          test "$status" -eq 1
+          test "$output" = "FAIL $probe:1 (exit 7)"
+      - name: Check the docs sources
+        run: python3 -I .docs-commands-tool/tools/docs-commands/docs_commands.py README.md

@@ -13,6 +13,7 @@
     "./skills/build-ticket",
     "./skills/diagnose",
     "./skills/dream-cycle",
+    "./skills/drivers",
     "./skills/feedback",
     "./skills/ghost",
     "./skills/grill",

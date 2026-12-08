@@ -245,9 +245,10 @@ def annotate(world, repo, private, threads, state):
                     c['resolvedThread'], c['recordError'] = reviewer_run(obj['number'], runs)
                     if (c['recordError'] is not None and runs not in (UNREADABLE, MISSING)
                             and settled_at.get(commit, ('', -1)) > (c['createdAt'], c['databaseId'])):
-                        c['resolvedThread'] = None
-                        c['recordError'] = None
-                        c['reviewClosed'] = True
+                        for record in span:
+                            record['resolvedThread'] = None
+                            record['recordError'] = None
+                            record['reviewClosed'] = True
                 elif not legacy and not driver_review:
                     c['resolvedThread'], c['recordError'] = reviewer_thread(obj['number'], start, threads, routes, start_claim, retired, key, repo)
                 if c.get('resolvedThread') in retired:

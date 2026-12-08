@@ -258,6 +258,16 @@ class Fleet(unittest.TestCase):
         out = self.run_fleet('wake', '12')
         self.assertTrue(out.startswith(f'merge #31 for #12 at {SHA}:'), out)
 
+    def test_finished_driver_review_settled_after_recheck_allows_merge(self):
+        self.threads = [self.threads[0]]
+        self.env.pop('LAUNCH_FLEET_RUNS', None)
+        self.say(f'review started {SHA}\nDriver review: other-family')
+        self.pr['head'] = NEW
+        self.say(f're-check sent {NEW}', 3102, '11:10')
+        self.pr['comments'].append(dict(id=3103, at='2026-11-01T11:15:00Z', body=f'VERDICT: APPROVE at {NEW}'))
+        out = self.run_fleet('wake', '12')
+        self.assertTrue(out.startswith(f'merge #31 for #12 at {NEW}:'), out)
+
     def test_recheck_finds_original_reviewer(self):
         for private, suffix in [(False, ''), (True, ''),
                                 (True, '\nSynthetic note'), (True, ' (synthetic note)')]:
@@ -906,6 +916,46 @@ class FinishedDriverReview(unittest.TestCase):
                          'no live private driver run for reviewer #31')
         self.assertEqual(self.annotate(settled, missing=True)[0]['recordError'],
                          'no live private driver run for reviewer #31')
+
+    def test_settled_recheck_closes_earlier_span_records_without_closing_later_open_round(self):
+        third = '3' * 40
+        settled_recheck = [
+            (1, f'launch-fleet: review started {SHA}\nDriver review: other-family'),
+            (2, f'launch-fleet: re-check sent {NEW}'),
+            (3, f'VERDICT: APPROVE at {NEW}\n\nLooks good.'),
+        ]
+        for payload in (None, {'repo': 'example/public', 'runs': {'31': {'host': 'local', 'run': 'r1', 'stopped': True}}}):
+            nodes = self.annotate(settled_recheck, runs_payload=payload)
+            for idx in (0, 1):
+                self.assertIsNone(nodes[idx]['resolvedThread'])
+                self.assertIsNone(nodes[idx]['recordError'])
+                self.assertTrue(nodes[idx].get('reviewClosed'))
+
+        live_nodes = self.annotate(settled_recheck, runs_payload={'repo': 'example/public', 'runs': {'31': {'host': 'local', 'run': 'r1'}}})
+        for idx in (0, 1):
+            self.assertEqual(live_nodes[idx]['resolvedThread'], 'run:31')
+            self.assertIsNone(live_nodes[idx]['recordError'])
+            self.assertFalse(live_nodes[idx].get('reviewClosed'))
+
+        self.assertEqual(self.annotate(settled_recheck, unreadable=True)[0]['recordError'],
+                         'no live private driver run for reviewer #31')
+        self.assertEqual(self.annotate(settled_recheck, missing=True)[1]['recordError'],
+                         'no live private driver run for reviewer #31')
+
+        round_three_open = [
+            (1, f'launch-fleet: review started {SHA}\nDriver review: other-family'),
+            (2, f'launch-fleet: review told again {SHA}'),
+            (3, f'launch-fleet: re-check sent {NEW}'),
+            (4, f'VERDICT: CHANGES at {NEW}\n\n- R1 finding'),
+            (5, f'launch-fleet: re-check sent {third}'),
+        ]
+        nodes = self.annotate(round_three_open)
+        for idx in (0, 1, 2):
+            self.assertIsNone(nodes[idx]['resolvedThread'])
+            self.assertIsNone(nodes[idx]['recordError'])
+            self.assertTrue(nodes[idx].get('reviewClosed'))
+        self.assertEqual(nodes[4]['recordError'], 'no live private driver run for reviewer #31')
+        self.assertFalse(nodes[4].get('reviewClosed'))
 
 
 if __name__ == '__main__':

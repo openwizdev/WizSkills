@@ -1064,9 +1064,9 @@ class ModelsTable(unittest.TestCase):
         )
         for case, settings, args, expected in (
             ('Builder is primary', fleet, ('--built', 'gpt'), (0, [claude, gemini])),
-            ('independent Reviewer refused', self.one, ('--built', 'gemini', '--refused', 'gpt'), (1, [])),
+            ('independent Reviewer refused falls back to independent Builder', self.one, ('--built', 'gemini', '--refused', 'gpt'), (0, [claude])),
             ('substitute primary refused', fleet, ('--built', 'gpt', '--refused', 'claude'), (0, [gemini])),
-            ('no eligible primary', fleet, ('--built', 'claude', '--built', 'codex'), (1, [])),
+            ('multi-family primaries excluded still offers independent fallback', fleet, ('--built', 'claude', '--built', 'codex'), (0, [gemini])),
         ):
             with self.subTest(case):
                 self.assertEqual(self.review_order(settings, *args), expected)
@@ -1102,6 +1102,50 @@ class ModelsTable(unittest.TestCase):
             f'\n| Reviewer fall-back 1 | Codex | Sol 6.2 | Medium | `{codex}` |\n'
         )
         self.assertEqual(self.review_order(fleet), (0, [codex, codex]))
+
+    def test_reviewer_order_admits_builder_and_fallbacks_including_cursor_grok(self):
+        claude = '--provider claude-code --model claude-opus-5-5 --reasoning-level medium'
+        gemini = '--provider antigravity --model gemini-4-neon --reasoning-level high'
+        grok = '--provider cursor --model grok-4.7 --reasoning-level high'
+        cursor_gemini = '--provider cursor --model gemini-4-neon --reasoning-level high'
+        cursor_unknown = '--provider cursor --model unknown-9 --reasoning-level high'
+        cursor_nomodel = '--provider cursor --reasoning-level high'
+        fleet = self.one.split('\n\n## Loop', 1)[0] + (
+            f'\n| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | `{gemini}` |'
+            f'\n| Reviewer fall-back 2 | Cursor | Grok 4.7 | High | `{grok}` |'
+            f'\n| Reviewer fall-back 3 | Cursor | Gemini 4 Neon | High | `{cursor_gemini}` |'
+            f'\n| Reviewer fall-back 4 | Cursor | Unknown 9 | High | `{cursor_unknown}` |'
+            f'\n| Reviewer fall-back 5 | Cursor | Default | High | `{cursor_nomodel}` |\n'
+        )
+        for case, args, expected in (
+            ('claude-built with codex refused admits gemini and cursor grok',
+             ('--built', 'claude', '--refused', 'codex'), (0, [gemini, grok, cursor_gemini])),
+            ('gemini-built with codex refused admits independent builder and cursor grok',
+             ('--built', 'gemini', '--refused', 'codex'), (0, [claude, grok])),
+            ('gemini-built with codex and claude refused admits cursor grok',
+             ('--built', 'gemini', '--refused', 'codex', '--refused', 'claude'), (0, [grok])),
+            ('claude+gpt multi-family with codex refused admits gemini and cursor grok',
+             ('--built', 'claude', '--built', 'gpt', '--refused', 'codex'), (0, [gemini, grok, cursor_gemini])),
+            ('claude+gemini multi-family with codex refused admits cursor grok only',
+             ('--built', 'claude', '--built', 'gemini', '--refused', 'codex'), (0, [grok])),
+            ('gemini+gpt multi-family with codex refused admits builder and cursor grok',
+             ('--built', 'gemini', '--built', 'gpt', '--refused', 'codex'), (0, [claude, grok])),
+            ('grok-built with codex refused excludes cursor grok and admits claude and gemini',
+             ('--built', 'grok', '--refused', 'codex'), (0, [claude, gemini, cursor_gemini])),
+            ('xai alias excludes cursor grok',
+             ('--built', 'xai', '--refused', 'codex', '--refused', 'claude'), (0, [gemini, cursor_gemini])),
+            ('refusing xai excludes cursor grok but keeps cursor gemini',
+             ('--built', 'claude', '--refused', 'codex', '--refused', 'xai'), (0, [gemini, cursor_gemini])),
+            ('refusing cursor excludes every cursor row',
+             ('--built', 'gemini', '--refused', 'codex', '--refused', 'cursor'), (0, [claude])),
+            ('all independent families refused returns empty',
+             ('--built', 'gemini', '--refused', 'codex', '--refused', 'claude', '--refused', 'grok'), (1, [])),
+            ('host mode emits Builder and Reviewer fall-back rows for gemini-built',
+             ('--host', '--built', 'gemini', '--refused', 'codex'),
+             (0, ['claude claude-opus-5-5 Builder', 'cursor grok-4.7 Reviewer fall-back 2'])),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self.review_order(fleet, *args), expected)
 
     def test_reviewer_order_enforces_independent_family_and_multi_family_exclusion(self):
         neon_fallback = (
@@ -1142,6 +1186,7 @@ class ModelsTable(unittest.TestCase):
                 (gem.returncode, gem.stdout.splitlines()),
                 (0, [
                     '--provider codex --model gpt-6.2-sol --reasoning-level medium',
+                    '--provider claude-code --model claude-opus-5-5 --reasoning-level medium',
                 ]),
             )
             same, _ = run_cli(tmp, same_family, 'reviewer-order', '--repo', 'synthetic/ops', '--built', 'claude')

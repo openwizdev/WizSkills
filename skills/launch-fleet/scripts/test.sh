@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1145
+CASES=1156
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -4860,6 +4860,31 @@ if selected 'FR9: a saved full read never replays a spec done line, so a new fol
   else bad "$name" "${gi1_why:-setup}"; fi
 fi
 
+S71=$(sha 71)
+expect 'merge admission: standalone own-approved PR without ready-for-agent merges on check' 0 check.json 'issue(70; .labels = ["needs-triage"]) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "#70: fix wording, green") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: standalone own-approved PR without ready-for-agent merges on wake' 0 check.json 'issue(70; .labels = ["needs-triage"]) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "#70: fix wording, green") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- wake 71 <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: exact-head APPROVE without green in subject merges on planned ticket' 0 check.json 'open_pr(31; 12; "Fix #12: update widget docs") | pr_say(31; 3101; "11:10"; "VERDICT: APPROVE at \(sha(31))")' -- check <<EOF
+merge #31 for #12 at $S31: APPROVE and CI green
+EOF
+expect 'merge admission: exact-head APPROVE without green in subject merges on standalone ticket' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: refer to OpenWiz in help text") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: standalone own-approved PR without ready-for-agent or green in subject merges on check' 0 check.json 'issue(70; .labels = []) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: update egress hash") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: standalone own-approved PR without ready-for-agent or green in subject merges on wake' 0 check.json 'issue(70; .labels = []) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: update egress hash") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- wake 71 <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: unapproved standalone PR without ready-for-agent stays refused' 0 check.json 'issue(70; .labels = []) | open_pr(71; 70; "#70: unapproved, green") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check < /dev/null
+expect 'merge admission: standalone own-approved issue without ready-for-agent and no PR starts no builder' 0 check.json 'issue(70; .labels = []) | own_approval(70; 7001; "10:00")' -- check < /dev/null
+expect 'merge admission: short-SHA APPROVE without green in subject stays refused' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: short sha") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71)[:7])")' -- check < /dev/null
+expect 'merge admission: stale-head APPROVE without green in subject stays refused' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: stale sha") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(99))")' -- check < /dev/null
+expect 'merge admission: CHANGES verdict without green in subject stays held' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: changes pending") | pr_say(71; 7101; "11:10"; "VERDICT: CHANGES at \(sha(71))")' -- check < /dev/null
+
 ### Every case ran, and every call was a read
 
 if [ -n "$WORKER" ]; then
@@ -4885,6 +4910,7 @@ case ${TEST_ONLY:-} in
   'cross-repository PR:*') expected=12 ;;
   'base red:*') expected=29 ;;
   'FR9:*') expected=11 ;;
+  'merge admission:*') expected=11 ;;
 esac
 cases=$((cases - support))
 [ "$cases" = "$expected" ] || bad 'the selected cases ran' "$cases cases ran, not $expected: is \"$TEST_ONLY\" a case's name?"

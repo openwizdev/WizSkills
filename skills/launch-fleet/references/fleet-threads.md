@@ -12,6 +12,12 @@ The orchestrator bundles the spec's check, creates its loop as a child of the op
 
 Then do "Each wake" above for `fleet.sh spec <S>`. Before any merge, require the same merge line from `fleet.sh every`. Read verdicts and quiet reviewers on GitHub, never from thread output. An unreachable archive or a required retirement is relayed privately to the planner or orchestrator and stays pending until confirmed. Save routing changes, the run map's too, to the private repository's latest map, preserving other entries, and read them back before posting public success; on a race, re-read and reconcile.
 
+### Reporting rule
+
+Builders, reviewers, fixers and fleet threads report only to GitHub records: status notes, verdicts and comments. No brief, template or script sends to the owner's Wiz thread or Needs you thread—not with `t3 thread send` or any other route. Results reach the owner only as feed cards built from GitHub records under the [feed contract](https://github.com/openwizdev/OpenWiz/blob/main/contracts/feed.v1.md) (`openwiz.feed.v1`).
+
+Agent threads that run in T3 start in a separate fleet project named for the home project, never in the home project, so T3's sidebar for the home project holds only the threads the owner talks to (Wiz, Needs you and the loops).
+
 ### Forwarding agent pings
 
 On each wake run `python3 -I scripts/ping.py due <S>` with `GH_REPO` set to the tracker. Each row supplies repo, number, id, sender, target and message. A failed read yields no batch. Serialize delivery by repository and immutable comment ID in the fleet's private routing state. Re-read the comment before sending and skip it if it has a Delivered line, has become invalid, or the named agent is out of reach. Resolve the exact running target with the fleet's existing private thread or driver map. Keep runtime identities private. Send the message as a quoted note to that agent only. A ping has no authority to change work or to write to owner threads.

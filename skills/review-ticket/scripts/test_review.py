@@ -915,12 +915,12 @@ class Review(unittest.TestCase):
             self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
             self.assertIn("R2: a finding with a Risk: line is graded blocking", out.stdout.splitlines())
 
-    def hand_back(self, code_line):
+    def hand_back(self, code_line, trailer="Built-by: gemini-4-neon"):
         upstream, work = self.root / "upstream", self.root / "work"
 
         def git(where, *args):
-            return subprocess.run(["git", "-C", str(where), "-c", "user.name=Builder", "-c",
-                                   "user.email=builder@example.com", *args],
+            return subprocess.run(["git", "-C", str(where), "-c", "core.hooksPath=/dev/null",
+                                   "-c", "user.name=Builder", "-c", "user.email=builder@example.com", *args],
                                   check=True, capture_output=True, text=True).stdout.strip()
         for d in (upstream, work):
             if d.exists():
@@ -933,7 +933,8 @@ class Review(unittest.TestCase):
         git(self.root, "clone", "-q", str(upstream), str(work))
         git(work, "checkout", "-qb", "room/41-export")
         (work / "export.py").write_text(f"def export():\n    {code_line}\n")
-        git(work, "commit", "-qam", "#41 green: export refuses an existing zip")
+        msg = "#41 green: export refuses an existing zip" + (f"\n\n{trailer}" if trailer else "")
+        git(work, "commit", "-qam", msg)
         return work, git(work, "rev-parse", "HEAD")
 
     def builder_pass(self, work, description):
@@ -1063,6 +1064,76 @@ class Review(unittest.TestCase):
                 n = len(expected)
                 self.assertEqual(out.stdout.splitlines(),
                                  [f"miss: {m}" for m in expected] + [f"self-check: {n} miss{'es' if n > 1 else ''}"])
+
+    def test_self_check_requires_family_trailer_on_non_merge_commits(self):
+        def git(where, *args):
+            return subprocess.run(["git", "-C", str(where), "-c", "core.hooksPath=/dev/null",
+                                   "-c", "user.name=Builder", "-c", "user.email=builder@example.com", *args],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+
+        def desc(head):
+            return (f"Closes example/product#41\n\n## Summary\n\nExport refuses an existing zip.\n\n"
+                    f"## Rulings\n\nnone\n\n## Self-check\n\n"
+                    f"- Undo and rerun: `git revert --no-commit HEAD && python3 -m unittest test_export` "
+                    f"printed `FAILED (failures=1)`.\n\n## Facts\n\n- **Head:** `{head}`\n"
+                    f"- **Tests:** `test_export_refuses`. catches: a second export overwriting the first.\n")
+
+        # 1. Missing trailer at head
+        work, bad_sha = self.hand_back("raise FileExistsError('cookbook.zip')", trailer=None)
+        out = self.builder_pass(work, desc(bad_sha))
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(), [
+            f"miss: commit {bad_sha[:12]} is missing a Built-by: or Fixed-by: model-family trailer",
+            "self-check: 1 miss",
+        ])
+
+        # 2. Earlier trailerless commit under a valid head (fix-round / multi-commit pattern)
+        (work / "export.py").write_text("def export():\n    raise FileExistsError('cookbook2.zip')\n")
+        git(work, "commit", "-qam", "#41 green: follow-up\n\nBuilt-by: gemini-4-neon")
+        head2 = git(work, "rev-parse", "HEAD")
+        out = self.builder_pass(work, desc(head2))
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(), [
+            f"miss: commit {bad_sha[:12]} is missing a Built-by: or Fixed-by: model-family trailer",
+            "self-check: 1 miss",
+        ])
+
+        # 3. Built-by outside the trailer block (body only)
+        work, body_sha = self.hand_back("raise FileExistsError('cookbook.zip')",
+                                        trailer="Built-by: claude-opus-5-5 in body only.\n\nPlain paragraph.")
+        out = self.builder_pass(work, desc(body_sha))
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(), [
+            f"miss: commit {body_sha[:12]} is missing a Built-by: or Fixed-by: model-family trailer",
+            "self-check: 1 miss",
+        ])
+
+        # 4. Unrecognized model family
+        work, unk_sha = self.hand_back("raise FileExistsError('cookbook.zip')", trailer="Built-by: unknown-bot")
+        out = self.builder_pass(work, desc(unk_sha))
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(), [
+            f"miss: commit {unk_sha[:12]} Built-by:/Fixed-by: trailer names no recognized model family",
+            "self-check: 1 miss",
+        ])
+
+        # 5. Valid Built-by and Fixed-by trailers pass
+        for trailer in ("Built-by: gemini-4-neon", "Fixed-by: Anthropic Claude opus-high"):
+            with self.subTest(trailer=trailer):
+                work, ok_sha = self.hand_back("raise FileExistsError('cookbook.zip')", trailer=trailer)
+                out = self.builder_pass(work, desc(ok_sha))
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stdout + out.stderr)
+
+        # 6. Merge commit without a trailer passes
+        upstream = self.root / "upstream"
+        (upstream / "other.py").write_text("x = 1\n")
+        git(upstream, "add", "-A")
+        git(upstream, "commit", "-qm", "upstream commit without trailer")
+        git(work, "fetch", "-q", "origin", "main")
+        git(work, "merge", "-q", "--no-edit", "origin/main")
+        merge_head = git(work, "rev-parse", "HEAD")
+        out = self.builder_pass(work, desc(merge_head))
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stdout + out.stderr)
 
     def test_post_writes_once_and_reads_back(self):
         self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}})

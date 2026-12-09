@@ -1462,8 +1462,6 @@ def wake_loop(cron, timezone='"UTC"', extra=''):
 
 
 class UserOwnedLoops(unittest.TestCase):
-    """UL1b: the loops are the user's: onboarding says so once, and the heartbeat follows loops/fleet-wake.md."""
-
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='user loops ')
         self.addCleanup(temp.cleanup)

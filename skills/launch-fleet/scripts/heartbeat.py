@@ -158,8 +158,6 @@ def unique(pairs):
 
 
 def cadence(checkout):
-    """Minutes between ticks: the trigger of the user's own loops/fleet-wake.md (WizLoops loop file v1),
-    or INTERVAL when the project has no such file. A file it cannot follow refuses, so nothing changes."""
     path = Path(checkout) / LOOP_FILE
     try:
         data = path.read_bytes()

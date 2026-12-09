@@ -186,5 +186,150 @@ class EventsTest(unittest.TestCase):
         self.assertEqual(self.reads(root), ['read'])
 
 
+WAKES = Path('.openwiz/home/github-wakes.json')
+SIGNED = 'duplicate-delivery.json'
+
+
+class WakeGateTest(unittest.TestCase):
+    """The wake gate coalesces a burst of fleet wakes into one thread start (openwizdev/OpenWiz#5650)."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def gate(self, lines='', now=None, window=None, extra=(), root=None):
+        env = dict(os.environ)
+        env.pop('LAUNCH_FLEET_WAKE_WINDOW', None)
+        if window is not None:
+            env['LAUNCH_FLEET_WAKE_WINDOW'] = window
+        cmd = [sys.executable, '-I', str(ROUTER), 'wake', *extra]
+        if now is not None:
+            cmd += ['--now', str(now)]
+        result = subprocess.run(cmd, cwd=root or self.root, env=env, input=lines.encode(), capture_output=True,
+                                timeout=30)
+        return result.returncode, result.stdout.decode()
+
+    def routed(self, events):
+        """Run each signed delivery through the router and then the gate, as the T3 route does."""
+        world = json.loads((FIXTURES / SIGNED).read_text())
+        world['secret_configured'] = True
+        secret = secrets.token_hex(32)
+        router = EventsTest()
+        root = router.sandbox(world)
+        starts = []
+        for index, (now, signed) in enumerate(events):
+            delivery = json.loads(json.dumps(world['deliveries'][0]))
+            delivery['headers']['X-GitHub-Delivery'] = f'example-burst-{index}'
+            delivery['sign_body'] = signed
+            if not signed:
+                delivery['headers'].pop('X-Hub-Signature-256', None)
+            code, out = router.run_delivery(root, delivery, secret, file_suffix=str(index))
+            if code:
+                starts.append((now, 'refused'))
+                continue
+            code, printed = self.gate(out.decode(), now=now, root=root)
+            self.assertEqual(code, 0)
+            if printed:
+                starts.append((now, printed))
+        self.addCleanup(router.doCleanups)
+        return starts, root
+
+    def test_a_burst_of_ten_signed_events_starts_one_thread_then_one_trailing_wake(self):
+        starts, root = self.routed([(1000 + 50 * i, True) for i in range(10)])
+        self.assertEqual(starts, [(1000, 'check spec 82\n')])
+        self.assertEqual(self.gate(now=1599, root=root), (0, ''))
+        self.assertEqual(self.gate(now=1600, root=root), (0, 'check spec 82\n'))
+        self.assertEqual(self.gate(now=1601, root=root), (0, ''))
+        self.assertEqual(self.gate(now=9000, root=root), (0, ''))
+
+    def test_the_trailing_wake_runs_once_after_the_window_and_a_covered_burst_runs_none(self):
+        self.assertEqual(self.gate('check spec 7\n', now=1000), (0, 'check spec 7\n'))
+        for now in range(1060, 1600, 60):
+            self.assertEqual(self.gate('check spec 9\ncheck spec 7\n', now=now), (0, ''))
+        self.assertEqual(self.gate(now=1599), (0, ''))
+        self.assertEqual(self.gate(now=1600), (0, 'check spec 7\ncheck spec 9\n'))
+        self.assertEqual(self.gate(now=2300), (0, ''))
+        self.assertEqual(self.gate('check spec 4\n', now=2301), (0, 'check spec 4\n'))
+        self.assertEqual(self.gate('check spec 4\n', now=2302), (0, ''))
+        self.assertEqual(self.gate(extra=['--covered'], now=2400), (0, ''))
+        self.assertEqual(self.gate(now=4000), (0, ''), 'a full pass after the event already covered it')
+
+    def test_two_bursts_more_than_the_window_apart_give_two_starts(self):
+        first = [(1000 + 10 * i, 'check spec 5\n') for i in range(3)]
+        second = [(1000 + 601 + 10 * i, 'check spec 5\n') for i in range(3)]
+        printed = [self.gate(lines, now=now)[1] for now, lines in first + second]
+        self.assertEqual(printed, ['check spec 5\n', '', '', 'check spec 5\n', '', ''])
+
+    def test_a_window_of_zero_starts_one_thread_per_event_as_today(self):
+        printed = [self.gate('check spec 3\n', now=1000, window='0') for _ in range(10)]
+        self.assertEqual(printed, [(0, 'check spec 3\n')] * 10)
+        self.assertEqual(self.gate(extra=['--event'], now=1000, window='0'), (0, 'wake\n'))
+
+    def test_unsigned_or_refused_deliveries_start_no_window_and_no_thread(self):
+        starts, root = self.routed([(1000, False), (1001, False), (1002, True), (1003, True)])
+        self.assertEqual(starts, [(1000, 'refused'), (1001, 'refused'), (1002, 'check spec 82\n')])
+        self.assertEqual(self.gate(now=1601, root=root), (0, ''), 'the duplicate at 1003 was never routed')
+        self.assertEqual(self.gate('', now=1004), (0, ''), 'an ignored delivery is no event')
+        self.assertFalse((self.root / WAKES).exists())
+
+    def test_cloudroom_runs_count_each_run_as_one_event(self):
+        printed = [self.gate(extra=['--event'], now=1000 + i)[1] for i in range(10)]
+        self.assertEqual(printed, ['wake\n'] + [''] * 9)
+        self.assertEqual(self.gate(now=1600), (0, 'wake\n'))
+
+    def test_the_generated_loop_script_coalesces_real_runs(self):
+        code, script = self.gate(extra=['script'], window='600')
+        self.assertEqual(code, 0)
+        path = self.root / 'wakes.sh'
+        path.write_text(script)
+        path.chmod(0o700)
+        runs = [subprocess.run([str(path)], cwd=self.root, capture_output=True, timeout=30,
+                               env={'PATH': os.environ['PATH']}) for _ in range(5)]
+        self.assertEqual([(r.returncode, r.stdout) for r in runs], [(0, b'wake\n')] + [(0, b'')] * 4)
+        self.assertEqual(json.loads((self.root / WAKES).read_text())['due'], True)
+        self.assertEqual(self.gate(extra=['script'], window='0; touch pwned')[0], 2)
+        self.assertFalse((self.root / 'pwned').exists())
+
+    def test_bad_input_or_setting_refuses_and_keeps_the_record(self):
+        self.assertEqual(self.gate('check spec 7\n', now=1000), (0, 'check spec 7\n'))
+        self.assertEqual(self.gate('check spec 8\n', now=1001), (0, ''))
+        record = (self.root / WAKES).read_bytes()
+        for lines, window in (('check spec 0\n', None), ('run rm -rf\n', None), ('check spec 9', None),
+                              ('check spec 9\n', '-1'), ('check spec 9\n', '6e2'), ('check spec 9\n', '')):
+            with self.subTest(lines=lines, window=window):
+                self.assertEqual(self.gate(lines, now=1700, window=window), (2, ''))
+                self.assertEqual((self.root / WAKES).read_bytes(), record)
+        self.assertEqual(self.gate(now=1700), (0, 'check spec 8\n'))
+
+    def test_a_failed_read_or_write_keeps_the_pending_wake_for_a_safe_retry(self):
+        self.assertEqual(self.gate('check spec 7\n', now=1000), (0, 'check spec 7\n'))
+        self.assertEqual(self.gate('check spec 8\n', now=1001), (0, ''))
+        state = self.root / WAKES
+        record = state.read_bytes()
+        state.write_text('{not json')
+        self.assertEqual(self.gate('check spec 9\n', now=1700), (2, ''))
+        self.assertEqual(state.read_text(), '{not json')
+        state.write_bytes(record)
+        home = state.parent
+        home.chmod(0o500)
+        try:
+            self.assertEqual(self.gate(now=1700), (2, ''), 'an unwritable record prints no start it cannot keep')
+        finally:
+            home.chmod(0o700)
+        self.assertEqual(state.read_bytes(), record)
+        self.assertEqual(self.gate(now=1700), (0, 'check spec 8\n'))
+        self.assertEqual(self.gate(now=1701), (0, ''))
+
+    def test_a_clock_that_moves_back_never_holds_a_wake(self):
+        self.assertEqual(self.gate('check spec 7\n', now=5000), (0, 'check spec 7\n'))
+        self.assertEqual(self.gate('check spec 8\n', now=4000), (0, 'check spec 8\n'))
+
+    def test_concurrent_events_start_one_thread(self):
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            printed = list(pool.map(lambda _: self.gate('check spec 6\n', now=1000)[1], range(6)))
+        self.assertEqual(sorted(printed), [''] * 5 + ['check spec 6\n'])
+
+
 if __name__ == '__main__':
     unittest.main()

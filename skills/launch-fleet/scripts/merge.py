@@ -88,7 +88,7 @@ _spec.loader.exec_module(decider)
 QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { defaultBranchRef { name } pullRequest(number: $number) {
     id state baseRefName headRefOid isMergeQueueEnabled isInMergeQueue mergeable mergeCommit { oid }
-    mergedBy { login } mergeQueueEntry { headCommit { oid } } repository { nameWithOwner }
+    mergedBy { login } mergeQueueEntry { headCommit { oid parents(first: 2) { nodes { oid } } } } repository { nameWithOwner }
     closingIssuesReferences(first: 50) { pageInfo { hasNextPage } nodes { number body repository { nameWithOwner } } }
     timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], last: 100) {
       nodes { ... on RemovedFromMergeQueueEvent { createdAt reason beforeCommit { oid } } } }
@@ -313,6 +313,30 @@ def snapshot(repo, number):
     return main, p
 
 
+def queued_commit(entry):
+    if not isinstance(entry, dict):
+        return None
+    commit = entry.get('headCommit')
+    if not isinstance(commit, dict):
+        return None
+    oid = commit.get('oid')
+    if not (isinstance(oid, str) and SHA.fullmatch(oid)):
+        return None
+    if 'parents' not in commit:
+        return (oid, None)
+    parents = commit['parents']
+    nodes = parents.get('nodes') if isinstance(parents, dict) else None
+    if not isinstance(nodes, list) or len(nodes) > 2:
+        return None
+    parent_oids = []
+    for item in nodes:
+        poid = item.get('oid') if isinstance(item, dict) else None
+        if not (isinstance(poid, str) and SHA.fullmatch(poid)):
+            return None
+        parent_oids.append(poid)
+    return (oid, parent_oids[1] if len(parent_oids) == 2 else None)
+
+
 def where(main, p, head):
     if not isinstance(p, dict):
         return 'stop: no such pull request'
@@ -322,11 +346,14 @@ def where(main, p, head):
         return f"stop: its base is {p['baseRefName']}, not the default branch {main}"
     if p['state'] == 'MERGED' and isinstance((p.get('mergeCommit') or {}).get('oid'), str):
         return 'merged ' + p['mergeCommit']['oid']
-    entry = ((p.get('mergeQueueEntry') or {}).get('headCommit') or {}).get('oid')
+    raw_entry = p.get('mergeQueueEntry')
+    entry_info = queued_commit(raw_entry)
+    entry_commit = raw_entry.get('headCommit') if isinstance(raw_entry, dict) else None
+    entry = entry_commit.get('oid') if isinstance(entry_commit, dict) else None
     inside, on = p.get('isInMergeQueue'), p.get('isMergeQueueEnabled')
-    if p['state'] == 'OPEN' and inside is True and on is True and entry == head:
+    if p['state'] == 'OPEN' and inside is True and on is True and entry_info is not None and head in entry_info:
         return 'queued'
-    if p['state'] == 'OPEN' and inside is False and type(on) is bool and p.get('mergeQueueEntry') is None:
+    if p['state'] == 'OPEN' and inside is False and type(on) is bool and raw_entry is None:
         nodes = (p.get('timelineItems') or {}).get('nodes') or []
         left = nodes[-1] if nodes else None
         return ('open, the merge queue is ' + ('on' if on else 'off')

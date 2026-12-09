@@ -48,6 +48,8 @@ DECISION = re.compile(rf"\*\*Orchestrator decision:\*\* (fix once more|log and m
 ADDITIONAL = re.compile(r"\*\*Additional\b[^*\n]*? check: `([^`]+)`")
 CLOSES = re.compile(r"(?im)^\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+((?:[\w.-]+/[\w.-]+)?#[1-9][0-9]*)\b")
 TICKET = re.compile(r"[A-Za-z0-9](?:-?[A-Za-z0-9])*/[A-Za-z0-9._-]+#[1-9][0-9]*")
+PART_OF = re.compile(rf"^[ \t]*Part of[ \t]+({TICKET.pattern})[ \t]*$")
+EXPLICIT_REF = re.compile(rf"^[ \t]*(?:Refs|Part of)[ \t]+({TICKET.pattern})[ \t]*$")
 LOGIN = r"`[A-Za-z0-9](?:-?[A-Za-z0-9])*(?:\[bot\])?`"
 AUTHORS_CELL = re.compile(rf"\s*{LOGIN}(?:\s*,\s*{LOGIN})*\s*")
 FACT_FIELD = re.compile(r"(?:[-*+] +)?(\*\*[A-Za-z][A-Za-z /-]*:\*\*|[A-Za-z][A-Za-z /-]*:)[ \t]*(.*)")
@@ -325,6 +327,10 @@ def same(comment, text):
     return (comment.get("body") or "").replace("\r\n", "\n").strip() == text.strip()
 
 
+def unfenced_matches(pattern, text):
+    return [m[1] for _, line in unfenced(text) if (m := pattern.fullmatch(line))]
+
+
 def pull_snapshot(repo, number, assigned, ticket):
     if ticket is not None and not TICKET.fullmatch(ticket):
         raise Refusal(f"--ticket must be OWNER/NAME#N, not {ticket!r}")
@@ -336,12 +342,16 @@ def pull_snapshot(repo, number, assigned, ticket):
         raise Stop("stop: draft")
     body = (pr.get("body") or "").replace("\r\n", "\n")
     if ticket is not None:
-        if not re.search(rf"(?m)^[ \t]*Refs[ \t]+{re.escape(ticket)}[ \t]*$", body):
+        if ticket not in unfenced_matches(EXPLICIT_REF, body):
             raise Stop(f"stop: no Refs {ticket} line names the assigned ticket")
-    elif not (closes := CLOSES.search(body)):
-        raise Stop("stop: no Closes line names a ticket")
-    else:
+    elif closes := CLOSES.search(body):
         ticket = closes[1] if not closes[1].startswith("#") else repo + closes[1]
+    elif parts := list(dict.fromkeys(unfenced_matches(PART_OF, body))):
+        if len(parts) > 1:
+            raise Stop(f"stop: multiple Part of lines name different tickets ({', '.join(parts)})")
+        ticket = parts[0]
+    else:
+        raise Stop("stop: no Closes line names a ticket")
     if head != assigned:
         raise Stop(f"stop: the head is {head}, not the assigned {assigned}")
     return pr, ticket
@@ -579,8 +589,13 @@ def self_check(path, base):
     head = git("rev-parse", "--verify", "HEAD^{commit}").strip()
     diff = git("-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", f"{base}...HEAD")
     misses, rulings = [], rulings_lines(description)
-    if not CLOSES.search(description):
+    has_closes = bool(CLOSES.search(description))
+    explicit = list(dict.fromkeys(unfenced_matches(EXPLICIT_REF, description)))
+    parts = list(dict.fromkeys(unfenced_matches(PART_OF, description)))
+    if not has_closes and not explicit:
         misses.append("no Closes line names the ticket; the review cannot start")
+    elif not has_closes and len(parts) > 1:
+        misses.append(f"multiple Part of lines name different tickets ({', '.join(parts)})")
     if rulings is None or not (description_rulings(description) or {"none", "`none`"} & set(rulings)):
         misses.append("no ## Rulings section with numbered rulings or exactly none")
     facts = facts_fields(description)
@@ -849,7 +864,8 @@ DESCRIPTION = (
     '  verify FILE                               refuse when HEAD or the working tree moved since snapshot\n'
     '\n'
     'pin, check and post take --ticket OWNER/NAME#N for an explicitly assigned\n'
-    "ticket, admitted only by an exact `Refs OWNER/NAME#N` line; without it a Closes line names it.\n"
+    "ticket, admitted by an exact `Refs OWNER/NAME#N` or `Part of OWNER/NAME#N` line;\n"
+    "without it, a Closes line or an unambiguous exact `Part of OWNER/NAME#N` line names it.\n"
     'Each review command admits the pull request (open, ready, a ticket, the assigned\n'
     'head, every required check green there). Post checks these again before writing.\n'
     'Self-check reads only the local checkout and description. Settings are read from\n'

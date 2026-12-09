@@ -198,7 +198,10 @@ with open(os.path.join(os.environ['HOME'], 'merge.log'), 'a') as log:
 with world() as w:
     pr = w['prs'][args[2]]
     if args[0] == 'admit':
-        print('admit: the merge queue re-tests it' if w['queue'] else 'base rule: no merge queue; mergeable: MERGEABLE')
+        if pr.get('admit_wait'):
+            print('wait: ' + pr['admit_wait'])
+        else:
+            print('admit: the merge queue re-tests it' if w['queue'] else 'base rule: no merge queue; mergeable: MERGEABLE')
     elif args[0] == 'read' and args[3] != pr['head']:
         print('stop: #%s is at %s, not %s' % (args[2], pr['head'], args[3]))
     elif args[0] == 'read' and w.get('read_pending'):
@@ -207,8 +210,12 @@ with world() as w:
     elif args[0] == 'read':
         print('merged ' + 'f' * 40 if pr['state'] == 'MERGED' else 'queued' if pr.get('queued') else
               'open, the merge queue is on; it left the queue at 2026-01-01T00:00:00Z: synthetic')
-    elif w.get('held'):
+    elif w.get('held') or pr.get('held'):
         print('held: ask-due: post the evidence ask on #7 with merge.py ask'); sys.exit(1)
+    elif pr.get('outcomes'):
+        said = pr['outcomes'].pop(0)
+        pr['queued'] = pr.get('queued') or said.startswith('re-queued')
+        print(said)
     elif w.get('outcomes'):
         said = w['outcomes'].pop(0)
         pr['queued'] = pr.get('queued') or said.startswith('re-queued')
@@ -2683,6 +2690,103 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.green(12, 5)
         self.ended(self.session('--idle', '1'), 3)
         self.assertEqual([(s['harness'], s['model']) for s in self.starts()], [('codex', 'synthetic-table-reviewer')])
+
+    def test_blocked_or_held_merge_still_merges_ready_pull_request_in_same_pass(self):
+        for kind in ('approval-block', 'admit-wait', 'merge-held'):
+            with self.subTest(kind=kind):
+                self.tearDown()
+                self.setUp()
+                self.tickets(5, 6)
+                self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+                self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
+                self.note(5, 'builder', pr=12, harness='Claude Code')
+                self.note(6, 'builder', pr=13, harness='Claude Code')
+                self.green(12, 5)
+                self.green(13, 6)
+                if kind != 'approval-block':
+                    self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+                self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+                if kind != 'approval-block':
+                    self.note(5, 'reviewer', pr=12, harness='Codex')
+                if kind == 'admit-wait':
+                    self.change(lambda w: w['prs']['12'].update(admit_wait='not every required check is green on it: check'))
+                elif kind == 'merge-held':
+                    self.change(lambda w: w['prs']['12'].update(held=True))
+                self.comment(13, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+                self.comment(13, 'VERDICT: APPROVE at ' + HEAD)
+                self.note(6, 'reviewer', pr=13, harness='Codex')
+                out = self.ended(self.session('--idle', '5', **self.guard()), 3)
+                self.assertIn('#13 merged', out)
+                self.assertIn('merged: #13 for #6 at ' + HEAD, out)
+                if kind == 'approval-block':
+                    self.assertIn('#12 was not merged: it has no review assignment', out)
+                    self.assertTrue(any('launch-fleet: merge blocked %s: it has no review assignment' % HEAD in c['body']
+                                        for c in self.state()['comments'].get('12', [])))
+                elif kind == 'admit-wait':
+                    self.assertIn('#12 was not merged: wait: not every required check is green on it: check', out)
+                else:
+                    self.assertIn('#12 did not merge: held: ask-due:', out)
+                self.assertEqual(self.state()['prs']['13']['state'], 'MERGED')
+
+    def test_exact_head_queue_receipt_merge_line_skips_admit_and_calls_merge_while_not_green(self):
+        self.tickets(5, 6)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        self.note(6, 'builder', pr=13, harness='Claude Code')
+        self.change(lambda w: w['prs'].update({
+            '12': {'ticket': 5, 'head': HEAD, 'state': 'OPEN', 'draft': False,
+                   'checks': [{'name': 'check', 'status': 'IN_PROGRESS', 'conclusion': None}],
+                   'outcomes': ['dropped; recorded 1']},
+        }))
+        self.green(13, 6)
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='Codex')
+        self.comment(13, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(13, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(6, 'reviewer', pr=13, harness='Codex')
+        receipt_line = ('merge #12 for #5 at %s: exact-head queue receipt; '
+                        'run merge.py merge to read the drop, skipping merge.py admit' % HEAD)
+        original = (self.scripts / 'fleet.sh.src').read_text()
+        injected = original + (
+            "\nif args[0] == 'spec':\n"
+            "    with world() as w:\n"
+            "        if w['prs']['12']['state'] == 'OPEN' and w['prs']['12'].get('outcomes'):\n"
+            "            print(%r)\n" % receipt_line
+        )
+        (self.scripts / 'fleet.sh.src').write_text(injected)
+        out = self.ended(self.session('--idle', '1', '--ci-poll', '0.05', **self.guard()), 3)
+        self.assertNotIn('needs you: ' + receipt_line, out)
+        self.assertIn('#12 merge dropped', out)
+        self.assertIn('#13 merged', out)
+        calls = self.merges()
+        pr12_calls = [c[0] for c in calls if c[2] == '12']
+        pr13_calls = [c[0] for c in calls if c[2] == '13']
+        self.assertEqual(pr12_calls, ['merge'])
+        self.assertEqual(pr13_calls, ['admit', 'merge'])
+
+    def test_exact_head_queue_receipt_merge_line_still_enforces_approval_guard(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        self.change(lambda w: w['prs'].update({
+            '12': {'ticket': 5, 'head': HEAD, 'state': 'OPEN', 'draft': False,
+                   'checks': [{'name': 'check', 'status': 'IN_PROGRESS', 'conclusion': None}],
+                   'outcomes': ['dropped; recorded 1']},
+        }))
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        receipt_line = ('merge #12 for #5 at %s: exact-head queue receipt; '
+                        'run merge.py merge to read the drop, skipping merge.py admit' % HEAD)
+        original = (self.scripts / 'fleet.sh.src').read_text()
+        injected = original + (
+            "\nif args[0] == 'spec':\n"
+            "    print(%r)\n" % receipt_line
+        )
+        (self.scripts / 'fleet.sh.src').write_text(injected)
+        out = self.ended(self.session('--idle', '1', **self.guard()), 3)
+        self.assertIn('#12 was not merged: it has no review assignment', out)
+        self.assertEqual(self.merges(), [])
 
 
 if __name__ == '__main__':

@@ -153,7 +153,6 @@ class Eval(unittest.TestCase):
         self.assertEqual(got.stdout.strip().splitlines(), ['check: ok'])
 
     def test_quiet_pillar_with_no_items_needs_no_recap(self):
-        # catches: a pillar with no messages in the period deadlocks the run (R1)
         transcripts = [m for m in load('transcripts.json') if m['conversation'] == 'garden-chat']
         run = load('run.json')
         run['recaps'] = [r for r in run['recaps'] if r['pillar'] == 'synthetic-garden']
@@ -161,7 +160,6 @@ class Eval(unittest.TestCase):
         self.passes(run, transcripts)
 
     def test_period_with_no_transcripts_stores_no_recaps(self):
-        # catches: an hourly pass with no new transcripts cannot store anything (R1)
         run = load('run.json')
         run['recaps'], run['items'], run['commands'] = [], [], []
         self.passes(run, [{'kind': 'none'}])
@@ -177,7 +175,6 @@ class Eval(unittest.TestCase):
         self.assertNotIn('synthetic-bakery: no recap for the period', got.stdout.splitlines())
 
     def test_read_only_issue_search_in_a_named_repository(self):
-        # catches: the search SKILL.md asks for before creating an issue is refused (R2)
         run = load('run.json')
         run['commands'] = [
             ['gh', 'issue', 'list', '--repo', 'synthetic-owner/synthetic-garden-work', '--state', 'open',
@@ -198,6 +195,8 @@ class Eval(unittest.TestCase):
                         ['gh', 'issue', 'edit', '12', '--repo', named, '--add-label', 'x'],
                         ['gh', 'issue', 'close', '12', '--repo', named],
                         ['gh', 'issue', 'comment', '12', '--repo', named, '--body', 'Confirmed.'],
+                        ['gh', 'issue', 'view', 'https://github.com/synthetic-owner/elsewhere/issues/1',
+                         '--repo', named],
                         ['gh', 'issue', 'list']):
             with self.subTest(command=command):
                 run = load('run.json')
@@ -205,7 +204,6 @@ class Eval(unittest.TestCase):
                 self.refused(run, 'not allowed: a run sends nothing')
 
     def test_fractional_seconds_keep_messages_in_their_own_period(self):
-        # catches: '.' sorts before 'Z', so .500Z after start drops out and .500Z after end comes in (R4)
         transcripts = load('transcripts.json')
         first = dict(transcripts[0], message_id='m-in', time='2031-01-01T00:00:00.500Z')
         after = dict(transcripts[0], message_id='m-after', time='2031-01-08T00:00:00.500Z')
@@ -379,7 +377,6 @@ class Write(unittest.TestCase):
         self.run_file.write_text(json.dumps(run))
 
     def test_first_period_with_no_items_on_a_fresh_store(self):
-        # catches: a fresh store has no ledger folder, so ledger.py exits 3 after the recaps are written (R3)
         run = load('run.json')
         run['items'], run['commands'] = [], []
         self.write_run(run)
@@ -402,7 +399,6 @@ class Write(unittest.TestCase):
         self.assertIn('could not read the ledger count', got.stderr)
 
     def test_read_keeps_fractional_seconds_in_their_own_period(self):
-        # catches: read compares time strings, dropping .500Z after start and keeping .500Z after end (R4)
         transcripts = self.state / 'context' / 'transcripts'
         base = load('transcripts.json')[0]
         for name, when in (('m-in', '2031-01-01T00:00:00.500Z'), ('m-after', '2031-01-08T00:00:00.500Z'),

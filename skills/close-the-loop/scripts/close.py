@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 import argparse
+from datetime import date
+from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -9,7 +12,7 @@ import time
 
 SCHEMA = 'openwiz.context-engine.v1'
 RUN_SCHEMA = 'openwiz.close-the-loop.run.v1'
-TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z')
+TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?Z')
 REPO = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+')
 LINK = re.compile(r'https://[^/?#\s@]+(?:[/?#]\S*)?')
 ITEM_KINDS = ('ask', 'promise', 'decision', 'question')
@@ -56,6 +59,26 @@ def load(path):
         return json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=unique)
     except (OSError, ValueError) as error:
         raise Unreadable(f'could not read {Path(path).name}: {error}') from None
+
+
+def utc(value):
+    if not isinstance(value, str) or not TIME.fullmatch(value):
+        return None
+    try:
+        date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+    return value[:19], Decimal('0' + value[19:-1])
+
+
+def in_period(value, start, end):
+    when = utc(value)
+    return when is not None and start <= when < end
+
+
+def period_bounds(start, end):
+    bounds = utc(start), utc(end)
+    return bounds if None not in bounds and bounds[0] < bounds[1] else None
 
 
 def text(value):
@@ -127,11 +150,22 @@ def state_errors(name, state, repo, out):
         out.append(f'{name}: Drop needs a reason')
 
 
-def creates_a_ticketed_issue(command, repos):
-    return (isinstance(command, list) and all(isinstance(a, str) for a in command)
-            and command[:3] == ['gh', 'issue', 'create'] and len(command) >= 5
-            and command[3] == '--repo' and command[4] in repos
-            and not any(a.startswith('--repo') for a in command[5:]))
+ISSUE_COMMANDS = ('create', 'list', 'view')
+
+
+def allowed_issue_command(command, repos):
+    if not (isinstance(command, list) and all(isinstance(a, str) for a in command)):
+        return False
+    if command[:2] != ['gh', 'issue'] or len(command) < 5 or command[2] not in ISSUE_COMMANDS:
+        return False
+    rest = command[3:]
+    at = 1 if command[2] == 'view' and not rest[0].startswith('-') else 0
+    if at and not re.fullmatch(r'#?[1-9][0-9]*', rest[0]):
+        return False
+    if len(rest) < at + 2 or rest[at] != '--repo' or rest[at + 1] not in repos:
+        return False
+    others = rest[:at] + rest[at + 2:]
+    return not any(a.startswith('--repo') or a.startswith('-R') for a in others)
 
 
 def check(run, pillars, transcripts):
@@ -142,14 +176,14 @@ def check(run, pillars, transcripts):
         out.append(f'run: schema must be {RUN_SCHEMA}')
     period = run['period']
     if not (keyed('run period', period, ('start', 'end'), out)
-            and all(isinstance(period[k], str) and TIME.fullmatch(period[k]) for k in period)
-            and period['start'] < period['end']):
+            and period_bounds(period['start'], period['end'])):
         return out + ['run: period needs UTC start before end']
+    start, end = period_bounds(period['start'], period['end'])
     names = set(pillars.get('pillars') or {}) if isinstance(pillars, dict) else set()
     if not names:
         return out + ['pillars: the owner has defined none; ask for them']
     messages = {cite_key(m) for m in transcripts if isinstance(m, dict)
-                and isinstance(m.get('time'), str) and period['start'] <= m['time'] < period['end']}
+                and in_period(m.get('time'), start, end)}
     repos = run['repos']
     if not isinstance(repos, dict) or not all(
             p in names and isinstance(r, str) and REPO.fullmatch(r) for p, r in repos.items()):
@@ -172,7 +206,9 @@ def check(run, pillars, transcripts):
         if not text(recap['text']):
             out.append(f"{recap['pillar']}: recap needs its full text")
         cited[recap['pillar']] = citations(recap['pillar'], recap['citations'], messages, out)
-    for name in sorted(names - set(cited)):
+    with_items = {i['pillar'] for i in run['items'] if isinstance(i, dict) and i.get('pillar') in names} \
+        if isinstance(run['items'], list) else set()
+    for name in sorted(with_items - set(cited)):
         out.append(f'{name}: no recap for the period')
     seen = set()
     for n, entry in enumerate(run['items'] if isinstance(run['items'], list) else [None]):
@@ -203,9 +239,10 @@ def check(run, pillars, transcripts):
         state_errors(name, record['state'], repos.get(entry['pillar']), out)
     commands = run['commands'] if isinstance(run['commands'], list) else [None]
     for command in commands:
-        if not creates_a_ticketed_issue(command, set(repos.values())):
-            shown = ' '.join(command[:3]) if isinstance(command, list) else 'command'
-            out.append(f'{shown}: not allowed: a run sends nothing and only creates Ticketed issues')
+        if not allowed_issue_command(command, set(repos.values())):
+            shown = ' '.join(a for a in command[:3] if isinstance(a, str)) if isinstance(command, list) else 'command'
+            out.append(f'{shown}: not allowed: a run sends nothing; it only searches, reads and creates '
+                       "issues in a pillar's named repository")
     return out
 
 
@@ -268,9 +305,16 @@ def stored_conflicts(records, existing):
     return new, same, out
 
 
-def ledger_count(store):
+def ledger_count(store, has_items):
     ledger = store.plugins / 'context' / 'ledger' / 'ledger.py'
     context = store.context()
+    if not has_items:
+        try:
+            os.lstat(context / 'ledger')
+        except FileNotFoundError:
+            return 0, []
+        except OSError:
+            raise Unreadable('could not read the ledger count') from None
     left = min(CALL_SECONDS, store.deadline - time.monotonic())
     if left <= 0:
         raise Unreadable('could not read the ledger count: time budget spent')
@@ -311,11 +355,14 @@ def main(argv):
         store = Store(args.plugins)
         pillars = load(store.context() / 'pillars.json')
         if args.cmd == 'read':
-            if not (TIME.fullmatch(args.start) and TIME.fullmatch(args.end) and args.start < args.end):
+            bounds = period_bounds(args.start, args.end)
+            if not bounds:
                 print('read: --start and --end are UTC times, start first')
                 return 1
-            messages = [m for m in store.read('transcript')['transcript']
-                        if args.start <= m['time'] < args.end]
+            stored = store.read('transcript')['transcript']
+            if not all(isinstance(m, dict) and utc(m.get('time')) for m in stored):
+                raise Unreadable('could not read the store: a transcript has no UTC time')
+            messages = [m for m in stored if in_period(m['time'], *bounds)]
             print(json.dumps({'pillars': pillars, 'transcripts': messages}, indent=1))
             return 0
         run = load(args.run)
@@ -332,7 +379,7 @@ def main(argv):
             print(f"stored {len(reply['written'])} of {len(new)}; an identical retry is safe",
                   file=sys.stderr)
             raise Unreadable(f"could not write the store: {reply['error']}")
-        count, ids = ledger_count(store)
+        count, ids = ledger_count(store, bool(stored['ledger-item'] or run['items']))
     except Unreadable as error:
         print(f'close.py: {error}', file=sys.stderr)
         return 3

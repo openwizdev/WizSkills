@@ -1435,5 +1435,175 @@ class WatchPagesOffer(unittest.TestCase):
         self.assertLess(private_at, closing_at)
 
 
+HEARTBEAT = SKILL_DIR.parent / 'launch-fleet/scripts/heartbeat.py'
+LOOP_MANAGER = r"""
+from pathlib import Path
+import sys
+
+name, *args = sys.argv[1:]
+home = Path.home()
+if name == 'systemctl':
+    sys.exit(0 if args == ['--user', 'show-environment'] and (home / 'systemd').exists() else 1)
+table = home / 'crontab'
+if args == ['-l']:
+    print(table.read_text(), end='')
+elif args == ['-'] and not (home / 'crontab-failure').exists():
+    table.write_text(sys.stdin.read())
+else:
+    sys.exit(2)
+"""
+UNRELATED_CRON = '15 3 * * * /bin/true\n'
+
+
+def wake_loop(cron, timezone='"UTC"', extra=''):
+    return ('---\nid: "fleet-wake"\nname: "Fleet wake-up"\n'
+            'trigger: {"cron": "%s", "timezone": %s}\nthread: "new"\nsecrets: []\npriority: 2\n%s---\n'
+            'Check this project\'s active fleet.\n' % (cron, timezone, extra))
+
+
+class UserOwnedLoops(unittest.TestCase):
+    """UL1b: the loops are the user's: onboarding says so once, and the heartbeat follows loops/fleet-wake.md."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='user loops ')
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.checkout = self.home / 'checkout'
+        (self.checkout / 'loops').mkdir(parents=True)
+        self.loop = self.checkout / 'loops/fleet-wake.md'
+        bin_dir = self.home / 'bin'
+        bin_dir.mkdir()
+        for name in ('systemctl', 'crontab'):
+            (bin_dir / name).write_text('#!/bin/sh\nexec %s -I -c %s %s "$@"\n' % (
+                shlex.quote(sys.executable), shlex.quote(LOOP_MANAGER), name))
+            (bin_dir / name).chmod(0o700)
+        (self.home / 'crontab').write_text(UNRELATED_CRON)
+        self.env = {'HOME': str(self.home), 'PATH': '%s%s%s' % (bin_dir, os.pathsep, os.defpath), 'LC_ALL': 'C'}
+        self.platform = 'linux'
+
+    def heartbeat(self, action, *args, expected=0):
+        code = ('import runpy, sys; sys.platform = sys.argv[1]; sys.argv = sys.argv[2:]; '
+                'runpy.run_path(sys.argv[0], run_name="__main__")')
+        extra = ('codex', 'synthetic-model', *args) if action == 'install' else args
+        result = subprocess.run([sys.executable, '-I', '-c', code, self.platform, str(HEARTBEAT), action,
+                                 'synthetic-owner/synthetic-repo', '7', *extra],
+                                cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return result.stdout
+
+    def state(self):
+        found = sorted((self.home / '.local/state/openwiz-heartbeat').glob('openwiz-heartbeat-*'))
+        return found[0] if found else None
+
+    def schedule(self):
+        lines = (self.home / 'crontab').read_text().splitlines()
+        self.assertEqual(lines[0], UNRELATED_CRON.strip())
+        return [line.split(' ', 5)[:5] for line in lines[1:]]
+
+    def test_fleet_starting_says_once_that_the_loops_are_theirs(self):
+        lines = teach_lines()['The fleet starting']
+        said = [line for line in lines if 'loops/fleet-wake.md' in line]
+        self.assertEqual(len(said), 1, lines)
+        self.assertRegex(said[0], r'(?i)\byours\b')
+        for words in ('how often', 'turn it off', 'add your own'):
+            self.assertIn(words, said[0])
+        self.assertNotRegex(said[0], r'<[^>]+>')
+        self.assertTrue(lines[:2] and all('loops/fleet-wake.md' not in line for line in lines[:2]))
+
+    def test_heartbeat_schedules_the_cadence_of_the_users_loop_file(self):
+        self.loop.write_text(wake_loop('*/15 * * * *'))
+        before = self.loop.read_bytes()
+        preview = self.heartbeat('install')
+        self.assertIn('every 15 minutes, from loops/fleet-wake.md', preview)
+        self.assertIsNone(self.state())
+        self.assertEqual(self.heartbeat('install', '--yes'), preview)
+        self.assertEqual(self.schedule(), [['*/15', '*', '*', '*', '*']])
+        self.assertEqual(json.loads((self.state() / 'config.json').read_text())['interval'], 15)
+        self.assertEqual(self.loop.read_bytes(), before)
+
+    def test_systemd_and_launchd_previews_use_the_loop_file_cadence(self):
+        self.loop.write_text(wake_loop('*/20 * * * *'))
+        (self.home / 'systemd').touch()
+        self.assertIn('OnCalendar=*:0/20\n', self.heartbeat('install'))
+        self.platform = 'darwin'
+        self.assertIn('<integer>1200</integer>', self.heartbeat('install'))
+
+    def test_no_loop_file_keeps_the_built_in_ten_minutes(self):
+        self.loop.parent.rmdir()
+        self.assertIn('every 10 minutes (the default: no loops/fleet-wake.md)', self.heartbeat('install', '--yes'))
+        self.assertEqual(self.schedule(), [['*/10', '*', '*', '*', '*']])
+
+    def test_a_loop_file_it_cannot_follow_installs_nothing(self):
+        cases = {
+            'daily': wake_loop('0 8 * * *'),
+            'zero step': wake_loop('*/0 * * * *'),
+            'step past the hour': wake_loop('*/60 * * * *'),
+            'duplicate key': wake_loop('*/5 * * * *", "cron": "*/30 * * * *'),
+            'second trigger line': wake_loop('*/5 * * * *', extra='trigger: {"cron": "*/30 * * * *", '
+                                                                   '"timezone": "UTC"}\n'),
+            'no trigger': '---\nid: "fleet-wake"\n---\nbody\n',
+            'webhook': wake_loop('*/5 * * * *').replace('{"cron": "*/5 * * * *", "timezone": "UTC"}',
+                                                        '{"webhook": true}'),
+            'unquoted value': wake_loop('*/5 * * * *').replace('{"cron"', '{cron'),
+            'no frontmatter': 'trigger: {"cron": "*/5 * * * *", "timezone": "UTC"}\n',
+            'unclosed frontmatter': '---\ntrigger: {"cron": "*/5 * * * *", "timezone": "UTC"}\n',
+            'carriage returns': wake_loop('*/5 * * * *').replace('\n', '\r\n'),
+            'empty file': '',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                self.loop.write_text(text)
+                said = self.heartbeat('install', '--yes', expected=1)
+                self.assertTrue(said.startswith('heartbeat: loops/fleet-wake.md '), said)
+                self.assertIn('nothing changed', said)
+                self.assertEqual((self.home / 'crontab').read_text(), UNRELATED_CRON)
+                self.assertIsNone(self.state())
+                self.assertEqual(self.loop.read_text(), text)
+
+    def test_an_unreadable_loop_file_installs_nothing(self):
+        self.loop.mkdir()
+        said = self.heartbeat('install', '--yes', expected=1)
+        self.assertRegex(said, r'^heartbeat: loops/fleet-wake.md could not be read \(.+\); nothing changed\n$')
+        self.assertEqual((self.home / 'crontab').read_text(), UNRELATED_CRON)
+        self.assertIsNone(self.state())
+
+    def test_resume_reads_an_edited_loop_file_into_an_existing_heartbeat(self):
+        self.loop.parent.rmdir()
+        self.heartbeat('install', '--yes')
+        config_path = self.state() / 'config.json'
+        old = json.loads(config_path.read_text())
+        old.pop('interval', None)
+        config_path.write_text(json.dumps(old) + '\n')
+        self.heartbeat('pause')
+        self.assertEqual(self.schedule(), [])
+        self.loop.parent.mkdir()
+        self.loop.write_text(wake_loop('*/45 * * * *'))
+        self.heartbeat('resume')
+        self.assertEqual(self.schedule(), [['*/45', '*', '*', '*', '*']])
+        self.assertEqual(json.loads(config_path.read_text()), dict(old, interval=45))
+        self.assertEqual(self.heartbeat('status'), 'heartbeat: active (cron)\n')
+
+    def test_a_resume_that_fails_keeps_the_heartbeat_paused_and_a_retry_succeeds(self):
+        self.loop.write_text(wake_loop('*/15 * * * *'))
+        self.heartbeat('install', '--yes')
+        config_path = self.state() / 'config.json'
+        saved = config_path.read_bytes()
+        self.heartbeat('pause')
+        for broken, expected in ((lambda: self.loop.write_text(wake_loop('0 8 * * *'))), 1), \
+                                ((lambda: (self.home / 'crontab-failure').touch()), 1):
+            with self.subTest(broken=expected):
+                broken()
+                self.heartbeat('resume', expected=expected)
+                self.assertEqual(self.schedule(), [])
+                self.assertEqual(config_path.read_bytes(), saved)
+                self.assertIn('paused', self.heartbeat('status'))
+                self.loop.write_text(wake_loop('*/30 * * * *'))
+        (self.home / 'crontab-failure').unlink()
+        self.heartbeat('resume')
+        self.assertEqual(self.schedule(), [['*/30', '*', '*', '*', '*']])
+        self.assertEqual(json.loads(config_path.read_text())['interval'], 30)
+        self.assertEqual(json.loads(config_path.read_text())['environment'], json.loads(saved)['environment'])
+
+
 if __name__ == '__main__':
     unittest.main()

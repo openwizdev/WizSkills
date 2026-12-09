@@ -99,6 +99,7 @@ ROLE_ROWS = {'builder': WORKER_ROWS, 'reviewer': WORKER_ROWS, 'orchestrator': ('
 RECORDS = re.compile(r'openwiz:records v[1-9][0-9]{0,2}')
 MODELS_ROWS = WORKER_ROWS + ('Orchestrator',)
 FALLBACK_ROW = re.compile(r'Reviewer fall-back [1-9][0-9]*')
+USAGE_LIMIT = re.compile(r'\busage limit\b', re.I)
 ROWLESS = 'refused: a Roster start needs --row, naming the Models row its harness and model were picked from'
 FLEET = ('LAUNCH_FLEET_HARNESS', 'LAUNCH_FLEET_MODEL', 'LAUNCH_FLEET_SKILLS')
 WITHHELD = 'withheld, as it held a credential, a private id or a machine path; run the driver by hand'
@@ -636,8 +637,10 @@ def attempt(repo, n, host, command, given):
     except Refused as refusal:
         if cant_set(given, refusal):
             told(repo, n, host, given, logged(repo, n, host, command, refusal))
-        line = "stopped (%s): the %s driver refused #%s's %s 3 times; next: %s" % (FAILED, host, n, command,
-                                                                                public(refusal.next))
+        next_text = public(refusal.next)
+        why_usage = ' (usage limit)' if USAGE_LIMIT.search(refusal.error) and not USAGE_LIMIT.search(next_text) else ''
+        line = "stopped (%s): the %s driver refused #%s's %s 3 times%s; next: %s" % (
+            FAILED, host, n, command, why_usage, next_text)
         try:
             report(repo, n, host, command, logged(repo, n, host, command, refusal), given.get('skill', 'build-ticket'))
         except Exception as e:  # nothing started: the next refusal writes what is missing

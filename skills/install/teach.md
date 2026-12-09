@@ -120,6 +120,10 @@ When its summary is ready:
 >
 > The plan passed its checks, so the helpers started right here in this chat: `<n>` AI helpers, each building one small task. Keep this chat open to watch them here or at openwiz.dev/app. I’ll tell you when they need a decision, like adding a checked change to your project.
 
+When the project has `loops/fleet-wake.md`, say this once, after either line above:
+
+> The fleet wakes on a starting loop that's yours, `loops/fleet-wake.md` in your project: change how often it runs or what it does, turn it off, or add your own loops any time.
+
 ## A pull request opened
 
 > A helper proposed a change at `<pull request link>` for `<ticket>` (a pull request: a proposed change, with its proof that it works, checked before it's added). Another helper will check it. You can follow it at openwiz.dev/app.

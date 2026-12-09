@@ -28,14 +28,17 @@ TWO = [{'note': 8101, 'start': 8001, 'branch': 'room/synthetic-first', 'pr': 91,
         'checks': 'not_green'}]
 
 
+FLEETS = {path.name: path.read_text() for path in sorted(FIXTURES.glob('*.md'))}
+
+
 def fleet(name):
-    return (FIXTURES / name).read_text()
+    return FLEETS[name]
 
 
 class Fixtures(unittest.TestCase):
     def test_every_escalation_fixture(self):
         self.assertEqual({c['expected']['choice'] for c in CASES}, {'models', 'escalation', 'wait', 'refused'})
-        self.assertEqual({c['fleet'] for c in CASES}, {p.name for p in FIXTURES.glob('*.md')})
+        self.assertEqual({c['fleet'] for c in CASES}, set(FLEETS))
         for case in CASES:
             with self.subTest(case=case['name']):
                 self.assertEqual(escalate.decide(fleet(case['fleet']), case), case['expected'])

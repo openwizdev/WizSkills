@@ -1,7 +1,9 @@
 # First-run quick grill
 
 After Start or resume and the role call, map the repo’s decisions and pick
-the smallest useful outcome. Keep only the decisions that outcome needs.
+the smallest useful outcome. Keep only the decisions that outcome needs. The
+install's first fleet may set a shorter cap than an empty frontier; name the
+remainder and leave it unsettled.
 
 Follow the [first-ten contract](https://github.com/openwizdev/OpenWiz/blob/e57cd9db61c1d79e03af778d8f708e8afb1a3dd4/contracts/first-ten.v1.md#budgets).
 Show the two-minute target before asking. It runs from the first question
@@ -19,7 +21,9 @@ Show a separate summary for confirmation. List one to three concrete tickets
 marked `S`, with disjoint paths and no blockers. Shrink larger ideas and name
 deferred work as undecided. Pause if the cut is infeasible or a decision is
 open. A round yes settles its questions. Confirm only after saving explicit
-acceptance of the latest summary. Keep the usual correction and recovery
+acceptance of the latest summary. The install's first fleet may accept a
+short summary that names an unasked remainder; that yes covers only that
+short grill. Keep the usual correction and recovery
 steps. On a failed read or uncertain save, reconcile the same private record.
 
 ## Synthetic examples

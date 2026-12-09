@@ -114,6 +114,7 @@ SUITES = {
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-propose.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-quota-feed.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-fallback.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-escalate.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-quiet.py']],
     # Not a skill: the check's own version rule and changesets (WS18).
     'check': [['python3', '-I', 'check/test_notice.py'],

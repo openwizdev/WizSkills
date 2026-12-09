@@ -41,7 +41,9 @@ def fleet(name):
 class Fixtures(unittest.TestCase):
     def test_every_escalation_fixture(self):
         # catches: any drift from the contract's pinned choice, record, failures or review pick
-        self.assertEqual(len(CASES), 18)
+        # an empty or cut cases.json passes nothing: every choice kind and every refusal fleet runs
+        self.assertEqual({c['expected']['choice'] for c in CASES}, {'models', 'escalation', 'wait', 'refused'})
+        self.assertEqual({c['fleet'] for c in CASES}, {p.name for p in FIXTURES.glob('*.md')})
         for case in CASES:
             with self.subTest(case=case['name']):
                 self.assertEqual(escalate.decide(fleet(case['fleet']), case), case['expected'])
@@ -160,6 +162,97 @@ class Cli(unittest.TestCase):
                     self.assertEqual((r.returncode, r.stdout), (2, ''))
                     self.assertTrue(r.stderr.startswith('escalate.py: '), r.stderr)
 
+
+host_tests = load('host_tests_for_escalate', 'test-host.py')
+REPO = host_tests.REPO
+RECORD = 'launch-fleet: escalated #7 after 2 failed attempts: codex gpt-6.2-sol xhigh\nAttempts: 8101, 8102'
+
+
+class ThroughHost(unittest.TestCase):
+    """host.py's builder start, end to end on a synthetic project, fake GitHub and fake driver."""
+
+    def project(self, fleet_name, evidence=None):
+        p = host_tests.Project(self)
+        text = host_tests.FLEET_MD + '\n' + fleet(fleet_name).split('\n', 1)[1]
+        p.fleet(text)
+        world = p.github()
+        world['fleet_md'] = text
+        p.world.write_text(json.dumps(world))
+        env = {}
+        if evidence is not None:
+            path = p.dir / 'private/evidence.json'
+            path.write_text(json.dumps(evidence))
+            env['LAUNCH_FLEET_ESCALATION'] = str(path)
+        return p, env
+
+    def starts(self, p):
+        return [c['input'] for c in p.calls() if c['command'] == 'start']
+
+    def test_no_row_leaves_every_start_unchanged_and_reads_no_evidence(self):
+        # catches: a fleet without the row whose start changes, or that fails on a missing evidence file
+        p, _ = self.project('absent.md')
+        code, out, err = p.host('start', REPO, 7, 'claude', 'claude-sonnet-5-5',
+                                LAUNCH_FLEET_ESCALATION=str(p.dir / 'missing.json'))
+        self.assertEqual((code, out, err), (0, 'started #7 on local', ''))
+        self.assertEqual(self.starts(p), [{'repository': REPO, 'ticket': 7, 'skill': 'build-ticket',
+                                           'harness': 'claude', 'model': 'claude-sonnet-5-5'}])
+        self.assertEqual(p.ticket(7), [])
+
+    def test_two_failures_start_on_the_row_after_posting_the_record(self):
+        # catches: an escalation that launches without its record, or keeps the Models table's model
+        p, env = self.project('present.md', {'history': TWO})
+        self.assertEqual(p.host('start', REPO, 7, 'claude', 'claude-sonnet-5-5', **env)[:2],
+                         (0, 'started #7 on local'))
+        self.assertEqual([(i['harness'], i['model'], i.get('effort')) for i in self.starts(p)],
+                         [('codex', 'gpt-6.2-sol', 'xhigh')])
+        self.assertEqual(['\n'.join(c) for c in p.ticket(7)], [RECORD])
+
+    def test_an_unwritten_record_starts_nothing_and_a_retry_writes_it_once(self):
+        # catches: a launch after a failed record write, or a retry that loses or doubles the record
+        p, env = self.project('present.md', {'history': TWO})
+        p.fault(post='fail')
+        code, out, _ = p.host('start', REPO, 7, 'claude', 'claude-sonnet-5-5', **env)
+        self.assertEqual(code, 1)
+        self.assertTrue(out.startswith('refused: the escalation record was not written on #7'), out)
+        self.assertEqual((p.calls(), p.ticket(7), p.saved()), ([], [], None))
+        self.assertEqual(p.host('start', REPO, 7, 'claude', 'claude-sonnet-5-5', **env)[0], 0)
+        self.assertEqual(['\n'.join(c) for c in p.ticket(7)], [RECORD])
+
+    def test_an_existing_reservation_is_kept_or_updated_in_place(self):
+        # catches: a second record beside an existing reservation, or a started escalation used twice
+        p, env = self.project('present.md')
+        world = p.github()
+        old = RECORD.replace('gpt-6.2-sol', 'gpt-old')
+        world['comments']['7'] = [{'id': 4242, 'body': old, 'user': {'login': 'openwiz[bot]'},
+                                   'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-01T00:00:00Z'}]
+        p.world.write_text(json.dumps(world))
+        path = p.dir / 'private/evidence.json'
+        env = {'LAUNCH_FLEET_ESCALATION': str(path)}
+        path.write_text(json.dumps({'history': TWO, 'prior_escalation': {
+            'id': 4242, 'body': old, 'start': None, 'state': 'not_started'}}))
+        self.assertEqual(p.host('start', REPO, 7, 'claude', 'claude-sonnet-5-5', **env)[0], 0)
+        self.assertEqual([(c['id'], c['body']) for c in p.github()['comments']['7']], [(4242, RECORD)])
+        self.assertEqual(self.starts(p)[-1]['model'], 'gpt-6.2-sol')
+        p.host('stop', REPO, 7)
+        path.write_text(json.dumps({'history': TWO, 'prior_escalation': {
+            'id': 4242, 'body': RECORD, 'start': 9001, 'state': 'started'}}))
+        self.assertEqual(p.host('start', REPO, 7, 'claude', 'claude-sonnet-5-5', **env)[0], 0)
+        self.assertEqual(self.starts(p)[-1]['model'], 'claude-sonnet-5-5')
+        self.assertEqual([(c['id'], c['body']) for c in p.github()['comments']['7']], [(4242, RECORD)])
+
+    def test_a_bad_row_an_unconfirmed_reservation_or_bad_evidence_starts_nothing(self):
+        # catches: a malformed row or half-read evidence that falls back to some start
+        for name, evidence, code, said in (
+                ('two-rows.md', {'history': []}, 1, 'refused: the Escalation section'),
+                ('present.md', {'history': TWO, 'prior_escalation': {'body': RECORD, 'start': None,
+                                                                     'state': 'unconfirmed'}}, 1, 'waits (escalation)'),
+                ('present.md', {'history': [{'note': 'x'}]}, 2, '')):
+            with self.subTest(name=name, evidence=evidence):
+                p, env = self.project(name, evidence)
+                got = p.host('start', REPO, 7, 'claude', 'claude-sonnet-5-5', **env)
+                self.assertEqual(got[0], code, got)
+                self.assertTrue(got[1].startswith(said), got)
+                self.assertEqual((p.calls(), p.ticket(7), p.saved()), ([], [], None))
 
 if __name__ == '__main__':
     unittest.main()

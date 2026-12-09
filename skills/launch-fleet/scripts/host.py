@@ -76,6 +76,7 @@ def sibling(name):
 
 status, post, ops = sibling('status'), sibling('post'), sibling('ops-starts')
 fallback = sibling('fallback')
+escalate = sibling('escalate')
 SETTING = Path('docs/agents/host.md')
 FLEET_SETTINGS = Path('docs/agents/fleet.md')
 NAME = re.compile(r'[a-z0-9]+(-[a-z0-9]+)*')     # a driver's name, as driver v1's schema has it
@@ -822,7 +823,17 @@ def main(argv):
             raise Outcome(live % (n, run['host']))
         given = dict({'repository': repo, 'ticket': int(n), 'skill': skill, 'harness': argv[3], 'model': argv[4]},
                      **({'effort': effort} if effort else {}))
+        try:  # openwiz.escalation.v1 (#3790): the Escalation row's choice comes before quota fallback
+            escalated = escalate.before_start(text, n, skill, row, given)
+        except escalate.Refused as e:
+            raise Outcome(str(e))
+        except escalate.Unreadable as e:
+            raise Unreadable(str(e))
         given.update(quota_start(repo, n, skill, row, given))
+        try:
+            escalate.posted(post, repo, n, escalated)
+        except post.Stop as e:
+            raise Outcome('refused: the escalation record was not written on #%s (%s); nothing was started' % (n, e))
         if effort and 'effort' not in can(host):
             told(repo, n, host, given, False)
         if configured():

@@ -1065,11 +1065,20 @@ class ModelsTable(unittest.TestCase):
         for case, settings, args, expected in (
             ('Builder is primary', fleet, ('--built', 'gpt'), (0, [claude, gemini])),
             ('independent Reviewer refused falls back to independent Builder', self.one, ('--built', 'gemini', '--refused', 'gpt'), (0, [claude])),
+            ('independent Reviewer refused skips same-family fallback to Builder', fleet, ('--built', 'gemini', '--refused', 'codex'), (0, [claude])),
             ('substitute primary refused', fleet, ('--built', 'gpt', '--refused', 'claude'), (0, [gemini])),
             ('multi-family primaries excluded still offers independent fallback', fleet, ('--built', 'claude', '--built', 'codex'), (0, [gemini])),
         ):
             with self.subTest(case):
                 self.assertEqual(self.review_order(settings, *args), expected)
+        fb_claude = '--provider claude-code --model claude-sonnet-5-5 --reasoning-level medium'
+        fleet_fb = self.one.split('\n\n## Loop', 1)[0] + (
+            f'\n| Reviewer fall-back 1 | Claude Code | Sonnet 5.5 | Medium | `{fb_claude}` |\n'
+        )
+        self.assertEqual(
+            self.review_order(fleet_fb, '--built', 'gemini', '--refused', 'codex'),
+            (0, [fb_claude, claude]),
+        )
 
     def test_reviewer_order_uses_applicable_legacy_assignments(self):
         five = (MODELS / 'five-tables/fleet.md').read_text()
@@ -1120,8 +1129,8 @@ class ModelsTable(unittest.TestCase):
         for case, args, expected in (
             ('claude-built with codex refused admits gemini and cursor grok',
              ('--built', 'claude', '--refused', 'codex'), (0, [gemini, grok, cursor_gemini])),
-            ('gemini-built with codex refused admits independent builder and cursor grok',
-             ('--built', 'gemini', '--refused', 'codex'), (0, [claude, grok])),
+            ('gemini-built with codex refused admits explicit fallback before independent builder',
+             ('--built', 'gemini', '--refused', 'codex'), (0, [grok, claude])),
             ('gemini-built with codex and claude refused admits cursor grok',
              ('--built', 'gemini', '--refused', 'codex', '--refused', 'claude'), (0, [grok])),
             ('claude+gpt multi-family with codex refused admits gemini and cursor grok',
@@ -1130,8 +1139,8 @@ class ModelsTable(unittest.TestCase):
              ('--built', 'claude', '--built', 'gemini', '--refused', 'codex'), (0, [grok])),
             ('gemini+gpt multi-family with codex refused admits builder and cursor grok',
              ('--built', 'gemini', '--built', 'gpt', '--refused', 'codex'), (0, [claude, grok])),
-            ('grok-built with codex refused excludes cursor grok and admits claude and gemini',
-             ('--built', 'grok', '--refused', 'codex'), (0, [claude, gemini, cursor_gemini])),
+            ('grok-built with codex refused excludes cursor grok and admits fallbacks before builder',
+             ('--built', 'grok', '--refused', 'codex'), (0, [gemini, cursor_gemini, claude])),
             ('xai alias excludes cursor grok',
              ('--built', 'xai', '--refused', 'codex', '--refused', 'claude'), (0, [gemini, cursor_gemini])),
             ('refusing xai excludes cursor grok but keeps cursor gemini',
@@ -1140,9 +1149,9 @@ class ModelsTable(unittest.TestCase):
              ('--built', 'gemini', '--refused', 'codex', '--refused', 'cursor'), (0, [claude])),
             ('all independent families refused returns empty',
              ('--built', 'gemini', '--refused', 'codex', '--refused', 'claude', '--refused', 'grok'), (1, [])),
-            ('host mode emits Builder and Reviewer fall-back rows for gemini-built',
+            ('host mode emits Reviewer fall-back and Builder rows for gemini-built',
              ('--host', '--built', 'gemini', '--refused', 'codex'),
-             (0, ['claude claude-opus-5-5 Builder', 'cursor grok-4.7 Reviewer fall-back 2'])),
+             (0, ['cursor grok-4.7 Reviewer fall-back 2', 'claude claude-opus-5-5 Builder'])),
         ):
             with self.subTest(case):
                 self.assertEqual(self.review_order(fleet, *args), expected)

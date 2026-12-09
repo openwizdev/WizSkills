@@ -367,7 +367,12 @@ def _review_candidates_with_rows(models, excluded):
         assignments = [models['reviews'].get(family, {}).get('choice') for family in excluded]
         primary = assignments[0]
         return [(primary, 'Reviewer')] if primary is not None and all(choice == primary for choice in assignments) else []
-    return [(reviewer, 'Reviewer'), (models['roles']['builder']['choice'], 'Builder'), *fallbacks]
+    primaries = []
+    for primary, row in ((reviewer, 'Reviewer'), (models['roles']['builder']['choice'], 'Builder')):
+        family = _choice_family(primary)
+        if family is not None and family not in excluded:
+            primaries.append((primary, row))
+    return [primaries[0], *fallbacks, *primaries[1:]] if primaries else list(fallbacks)
 
 
 def reviewer_order_rows(models, refused=(), built=()):

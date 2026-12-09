@@ -78,7 +78,7 @@ SUITES = {
     'wayfind': [['python3', '-I', 'skills/wayfind/test/test_frontier.py']],
     'research': [['python3', '-I', 'skills/research/test/test_workers.py'],
                  ['python3', '-I', 'skills/research/test/test_snapshot_commands.py']],
-    'drivers': [['python3', '-I', 'skills/drivers/tests/test_install.py']],
+    'drivers': [['python3', '-I', '-m', 'unittest', 'discover', '-s', 'skills/drivers/tests']],
     'write-driver': [['python3', '-I', 'skills/write-driver/tests/test_write_driver.py'], ['python3', '-I', 'skills/write-driver/tests/test_eval.py']],
     'launch-fleet': [['sh', 'skills/launch-fleet/scripts/test.sh'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-events.py'],

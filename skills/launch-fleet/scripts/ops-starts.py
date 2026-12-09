@@ -68,11 +68,23 @@ def digest(value):
 
 
 FAMILY = {'claude-code': 'claude', 'codex': 'gpt', 'antigravity': 'gemini'}
+FAMILY_ALIASES = {
+    'claude': ('claude', 'claude-code'),
+    'gemini': ('gemini', 'antigravity'),
+    'gpt': ('codex', 'gpt', 'openai'),
+    'xai': ('grok', 'xai'),
+}
 REFUSAL_ALIASES = {
     'claude-code': ('claude', 'claude-code'),
     'antigravity': ('gemini', 'antigravity'),
     'codex': ('codex', 'gpt'),
 }
+MODEL_FAMILY_PATTERNS = (
+    ('claude', re.compile(r'(?:^|[-_.])(?:claude|opus|sonnet|haiku|fable)(?:$|[-_.0-9])')),
+    ('gpt', re.compile(r'(?:^|[-_.])(?:gpt|codex|sol|o1|o3|o4)(?:$|[-_.0-9])')),
+    ('gemini', re.compile(r'(?:^|[-_.])(?:gemini|neon)(?:$|[-_.0-9])')),
+    ('xai', re.compile(r'(?:^|[-_.])(?:grok|xai)(?:$|[-_.0-9])')),
+)
 REFUSED_USAGE = re.compile(r'^launch-fleet: review refused ([0-9a-f]{40}): ([A-Za-z0-9._-]+) usage limit\s*$', re.I)
 OLDER = ('Builder', 'Builder for small tickets', 'Reviewer for Claude-built', 'Reviewer for GPT-built', 'Fixer')
 MODELS_HEADER = ['Role', 'Harness', 'Model', 'Effort', '`room-cli thread spawn` flags']
@@ -318,13 +330,32 @@ def refused_families_for_commit(comments, commit):
     return tuple(out)
 
 
+def _choice_family(choice):
+    if not isinstance(choice, dict):
+        return None
+    provider = choice.get('provider')
+    direct = FAMILY.get(provider)
+    if direct is not None:
+        return direct
+    if provider != 'cursor':
+        return None
+    model = choice.get('model')
+    if not isinstance(model, str) or not model.strip():
+        return None
+    token = model.strip().lower()
+    for family, pattern in MODEL_FAMILY_PATTERNS:
+        if pattern.search(token):
+            return family
+    return None
+
+
 def _canonical_family(value):
     if not isinstance(value, str):
         raise ValueError(f'unknown builder family {value!r}')
     token = value.strip().lower()
-    for provider, aliases in REFUSAL_ALIASES.items():
+    for family, aliases in FAMILY_ALIASES.items():
         if token in aliases:
-            return FAMILY[provider]
+            return family
     raise ValueError(f'unknown builder family {value!r}')
 
 
@@ -334,15 +365,15 @@ def _review_candidates_with_rows(models, excluded):
     if not excluded:
         return [(reviewer, 'Reviewer'), *fallbacks]
     if models['read'] == 'older_tables':
-        assignments = [models['reviews'][family]['choice'] for family in excluded]
+        assignments = [models['reviews'].get(family, {}).get('choice') for family in excluded]
         primary = assignments[0]
-        return [(primary, 'Reviewer')] if all(choice == primary for choice in assignments) else []
-
+        return [(primary, 'Reviewer')] if primary is not None and all(choice == primary for choice in assignments) else []
+    primaries = []
     for primary, row in ((reviewer, 'Reviewer'), (models['roles']['builder']['choice'], 'Builder')):
-        family = FAMILY.get(primary['provider'])
+        family = _choice_family(primary)
         if family is not None and family not in excluded:
-            return [(primary, row), *fallbacks]
-    return []
+            primaries.append((primary, row))
+    return [primaries[0], *fallbacks, *primaries[1:]] if primaries else list(fallbacks)
 
 
 def reviewer_order_rows(models, refused=(), built=()):
@@ -352,10 +383,12 @@ def reviewer_order_rows(models, refused=(), built=()):
     for c, row in _review_candidates_with_rows(models, excluded):
         if c is None:
             continue
-        family = FAMILY.get(c['provider'])
+        family = _choice_family(c)
         if excluded and (family is None or family in excluded):
             continue
         aliases = set(REFUSAL_ALIASES.get(c['provider'], (c['provider'],)))
+        if family in FAMILY_ALIASES:
+            aliases.update(FAMILY_ALIASES[family])
         if not (aliases & blocked) and (not excluded or c not in seen):
             out.append((c, row))
             seen.append(c)

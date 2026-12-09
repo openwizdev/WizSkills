@@ -87,7 +87,7 @@ _spec.loader.exec_module(decider)
 
 QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { defaultBranchRef { name } pullRequest(number: $number) {
-    id state baseRefName headRefOid isMergeQueueEnabled isInMergeQueue mergeable mergeCommit { oid }
+    id state body baseRefName headRefOid isMergeQueueEnabled isInMergeQueue mergeable mergeCommit { oid }
     mergedBy { login } mergeQueueEntry { headCommit { oid } } repository { nameWithOwner }
     closingIssuesReferences(first: 50) { pageInfo { hasNextPage } nodes { number body repository { nameWithOwner } } }
     timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], last: 100) {
@@ -113,6 +113,7 @@ SHA = re.compile(r'[0-9a-f]{40}')
 TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
 SPENT = 'its claim was recorded and then its enqueue attempted, so its one re-queue is spent'
 TICKET = re.compile(r'(?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)#)?([1-9][0-9]{0,11})')
+EXPLICIT_LINK = re.compile(r'[ \t]*(?:Part of|Refs)[ \t]+([A-Za-z0-9](?:-?[A-Za-z0-9])*/[A-Za-z0-9._-]+)#([1-9][0-9]{0,11})[ \t]*')
 QUEUED = re.compile(r'launch-fleet: merge queued ([0-9a-f]{40})\b')
 RERAN = 'every required check ran again after the removal and is green'
 CLAIMED = 'launch-fleet: merge re-queue claimed '
@@ -392,16 +393,42 @@ def enqueue(p, head):
     return None if r.returncode == 0 else why
 
 
+def unfenced_lines(text):
+    opening = None
+    for line in lines_of(text):
+        if opening is None:
+            m = re.match(r' {0,3}(`{3,}|~{3,})', line)
+            if m and not (m.group(1)[0] == '`' and '`' in line[m.end():]):
+                opening = m.group(1)
+                continue
+            yield line
+            continue
+        close = re.fullmatch(r' {0,3}(`+|~+)[ \t]*', line)
+        if close and close.group(1)[0] == opening[0] and len(close.group(1)) >= len(opening):
+            opening = None
+
+
 def ticket_of(repo, number, p, ticket):
     """The (repository, number) of the closing issue TICKET names, or a refusal."""
     named, n = TICKET.fullmatch(ticket).groups()
     refs = (p or {}).get('closingIssuesReferences') or {}
     if (refs.get('pageInfo') or {}).get('hasNextPage') is not False:
         raise Stop(f'refused: the issues PR #{number} closes could not be read whole')
-    found = {(r, i['number']) for i in refs.get('nodes') or []
-             if isinstance(i, dict) and type(i.get('number')) is int
-             and isinstance(r := (i.get('repository') or {}).get('nameWithOwner'), str)}
-    match = [(r, i) for r, i in found if i == int(n) and (named is None or r.casefold() == named.casefold())]
+    found = {}
+    for i in refs.get('nodes') or []:
+        if (isinstance(i, dict) and type(i.get('number')) is int
+                and isinstance(r := (i.get('repository') or {}).get('nameWithOwner'), str)):
+            found[(r.casefold(), i['number'])] = (r, i['number'])
+    body = (p or {}).get('body')
+    if isinstance(body, str):
+        for line in unfenced_lines(body):
+            m = EXPLICIT_LINK.fullmatch(line)
+            if m and post.REPO.fullmatch(m.group(1)):
+                r, num = m.group(1), int(m.group(2))
+                key = (r.casefold(), num)
+                if key not in found:
+                    found[key] = (named if named is not None and r.casefold() == named.casefold() else r, num)
+    match = [(r, i) for r, i in found.values() if i == int(n) and (named is None or r.casefold() == named.casefold())]
     if not match:
         raise Stop(f'refused: PR #{number} does not close {ticket}')
     if len(match) > 1:

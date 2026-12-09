@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1159
+CASES=1164
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -870,6 +870,18 @@ withdraw #31: it is not due a review at $S31
 EOF
 expect 'a head not marked green is still being built' 0 check.json 'open_pr(31; 12; "#12: work in progress")' -- check < /dev/null
 expect '"green" must be a word' 0 check.json 'open_pr(31; 12; "#12: evergreen widgets")' -- check < /dev/null
+STALE_NONGREEN='open_pr(31; 12; "perf(ci): parallelize local harness tests") | pull(31; .committed = at("10:00"))'
+expect 'non-green subject with green CI >= 2h old raises look on check' 0 check.json "$STALE_NONGREEN" -- check <<EOF
+look #31: CI is green at $S31 without a green commit subject; confirm hand-back or add green to the head subject
+EOF
+expect 'non-green subject with green CI >= 2h old raises look on wake' 0 check.json "$STALE_NONGREEN" -- wake 31 <<EOF
+look #31: CI is green at $S31 without a green commit subject; confirm hand-back or add green to the head subject
+EOF
+expect 'non-green subject look is not repeated once recorded' 0 check.json "$STALE_NONGREEN | pr_say(31; 3101; \"11:55\"; \"launch-fleet: look: CI is green at \(sha(31)) without a green commit subject; confirm hand-back or add green to the head subject\")" -- check < /dev/null
+expect 'non-green subject with running CI >= 2h old still waits' 0 check.json "$STALE_NONGREEN | pull(31; running_ci)" -- check < /dev/null
+expect 'non-green subject >= 2h old still refuses review claim' 0 check.json "$STALE_NONGREEN | $LONG_CLAIM" -- claim 31 3105 <<EOF
+withdraw #31: it is not due a review at $S31
+EOF
 expect 'CI still running: wait' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks[1].status = "IN_PROGRESS" | .checks[1].conclusion = null)' -- check < /dev/null
 expect 'no CI at all: wait' 0 check.json 'pr31 | pull(31; .rollup = null)' -- check < /dev/null
 expect 'a required check missing is not green CI' 0 check.json 'pr31 | pull(31; .checks = [.checks[0]])' -- check < /dev/null

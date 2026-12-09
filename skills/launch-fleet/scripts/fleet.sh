@@ -2141,7 +2141,11 @@ def ticket_lines_now($s): . as $t
            | ($verdict != null and $verdict.verdict == "APPROVE" and $verdict.commit == $head) as $approved
            | ($verdict != null and $verdict.verdict == "CHANGES" and $verdict.commit == $head) as $changes
            | [$p.comments.nodes[] | select(.body | has_head_verdict($head)) | .databaseId] as $reported
-           | if ($handback | not) and ($approved | not) and ($changes | not) and $ci != "failed" then empty
+           | if ($handback | not) and ($approved | not) and ($changes | not) and $ci != "failed" then
+               if $ci == "green" and ($c.committedDate | type) == "string"
+                  and ((try ($W.now - ($c.committedDate | fromdateiso8601)) catch -1) >= 7200) then
+                 look($p.number; $rs; "CI is green at \($head) without a green commit subject; confirm hand-back or add green to the head subject")
+               else empty end
              elif $ci == "unreadable" then
                look($p.number; $rs; "can'"'"'t read required CI checks for \($p.repository.nameWithOwner) from docs/agents/fleet.md")
              elif $ci != "green" then

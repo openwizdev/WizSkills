@@ -2264,8 +2264,8 @@ expect "multi-repo PR: two open PRs in the same sibling repository still emit a 
 look #12: more than one open pull request: synthetic-owner/synthetic-tools#31, synthetic-owner/synthetic-tools#32
 EOF
 TOOLS32='open_pr(32; 12; "#12: tools companion, green") | pull(32; .repo = "synthetic-owner/synthetic-tools" | .files = [changed("skills/tools.md"; "modified")] | .checks = [{name: "site-check", status: "COMPLETED", conclusion: "SUCCESS", run: at("11:00")}]) | '"$TOOLS_FLEET"
-TOOLS32_OK="$TOOLS32 | pr_say(32; 3201; \"11:10\"; \"launch-fleet: review started \(sha(32)), thread thr_synrev32\") | pr_say(32; 3202; \"11:30\"; \"VERDICT: APPROVE at \(sha(32))\")"
-MERGED31='store31 | pull(31; .state = "MERGED" | .mergedAt = at("11:55") | .updatedAt = at("11:55") | .mergeCommit = sha("31ec")) | issue(12; .state = "CLOSED")'
+TOOLS32_OK="$TOOLS32 | pr_say(32; 3201; \"11:10\"; \"launch-fleet: review started \(sha(32)), thread room-rev32\") | pr_say(32; 3202; \"11:30\"; \"VERDICT: APPROVE at \(sha(32))\")"
+MERGED31='store31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub("thread thr_" + "syn12"; "thread room-12") | (.pulls[] | select(.number == 31) | .comments[].body) |= gsub("thread thr_" + "synrev31"; "thread room-rev31") | pull(31; .state = "MERGED" | .mergedAt = at("11:55") | .updatedAt = at("11:55") | .mergeCommit = sha("31ec")) | issue(12; .state = "CLOSED")'
 expect "multi-repo PR: approved sibling holds its merge while another open sibling is unreviewed (#5559 R1)" 0 check.json "store31 | $TOOLS32" -- check <<EOF
 review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
 EOF
@@ -2284,7 +2284,7 @@ expect "multi-repo PR: sibling review claim succeeds after first sibling merged 
 go synthetic-owner/synthetic-tools#32
 EOF
 expect "multi-repo PR: closed ticket archives and unblocks once its last companion PR also merges (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32_OK | pull(32; .state = \"MERGED\" | .mergedAt = at(\"11:58\") | .updatedAt = at(\"11:58\") | .mergeCommit = sha(\"32ec\"))" -- check <<EOF
-archive #12: closed; archive thr_syn12, thr_synrev31, thr_synrev32
+archive #12: closed; archive room-12, room-rev31, room-rev32
 start #13: W3: widget page (spec #10)
 EOF
 expect "multi-repo PR: closed ticket after first sibling merges still reopens sibling closed by re-test (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32 | pull(32; .state = \"CLOSED\" | .closedAt = at(\"11:20\")) | pr_say(32; 3203; \"11:20\"; \"launch-fleet: re-test starting \(sha(32))\")" -- check <<EOF

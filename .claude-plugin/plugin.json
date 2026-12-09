@@ -31,6 +31,7 @@
     "./skills/research",
     "./skills/review-ticket",
     "./skills/role-call",
+    "./skills/settings",
     "./skills/setup",
     "./skills/son-of-anton",
     "./skills/to-spec",

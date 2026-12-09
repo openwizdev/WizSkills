@@ -32,6 +32,7 @@ ROWS = {'Builder': 'builder', 'Small builder': 'small_builder', 'Fixer': 'fixer'
         'Orchestrator': 'orchestrator'}
 SKILLS = {'build-ticket': 'builder', 'review-ticket': 'reviewer', 'launch-fleet': 'orchestrator'}
 SETTLED = ('posted ', 'kept ', 'skipped: ')
+RETRIED = ('refused: another quota card write is running', 'refused: the quota card lock cannot be opened')
 
 
 class Unreadable(Exception):
@@ -196,12 +197,15 @@ def consult(plan, repo, number, role, now, write=None):
                 outcome = write(item['repo'], item['number'], item['transition'])
             except Stop as stop:
                 outcome = str(stop)
-            if not outcome.startswith(SETTLED):
+            dropped = outcome.startswith('refused: ') and not outcome.startswith(RETRIED)
+            if dropped:
+                notes.append('the quota card on #%d is dropped (%s)' % (item['number'], outcome))
+            elif not outcome.startswith(SETTLED):
                 notes.append('the quota card on #%d is not written yet (%s); the next start sends it again'
                              % (item['number'], outcome))
                 break
             mine['pending'].remove(item)
-            mine['card'] = outcome
+            mine['card'] = mine['card'] if dropped else outcome
             save_state(plan, state)
         return {'entry': entry, 'first': entry is order[0], 'transition': transition, 'notes': notes}
 

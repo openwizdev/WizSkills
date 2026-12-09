@@ -1499,6 +1499,54 @@ class ModelsTable(unittest.TestCase):
         self.assertEqual(self.api.reviewer_order(models, built=('gemini',)), [])
         self.assertEqual(self.api.reviewer_order(models, built=('claude', 'gpt')), [])
 
+    def test_reviewer_order_host_mode_and_no_model_host_refusal(self):
+        fleet = self.one.split('\n\n## Loop', 1)[0] + (
+            '\n| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | '
+            '`--provider antigravity --model gemini-4-neon --reasoning-level high` |\n'
+            '| Reviewer fall-back 2 | Antigravity | Gemini 4 Flash | Medium | '
+            '`--provider antigravity --reasoning-level medium` |\n'
+        )
+        for case, args, expected in (
+            ('claude built includes primary and modeled fallback only',
+             ('--host', '--built', 'claude'),
+             (0, ['codex gpt-6.2-sol Reviewer', 'antigravity gemini-4-neon Reviewer fall-back 1'])),
+            ('claude built with codex refused selects fallback row',
+             ('--host', '--built', 'claude', '--refused', 'codex'),
+             (0, ['antigravity gemini-4-neon Reviewer fall-back 1'])),
+            ('gpt built includes Builder primary and fallback row',
+             ('--host', '--built', 'gpt'),
+             (0, ['claude claude-opus-5-5 Builder', 'antigravity gemini-4-neon Reviewer fall-back 1'])),
+            ('gpt built with claude refused selects fallback row',
+             ('--host', '--built', 'gpt', '--refused', 'claude'),
+             (0, ['antigravity gemini-4-neon Reviewer fall-back 1'])),
+            ('all modeled independent choices refused waits',
+             ('--host', '--built', 'claude', '--refused', 'codex', '--refused', 'antigravity'),
+             (1, [])),
+            ('duplicate --host flag is refused',
+             ('--host', '--host', '--built', 'claude'),
+             (2, [])),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self.review_order(fleet, *args), expected)
+
+        no_model_reviewer = self.one.replace(
+            '| Reviewer | Codex | Sol 6.2 | Medium | `--provider codex --model gpt-6.2-sol --reasoning-level medium` |',
+            '| Reviewer | Antigravity | Gemini 4 Neon | High | `--provider antigravity --reasoning-level high` |',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            host_run, _ = run_cli(tmp, no_model_reviewer, 'host', '--repo', 'synthetic/ops', 'review_of_claude_built')
+            self.assertEqual(
+                (host_run.returncode, host_run.stdout, host_run.stderr),
+                (1, '', 'ops-starts: review_of_claude_built waits: no other-family choice\n'),
+            )
+            order_run, _ = run_cli(tmp, no_model_reviewer, 'reviewer-order', '--repo', 'synthetic/ops',
+                                   '--host', '--built', 'claude')
+            self.assertEqual(
+                (order_run.returncode, order_run.stdout, order_run.stderr),
+                (1, '', 'ops-starts: reviewer-order waits: no independent-family reviewer available\n'),
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

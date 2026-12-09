@@ -40,7 +40,7 @@ OPTIONAL_ALIAS = (str, type(None))
 SOURCES = dict(complete=bool, ticket=int, overload=str, recorded_misses=list, incumbent=dict, reviewer=dict)
 INCUMBENT = dict(assignment=str, family=str, branch=str, head=str, activity=str, worktree=str)
 REVIEWER = dict(assignment=OPTIONAL_ALIAS, family_conflicts=list, correction_rounds=dict)
-ENUMS = {'overload': ('clear', 'paused', 'unknown'), 'family': ('claude', 'gpt', 'unknown'),
+ENUMS = {'overload': ('clear', 'paused', 'unknown'), 'family': ('claude', 'gpt', 'gemini', 'unknown'),
          'activity': ('stopped', 'running', 'unknown'), 'worktree': ('clean', 'handed_off', 'dirty', 'unknown')}
 
 

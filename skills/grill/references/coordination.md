@@ -24,3 +24,8 @@ To resume, open a new branch and private PR from the parked record, restore
 `Status: **open**.` and continue from the saved frontier. Before publishing
 new requests, verify supersession of each pending request on the old PR
 using [the record helper](records.md#decision-requests).
+
+The orchestrator also brings the next grill the same day the project's board
+reports low stock. Use the [ready-stock and fed-ratio rules](../../../contracts/plan-links.v1.md)
+if counting from the tracker. The orchestrator can bring several grills for a
+large gap. Builder limits and approval gates still apply.

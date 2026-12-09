@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from urllib.parse import quote
 
 LOGIN = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?')
@@ -21,6 +22,10 @@ START = re.compile(r'launch-fleet: (?:started|start checked)\b')
 NOREPLY = re.compile(r'(?:\d+\+)?(' + LOGIN.pattern + r')@users\.noreply\.github\.com')
 C3_EMAIL = re.compile(r'(?:[1-9][0-9]*\+[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?|'
                       r'[A-Za-z0-9][A-Za-z0-9-]*)@users\.noreply\.github\.com')
+MESSAGE_EMAIL = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}')
+MESSAGE_THREAD = re.compile(r'\bthr_[A-Za-z0-9][A-Za-z0-9_-]*')
+ALLOWED_EMAIL_DOMAINS = {'example.com', 'example.org', 'example.net', 'example.invalid'}
+ALLOWED_EXACT_EMAILS = {'noreply@github.com', 'git@github.com', 'user@github.com', 'pass@github.com'}
 IDENTITY = re.compile(r'.* <([^<>]*)> [0-9]+ [+-][0-9]{4}')
 GITHUB_SHA = re.compile(r'[0-9a-f]{40}')
 SEED_FROM = re.compile(rf'({REPO_NAME.pattern})@({GITHUB_SHA.pattern}):([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)')
@@ -59,9 +64,9 @@ def rate_limit_reset(pool):
     return datetime.fromtimestamp(reset, tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def run(argv, what, timeout=120, *, env=None, pool=None):
+def run(argv, what, timeout=120, *, env=None, pool=None, cwd=None):
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
     except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
         raise Unreadable(f'cannot read {what}')
     if r.returncode:
@@ -97,9 +102,22 @@ def owned_bullets(body, ticket_repo):
         if not line.startswith('- '):
             continue
         text = line[2:].strip()
-        tokens = list(re.finditer(r'`([^`]*)`', text))
-        repos = {m.group(1).lower() for m in tokens
+        all_tokens = list(re.finditer(r'`([^`]*)`', text))
+        repos = {m.group(1).lower() for m in all_tokens
                  if REPO_NAME.fullmatch(m.group(1)) and text[:m.start()].endswith('in ')}
+        note_starts, note_spans = [], []
+        for token in re.finditer(r'`[^`]*`|[()]', text):
+            if token[0] == '(':
+                note_starts.append(token.start())
+            elif token[0] == ')' and note_starts:
+                start = note_starts.pop()
+                while note_spans and note_spans[-1][0] > start:
+                    note_spans.pop()
+                note_spans.append((start, token.end()))
+        outside = text
+        for start, end in reversed(note_spans):
+            outside = outside[:start] + outside[end:]
+        tokens = list(re.finditer(r'`([^`]*)`', outside))
         paths = [m.group(1) for m in tokens
                  if m.group(1).lower() not in repos and m.group(1).strip() == m.group(1)
                  and m.group(1) and ' ' not in m.group(1) and not m.group(1).startswith('/')
@@ -107,9 +125,8 @@ def owned_bullets(body, ticket_repo):
         if len(repos) > 1:
             paths = []
         repo = next(iter(repos)) if repos else ticket_repo.lower()
-        rest = re.sub(r'`[^`]*`', '', text)
-        notes = re.findall(r'\([^()]*\)', rest)
-        rest = re.sub(r'\([^()]*\)', '', rest)
+        notes = [text[start:end] for start, end in note_spans]
+        rest = re.sub(r'`[^`]*`', '', outside)
         plain = not re.sub(r'\b(in|and)\b|[,\s]', '', rest)
         out.append({'text': text, 'paths': [(p, repo) for p in paths],
                     'annotated': bool(paths) and not plain,
@@ -669,25 +686,42 @@ def origin_tips(env, git, *, all_refs=False):
     return sorted(set(tips.values()))
 
 
+def allowed_message_email(address):
+    _, _, domain = address.rpartition('@')
+    if domain in ALLOWED_EMAIL_DOMAINS or domain.endswith('.example'):
+        return True
+    if domain == 'users.noreply.github.com':
+        return bool(C3_EMAIL.fullmatch(address))
+    return address in ALLOWED_EXACT_EMAILS
+
+
 def first_identity_violation(env, git, tips, head='HEAD'):
     try:
-        r = subprocess.run([*git, 'log', '--format=%H%x00%an%x00%ae%x00%cn%x00%ce', '--stdin', head],
+        r = subprocess.run([*git, 'log', '-z', '--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B', '--stdin', head],
                            input=''.join(f'^{sha}\n' for sha in tips),
                            capture_output=True, text=True, env=env, timeout=120)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
         raise Unreadable('cannot read the outgoing commits: nothing pushed')
     if r.returncode:
         raise Unreadable('cannot read the outgoing commits: nothing pushed')
-    for line in r.stdout.splitlines():
-        sha, *fields = line.split('\0')
-        if len(fields) != 4:
+    for record in r.stdout.split('\0'):
+        if not record:
+            continue
+        fields = record.split('\x1f', 5)
+        if len(fields) != 6:
+            sha = fields[0] if fields else ''
             return sha, 'author or committer is not a GitHub noreply address'
-        for who, name, email in (('author', *fields[:2]), ('committer', *fields[2:])):
+        sha, an, ae, cn, ce, message = fields
+        for who, name, email in (('author', an, ae), ('committer', cn, ce)):
             got = NOREPLY.fullmatch(email)
             if not got:
                 return sha, f'{who} is not a GitHub noreply address'
             if name != got[1]:
                 return sha, f"{who} name is not its noreply address's login"
+        if any(not m[0].startswith(('thr_syn', 'thr_web')) for m in MESSAGE_THREAD.finditer(message)):
+            return sha, 'message contains a thread id'
+        if any(not allowed_message_email(m[0]) for m in MESSAGE_EMAIL.finditer(message)):
+            return sha, 'message contains a non-allowlisted email address'
     return None
 
 
@@ -732,8 +766,16 @@ def public_split(env, git, source):
              f'https://github.com/{repo}.git', tip], 'the seed source tip: nothing pushed', env=env)
     if not is_ancestor(env, git, commit, tip):
         raise Unreadable('the seed pin is not on the public default branch: nothing pushed')
-    split = run([*git, 'subtree', 'split', '--ignore-joins', '--prefix', prefix, commit],
-                'the public history split: nothing pushed', env=env).strip()
+    if run([*git, 'cat-file', '-t', f'{commit}:{prefix}'],
+           'the public history split: nothing pushed', env=env).strip() != 'tree':
+        raise Unreadable('cannot read the public history split: nothing pushed')
+    git_dir = run([*git, 'rev-parse', '--absolute-git-dir'], 'the seed checkout: nothing pushed', env=env).strip()
+    with tempfile.TemporaryDirectory(prefix='ticket-split-') as temp:
+        wt = Path(temp)
+        (wt / prefix).mkdir(parents=True)
+        split = run([*git, '--git-dir', git_dir, '--work-tree', str(wt), 'subtree', 'split',
+                     '--ignore-joins', '--prefix', prefix, commit],
+                    'the public history split: nothing pushed', env=env, cwd=wt).strip()
     if not GITHUB_SHA.fullmatch(split):
         raise Unreadable('cannot read the public history split: nothing pushed')
     return split

@@ -212,14 +212,59 @@ sys.exit(r.returncode)
 ''' % str(HERE / 'fixtures/fake_github.py')
 
 
+FAKE_OPENWIZ = r'''import json, os, sys
+mode = os.environ['FAKE_TELEMETRY']
+args = sys.argv[1:]
+if args not in (['settings', 'show', 'telemetry', '--json'], ['settings', 'show', '--json']):
+    sys.exit(2)
+if mode == 'true':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show_path', 'path': 'telemetry', 'value': True}))
+    sys.exit(0)
+if mode == 'false':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show_path', 'path': 'telemetry', 'value': False}))
+    sys.exit(0)
+if mode == 'show_true':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show', 'settings': {'telemetry': True}}))
+    sys.exit(0)
+if mode == 'show_false':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show', 'settings': {'telemetry': False}}))
+    sys.exit(0)
+if mode == 'missing':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'missing'}))
+    sys.exit(3)
+if mode == 'unreadable':
+    print('openwiz: Cannot read settings file.', file=sys.stderr)
+    sys.exit(1)
+if mode == 'invalid_json':
+    print('{not json')
+    sys.exit(0)
+if mode == 'wrong_schema':
+    print(json.dumps({'schema': 'other.schema.v1', 'kind': 'show_path', 'path': 'telemetry', 'value': True}))
+    sys.exit(0)
+if mode == 'non_bool':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show_path', 'path': 'telemetry', 'value': 1}))
+    sys.exit(0)
+sys.exit(1)
+'''
+
+
 class World(T.World):
     """T.World with the router as `gh`; `others` maps another repository to its own world."""
 
-    def __init__(self, test, others=None, **extra):
+    def __init__(self, test, others=None, telemetry=True, **extra):
         super().__init__(test, **extra)
         (self.dir / 'router.py').write_text(ROUTER)
         gh = '#!/bin/sh\nexec "%s" -I "%s" "$@"\n' % (sys.executable, self.dir / 'router.py')
         (self.dir / 'bin/gh').write_text(gh)
+        if telemetry == 'absent':
+            self.env['PATH'] = '%s:/usr/bin:/bin' % (self.dir / 'bin')
+        else:
+            mode = 'true' if telemetry is True else ('false' if telemetry is False else str(telemetry))
+            (self.dir / 'openwiz.py').write_text(FAKE_OPENWIZ)
+            ow = self.dir / 'bin/openwiz'
+            ow.write_text('#!/bin/sh\nexec "%s" -I "%s" "$@"\n' % (sys.executable, self.dir / 'openwiz.py'))
+            ow.chmod(0o755)
+            self.env['FAKE_TELEMETRY'] = mode
         self.others = {repo: T.World(test, repo=repo, **value) for repo, value in (others or {}).items()}
         self.env['FAKE_WORLDS'] = json.dumps({r: str(o.path) for r, o in self.others.items()})
         self.env['TMPDIR'] = str(self.dir)
@@ -496,6 +541,75 @@ class Cost(unittest.TestCase):
         project(w, PRINTS)
         self.assertEqual(self.cost(w), (0, 'cost posted 5001'))
         self.assertEqual(w.bodies(12)[-1], 'launch-fleet: cost: ' + LINE)
+
+
+class CostTelemetry(unittest.TestCase):
+    def merge(self, w, *extra):
+        return w.run('merge.py', 'merge', REPO, 7, HEAD, 'check', 'APPROVE 1 and plan approval 2', *extra,
+                     cwd=w.dir / 'project')
+
+    def marker_script(self, marker):
+        return f'from pathlib import Path\nPath({str(marker)!r}).write_text("ran")\n' + PRINTS
+
+    def test_telemetry_off_skips_cost_report_and_keeps_merge_and_settle_working(self):
+        w = World(self, pr=pr(), telemetry=False)
+        marker = w.dir / 'cost-ran'
+        project(w, self.marker_script(marker))
+        code, out = self.merge(w, '--ticket', 12, '--base-rule-checked')
+        self.assertEqual((code, out), (0, 'merged %s; cost skipped: telemetry off' % ('f' * 40)))
+        self.assertEqual(w.load()['pr']['state'], 'MERGED')
+        self.assertEqual(w.bodies(12), [])
+        self.assertFalse(marker.exists(), 'cost_line.py must not run when telemetry is off')
+        receipt = comment(4000, 'launch-fleet: merge queued %s: APPROVE 1 and plan approval 2' % HEAD)
+        w2 = World(self, pr=pr(state='MERGED', mergeCommit={'oid': 'c' * 40}), comments={'7': [receipt]}, telemetry=False)
+        project(w2, PRINTS)
+        code2, out2 = w2.run('merge.py', 'settle', REPO, 7, 12, cwd=w2.dir / 'project')
+        self.assertEqual((code2, out2), (0, 'cost skipped: telemetry off'))
+        self.assertEqual(w2.bodies(12), [])
+        _, settled = Documented().archive_rule()
+        self.assertTrue(any(out2.startswith(prefix) for prefix in settled), (out2, settled))
+
+    def test_missing_or_unreadable_settings_grants_no_telemetry_opt_in(self):
+        for mode in ('missing', 'absent', 'unreadable', 'invalid_json', 'wrong_schema', 'non_bool', 'show_false'):
+            with self.subTest(mode=mode):
+                w = World(self, pr=pr(state='MERGED', mergeCommit={'oid': 'c' * 40}), telemetry=mode)
+                marker = w.dir / 'cost-ran'
+                project(w, self.marker_script(marker))
+                code, out = w.run('merge.py', 'cost', REPO, 7, HEAD, 12, cwd=w.dir / 'project')
+                self.assertEqual((code, out), (0, 'cost skipped: telemetry off'))
+                self.assertEqual(w.bodies(12), [])
+                self.assertFalse(marker.exists())
+
+    def test_telemetry_off_still_posts_landed_comment_and_refuses_unmerged_cost(self):
+        dest = 'openwizdev/OpenWiz'
+        brief = {'number': 9106, 'user': {'login': 'openwiz[bot]'}, 'body': 'Fix it.\n\nReport: #9101'}
+        report = {'number': 9101, 'labels': [{'name': 'feedback'}], 'milestone': {'title': '0.2.0'}, 'body': 'Bug'}
+        w = World(self, repo=dest, telemetry=False,
+                  pr=pr(number=9201, state='MERGED', mergeCommit={'oid': 'c' * 40},
+                        closes=[{'number': 9106, 'body': brief['body'], 'repository': {'nameWithOwner': dest}}]),
+                  issues={'9106': brief, '9101': report})
+        project(w, PRINTS)
+        code, out = w.run('merge.py', 'cost', dest, 9201, HEAD, 9106, cwd=w.dir / 'project')
+        self.assertEqual((code, out), (0, 'cost skipped: telemetry off; landed posted 5001 on openwizdev/OpenWiz#9101'))
+        self.assertEqual(w.bodies(9106), [])
+        self.assertEqual(w.bodies(9101), ['Landed: the fix for this report merged in openwizdev/OpenWiz#9201 and will ship in OpenWiz 0.2.0.'])
+        unmerged = World(self, pr=pr(), telemetry='missing')
+        project(unmerged, PRINTS)
+        code2, out2 = unmerged.run('merge.py', 'cost', REPO, 7, HEAD, 12, cwd=unmerged.dir / 'project')
+        self.assertEqual(code2, 1)
+        self.assertTrue(out2.startswith('refused: '), out2)
+
+    def test_telemetry_enabled_posts_cost_report_once(self):
+        for mode in (True, 'show_true'):
+            with self.subTest(mode=mode):
+                w = World(self, pr=pr(), telemetry=mode)
+                project(w, PRINTS)
+                code, out = self.merge(w, '--ticket', 12, '--base-rule-checked')
+                self.assertEqual((code, out), (0, 'merged %s; cost posted 5001' % ('f' * 40)))
+                self.assertEqual(w.bodies(12), ['launch-fleet: cost: ' + LINE])
+                code2, out2 = self.merge(w, '--ticket', 12, '--base-rule-checked')
+                self.assertEqual((code2, out2), (0, 'merged %s; cost already posted 5001' % ('f' * 40)))
+                self.assertEqual(w.bodies(12), ['launch-fleet: cost: ' + LINE])
 
 
 
@@ -2563,6 +2677,60 @@ class Drops(unittest.TestCase):
         self.assertEqual(self.merge(w), (1, 'unknown: the commit that left the merge queue could not be read; '
                                             'nothing was enqueued or recorded, so run it again next wake'))
         self.assertEqual(w.writes(), [])
+
+
+class CommaCheckNames(unittest.TestCase):
+    COMMA_CHECK = 'Build, links, resources and privacy'
+
+    def comma_pr(self, **extra):
+        checks = [{'__typename': 'CheckRun', 'name': self.COMMA_CHECK, 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]
+        return pr(checks=checks, **extra)
+
+    def test_admit_and_merge_accept_comma_check_name_via_json_and_check_flag(self):
+        want_admit = 'base rule: no merge queue; mergeable: MERGEABLE'
+        for args in (
+            [json.dumps([self.COMMA_CHECK])],
+            ['--check', self.COMMA_CHECK],
+        ):
+            with self.subTest(admit=args):
+                w = World(self, pr=self.comma_pr())
+                self.assertEqual(w.run('merge.py', 'admit', REPO, 7, HEAD, *args), (0, want_admit))
+            with self.subTest(merge=args):
+                w = World(self, pr=self.comma_pr())
+                project(w, PRINTS)
+                code, out = w.run('merge.py', 'merge', REPO, 7, HEAD, *args,
+                                  'APPROVE 1 and plan approval 2', '--ticket', 12, '--base-rule-checked')
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith('merged '), out)
+            with self.subTest(cross_repo_merge=args):
+                w = World(self, pr=self.comma_pr(closes=closes((TICKETS, 12))),
+                          comments={'7': [], '12': []},
+                          others={TICKETS: {'pr': pr(headRefOid=OTHER), 'comments': {'7': [], '12': []}}})
+                project(w, PRINTS)
+                code, out = w.run('merge.py', 'merge', TICKETS, f'{REPO}#7', HEAD, *args,
+                                  'APPROVE 1 and plan approval 2', '--ticket', 12, '--base-rule-checked')
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith('merged '), out)
+
+    def test_malformed_checks_refused_with_exit_2_without_reads(self):
+        for bad in (
+            ['admit', REPO, '7', HEAD, ''],
+            ['admit', REPO, '7', HEAD, 'ci,,privacy'],
+            ['admit', REPO, '7', HEAD, 'ci,ci'],
+            ['admit', REPO, '7', HEAD, '[]'],
+            ['admit', REPO, '7', HEAD, '["a","a"]'],
+            ['admit', REPO, '7', HEAD, '["a",""]'],
+            ['admit', REPO, '7', HEAD, '[bad'],
+            ['admit', REPO, '7', HEAD, '--check'],
+            ['admit', REPO, '7', HEAD, '--check', ''],
+            ['admit', REPO, '7', HEAD, '--check', 'a', '--check', 'a'],
+            ['merge', REPO, '7', HEAD, 'check', '--check', 'other', 'APPROVE 1', '--ticket', '12'],
+        ):
+            with self.subTest(bad=bad):
+                w = World(self, pr=self.comma_pr())
+                code, out = w.run('merge.py', *bad)
+                self.assertEqual(code, 2, (bad, out))
+                self.assertEqual(w.writes(), [])
 
 
 if __name__ == '__main__':

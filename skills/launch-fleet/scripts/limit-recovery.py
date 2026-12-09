@@ -65,7 +65,7 @@ def _read(miss, facts):
     _shape(facts, FACTS, 'facts')
     if miss['stage'] not in STAGES or any(facts[k] not in v for k, v in ENUMS.items()):
         raise ValueError('unknown stage or fact value')
-    if facts['family'] not in (None, 'claude', 'gpt') or re.fullmatch(SHA, facts['head']) is None:
+    if facts['family'] not in (None, 'claude', 'gpt', 'gemini') or re.fullmatch(SHA, facts['head']) is None:
         raise ValueError('malformed facts')
     if (not all(type(item) is str for item in facts['labels'] + miss['gaps'] + miss['support'])
             or not all(type(t) is int for t in miss['tickets'])):

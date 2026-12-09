@@ -129,6 +129,19 @@ def plan(data, command="plan"):
     return run.returncode, out, run.stdout + run.stderr
 
 
+def verification_case(**change):
+    brief = {
+        "number": 9200, "author": "synthetic-owner", "body": BRIEF_BODY, "labels": ["ready-for-agent"],
+        "milestone": "9.4.2", "comments": [{"author": "synthetic-owner", "body": APPROVAL}],
+        "last_edited_at": "2026-11-01T09:00:00Z",
+        "ready_labelled": [{"at": "2026-11-01T08:00:00Z", "by": "synthetic-user"},
+                           {"at": "2026-11-01T09:00:01Z", "by": "Synthetic-Owner"}],
+    }
+    brief.update(change)
+    return {"report": 9101, "version": "9.4.2", "record_authors": ["openwiz[bot]", "Synthetic-Owner"],
+            "brief": brief}
+
+
 class FeedbackPath(unittest.TestCase):
     def assert_held(self, data, code):
         rc, out, text = plan(data)
@@ -280,21 +293,13 @@ class FeedbackPath(unittest.TestCase):
         self.assertEqual(admit(brief["title"], brief["body"], []), "", "a brief alone must not start")
 
     def test_verify_admits_only_a_complete_brief(self):
-        def brief(**change):
-            b = {"number": 9200, "author": "synthetic-owner", "body": BRIEF_BODY, "labels": ["ready-for-agent"],
-                 "milestone": "9.4.2", "comments": [{"author": "synthetic-owner", "body": APPROVAL}],
-                 "last_edited_at": "2026-11-01T09:00:00Z",
-                 "ready_labelled": [{"at": "2026-11-01T08:00:00Z", "by": "synthetic-user"},
-                                    {"at": "2026-11-01T09:00:01Z", "by": "Synthetic-Owner"}]}
-            b.update(change)
-            return {"report": 9101, "version": "9.4.2", "record_authors": ["openwiz[bot]", "Synthetic-Owner"],
-                    "brief": b}
-        rc, out, text = plan(brief(), "verify")
+        rc, out, text = plan(verification_case(), "verify")
         self.assertEqual((rc, out), (0, {"verified": 9200, "report": 9101}), text)
-        rc, out, text = plan(brief(last_edited_at=None), "verify")
+        rc, out, text = plan(verification_case(last_edited_at=None), "verify")
         self.assertEqual((rc, out), (0, {"verified": 9200, "report": 9101}), text)
-        rc, out, text = plan(brief(ready_labelled=[{"at": "2026-11-01T09:00:01Z", "by": "synthetic-user"},
-                                                   {"at": "2026-11-01T09:00:01Z", "by": "synthetic-owner"}]), "verify")
+        tied_events = [{"at": "2026-11-01T09:00:01Z", "by": "synthetic-user"},
+                       {"at": "2026-11-01T09:00:01Z", "by": "synthetic-owner"}]
+        rc, out, text = plan(verification_case(ready_labelled=tied_events), "verify")
         self.assertEqual((rc, out), (0, {"verified": 9200, "report": 9101}), text)
         for change, why in [
             ({"comments": []}, "approval"),
@@ -316,9 +321,40 @@ class FeedbackPath(unittest.TestCase):
                                  {"at": "2026-11-01T09:00:01Z", "by": "synthetic-user"}]}, "added by a record author"),
         ]:
             with self.subTest(change=str(change)[:60]):
-                rc, _, text = plan(brief(**change), "verify")
+                rc, _, text = plan(verification_case(**change), "verify")
                 self.assertEqual(rc, 1, text)
                 self.assertIn(why, text.strip().splitlines()[-1])
+
+    def test_verify_requires_a_blank_line_before_the_customer_release_line(self):
+        release = "Open until release: openwizdev/OpenWiz#9101"
+        for separator, expected in (("\n\n", 0), ("\n", 1)):
+            with self.subTest(separator=repr(separator)):
+                body = BRIEF_BODY.replace("\nCloses openwizdev/OpenWiz#9101", separator + release)
+                data = dict(verification_case(body=body), report_label="from-a-user")
+                rc, out, text = plan(data, "verify")
+                self.assertEqual(rc, expected, text)
+                if expected == 0:
+                    self.assertEqual(out, {"verified": 9200, "report": 9101})
+                else:
+                    self.assertIn("single non-closing release line", text)
+
+    def test_plan_refuses_release_line_in_ordinary_drafts(self):
+        words = WORDS + "\n\nOpen until release: openwizdev/OpenWiz#9101"
+        for route, rep in (("feedback label", report(body="Export makes no file.", labels=["feedback"])),
+                           ("marker only", report())):
+            with self.subTest(route=route):
+                self.assert_refused(case(rep, brief_body=words), "release line")
+
+    def test_verify_refuses_release_line_even_with_both_ordinary_closing_lines(self):
+        body = "Open until release: openwizdev/OpenWiz#9101\n\n" + BRIEF_BODY
+        for label in (None, "feedback"):
+            with self.subTest(label=label):
+                data = verification_case(body=body)
+                if label is not None:
+                    data["report_label"] = label
+                rc, _, text = plan(data, "verify")
+                self.assertEqual(rc, 1, text)
+                self.assertIn("release line", text)
 
     def test_only_an_untriaged_report_is_triaged(self):
         for rep, why in [
@@ -554,7 +590,7 @@ def documented(skill, outcome):
     return re.findall(r"`(gh [^`]+)`", bullet)
 
 
-def workflow(data, skill=None):
+def workflow(data, skill=None, retry_partial=False):
     import os
     import tempfile
     skill = skill if skill is not None else (ROOT / "skills/triage/SKILL.md").read_text()
@@ -570,6 +606,12 @@ def workflow(data, skill=None):
             "number": rep["number"], "author": {"login": rep["author"]}, "title": rep["title"],
             "body": rep["body"], "milestone": None, "labels": [{"name": n} for n in rep["labels"]],
             "comments": [], "lastEditedAt": None, "events": []}}))
+        saved = json.loads(world.read_text())
+        other = dict(saved[str(rep["number"])], number=9199, comments=[
+            {"author": {"login": "synthetic-user"}, "body": "Existing note."}])
+        if retry_partial:
+            saved["9199"] = other
+            world.write_text(json.dumps(saved))
         env = dict(os.environ, FAKE_GH_WORLD=str(world), FAKE_GH_LOG=str(log))
 
         def gh(*args):
@@ -598,13 +640,30 @@ def workflow(data, skill=None):
             if argv[:2] == ["issue", "view"]:
                 read = json.loads(stdout)
             if argv[:2] == ["api", "graphql"]:
-                rc, _, text = plan(json.dumps({
+                verification = {
                     "report": rep["number"], "version": out["brief"]["milestone"],
+                    "report_label": out["report_labels"][0],
                     "record_authors": ["synthetic-owner"], "brief": {
                         "number": read["number"], "author": read["author"]["login"], "body": read["body"],
                         "labels": [l["name"] for l in read["labels"]], "milestone": read["milestone"]["title"],
                         "comments": [{"author": c["author"]["login"], "body": c["body"]}
-                                     for c in read["comments"]], **json.loads(stdout)}}), "verify")
+                                     for c in read["comments"]], **json.loads(stdout)}}
+                if retry_partial:
+                    before = json.loads(world.read_text())
+                    assert before[str(rep["number"])] == saved[str(rep["number"])]
+                    partial = dict(verification["brief"])
+                    del partial["body"]
+                    rc, _, text = plan(dict(verification, brief=partial), "verify")
+                    assert rc == 2 and "brief holds exactly" in text, text
+                    for alias in ("Fixes: #", "Resolves openwizdev/OpenWiz#", "Closes https://github.com/openwizdev/OpenWiz/issues/"):
+                        unsafe = dict(verification["brief"], body=f"{alias}{rep['number']}\n" + read["body"])
+                        rc, _, text = plan(dict(verification, brief=unsafe), "verify")
+                        assert rc == 1 and "single non-closing" in text, text
+                    assert json.loads(world.read_text()) == before
+                    reread = gh("issue", "view", values["<brief>"], "--repo", "openwizdev/OpenWiz",
+                                "--json", "number,author,body,labels,milestone,comments")
+                    assert json.loads(reread) == read
+                rc, _, text = plan(verification, "verify")
                 if rc != 0:
                     raise AssertionError(text)
         edit = ["issue", "edit", str(rep["number"]), "--repo", "openwizdev/OpenWiz"]
@@ -619,7 +678,10 @@ def workflow(data, skill=None):
         for body in out["report_comments"]:
             gh("issue", "comment", str(rep["number"]), "--repo", "openwizdev/OpenWiz", "--body", body)
         calls = [json.loads(line) for line in log.read_text().splitlines()]
-        return out, calls, json.loads(world.read_text())
+        final = json.loads(world.read_text())
+        if retry_partial:
+            assert final["9199"] == other
+        return out, calls, final
 
 
 def writes(calls):
@@ -634,6 +696,73 @@ ASKS_FOR_A_REPLY = {"author": "synthetic-user", "body": "Please reply here when 
 
 
 class FeedbackWrites(unittest.TestCase):
+    def test_customer_reports_follow_the_contract_through_triage(self):
+        for name in ("triage-from-a-user-to-a-fleet", "triage-from-a-user-held"):
+            with self.subTest(fixture=name):
+                fixture = json.loads((Path(__file__).parent / "fixtures" / (name + ".json")).read_text())
+                inputs, expected = fixture["input"], fixture["expect"]
+                brief = expected["brief"]
+                data = case(inputs["report"], inputs["criteria"], expected["report_milestone"],
+                            brief["body"].split("\n\n")[0] if brief else WORDS)
+                data["record_authors"] = inputs["record_authors"]
+                if brief:
+                    data["brief"]["title"] = brief["title"]
+                out, calls, issues = workflow(data, retry_partial=brief is not None)
+                rep = inputs["report"]
+                saved = issues[str(rep["number"])]
+                for key in ("outcome", "report_labels", "report_milestone", "report_comments"):
+                    self.assertEqual(out[key], expected[key])
+                self.assertEqual(saved["body"], rep["body"])
+                self.assertEqual(saved["labels"], [{"name": label} for label in expected["report_labels"]])
+                self.assertEqual(saved["milestone"], {"title": expected["report_milestone"]} if brief else None)
+                self.assertEqual(report_comments(calls, rep["number"]), [])
+                if brief:
+                    body = issues["9201"]["body"]
+                    _, gap, release_tail = brief["body"].partition("\n\n")
+                    self.assertTrue(body.endswith(gap + release_tail))
+                    self.assertEqual([line for line in body.splitlines() if line.startswith("Closes ")],
+                                     ["Closes openwizdev/OpenWiz#<this brief>"])
+                    self.assertEqual(admit(brief["title"], body, [out["brief"]["approval"]]),
+                                     f"start #70: {brief['title']} (approved on its own)\n")
+                    self.assertEqual([c[:3] for c in writes(calls)], [
+                        ["issue", "create", "--repo"], ["issue", "comment", "9201"],
+                        ["issue", "edit", "9201"], ["issue", "edit", str(rep["number"])]])
+                else:
+                    self.assertIsNone(out["brief"])
+                    self.assertEqual([c[:3] for c in writes(calls)], [["issue", "edit", str(rep["number"])]])
+
+    def test_customer_report_admission_requires_a_record_author(self):
+        for name in ("from-a-user-report", "from-a-user-forged"):
+            with self.subTest(fixture=name):
+                fixture = json.loads((Path(__file__).parent / "fixtures" / (name + ".json")).read_text())
+                inputs = fixture["input"]
+                data = case(inputs["issue"], dict(ALL_CLEAR, small=False))
+                data["record_authors"] = inputs["record_authors"]
+                rc, out, message = plan(data)
+                self.assertEqual(rc, 0 if fixture["expect"]["is_report"] else 1, message)
+                if out:
+                    self.assertEqual(out["report_labels"], ["from-a-user", "needs-triage"])
+
+    def test_customer_label_precedence_and_unreadable_authorship(self):
+        for labels, author, authors, expected in (
+                (["feedback", "from-a-user"], "SYNTHETIC-OWNER", ["synthetic-owner"], "from-a-user"),
+                (["feedback", "from-a-user"], "synthetic-user", ["synthetic-owner"], "feedback"),
+                (["from-a-user-extra"], "synthetic-owner", ["synthetic-owner"], 1),
+                (["feedback", "from-a-user"], "", ["synthetic-owner"], 2),
+                (["feedback", "from-a-user"], "synthetic-owner", None, 2)):
+            with self.subTest(labels=labels, author=author, authors=authors):
+                rep = dict(report(labels=labels, body="Export makes no file."), author=author)
+                data = case(rep)
+                if authors is not None:
+                    data["record_authors"] = authors
+                rc, out, message = plan(data)
+                if isinstance(expected, str):
+                    self.assertEqual(rc, 0, message)
+                    self.assertEqual(out["report_labels"], [expected])
+                else:
+                    self.assertEqual(rc, expected, message)
+                    self.assertIsNone(out)
+
     def test_fleet_run_comments_only_on_the_brief(self):
         out, calls, issues = workflow(case())
         self.assertEqual(out["outcome"], "fleet")

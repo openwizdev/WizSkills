@@ -189,7 +189,11 @@ if parts[0:2] == ["search", "issues"]:
     items = [i for i in w["issues"].get(target, []) if not phrase or phrase in (i.get("title") or "")]
     done({"total_count": len(items), "incomplete_results": False, "items": items})
 if len(parts) == 3:
-    done({"full_name": repo, "default_branch": "main"})
+    meta = w.get("repo_metadata", {}).get(
+        repo, {"full_name": repo, "default_branch": "main", "private": False, "visibility": "public"})
+    if meta == "missing":
+        done(None, 1)
+    done(meta)
 if parts[3] == "pulls":
     if w.get("pull_sequence"):
         done(w["pull_sequence"].pop(0))
@@ -219,6 +223,8 @@ if parts[3] == "compare":
     found = w["compare"].get(parts[4])
     done({"files": [{"filename": f} for f in found]}) if found is not None else done(None, 1)
 if parts[3] == "issues" and len(parts) == 6:
+    if w.get("fail_pr_comments"):
+        done([w["comments"].get(repo + "#" + parts[4], [])], 1)
     w.update(w.pop("after_comments", {}))
     done([w["comments"].get(repo + "#" + parts[4], [])])
 if parts[3] == "issues" and len(parts) == 5:
@@ -1236,6 +1242,106 @@ class Review(unittest.TestCase):
                 calls = self.state()["calls"]
                 self.assertTrue(any("--paginate" in c and f"repos/{PRODUCT}/issues?" in " ".join(c) for c in calls), calls)
 
+    def test_follow_up_refuses_non_public_cross_repo_pr_on_public_or_internal_ticket(self):
+        private_repo = "example/other-private"
+        pub = {"full_name": PRODUCT, "default_branch": "main", "private": False, "visibility": "public"}
+        internal = {"full_name": PRODUCT, "default_branch": "main", "private": True, "visibility": "internal"}
+        pr_priv = {"full_name": private_repo, "default_branch": "main", "private": True, "visibility": "private"}
+        pr_internal = {"full_name": private_repo, "default_branch": "main", "private": True, "visibility": "internal"}
+        cases = (
+            ("polish owner/repo#N on public", pub, pr_priv, f"{private_repo}#94", (),
+             "pr links a private repository on a public ticket"),
+            ("polish url on public", pub, pr_priv, f"https://github.com/{private_repo}/pull/94", (),
+             "pr links a private repository on a public ticket"),
+            ("logged on public", pub, pr_priv, f"{private_repo}#94",
+             ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost"),
+             "pr links a private repository on a public ticket"),
+            ("internal pr on public", pub, pr_internal, f"{private_repo}#94", (),
+             "pr links a non-public repository on a public or internal ticket"),
+            ("private pr on internal", internal, pr_priv, f"{private_repo}#94", (),
+             "pr links a non-public repository on a public or internal ticket"),
+            ("internal pr on internal", internal, pr_internal, f"{private_repo}#94", (),
+             "pr links a non-public repository on a public or internal ticket"),
+        )
+        for name, ticket_meta, pr_meta, pr_ref, extra, expected in cases:
+            with self.subTest(name):
+                self.world({"repo_metadata": {PRODUCT: ticket_meta, private_repo: pr_meta}})
+                finding = self.file("finding.md", "`src/cli.rs:30` (Sweep) Help wording. Fix: say export.")
+                out = self.run_helper("follow-up", "--repo", PRODUCT, "--ticket", "41", "--spec", "38",
+                                      "--pr", pr_ref, "--head", OLD, "--id", "R2",
+                                      "--title", "Help says zip archive file", "--finding", finding, *extra)
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn(expected, out.stderr)
+                self.assertNotIn(private_repo, out.stdout + out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
+                self.assertFalse(any("search/issues" in " ".join(c) or f"repos/{PRODUCT}/issues" in " ".join(c)
+                                     for c in self.state()["calls"]))
+
+    def test_follow_up_stops_when_cross_repo_visibility_cannot_be_verified(self):
+        other_repo = "example/other-unknown"
+        pub = {"full_name": PRODUCT, "default_branch": "main", "private": False, "visibility": "public"}
+        other_pub = {"full_name": other_repo, "default_branch": "main", "private": False, "visibility": "public"}
+        cases = (
+            ("pr repo missing", pub, "missing"),
+            ("pr repo empty response", pub, None),
+            ("pr repo lacks visibility", pub, {"full_name": other_repo, "default_branch": "main"}),
+            ("pr repo contradictory visibility", pub,
+             {"full_name": other_repo, "default_branch": "main", "private": True, "visibility": "public"}),
+            ("ticket repo missing", "missing", other_pub),
+            ("ticket repo empty response", None, other_pub),
+            ("ticket repo lacks visibility", {"full_name": PRODUCT, "default_branch": "main"}, other_pub),
+            ("ticket repo contradictory visibility",
+             {"full_name": PRODUCT, "default_branch": "main", "private": False, "visibility": "private"}, other_pub),
+        )
+        for name, ticket_meta, pr_meta in cases:
+            with self.subTest(name):
+                self.world({"repo_metadata": {PRODUCT: ticket_meta, other_repo: pr_meta}})
+                finding = self.file("finding.md", "`src/cli.rs:30` (Sweep) Help wording. Fix: say export.")
+                out = self.run_helper("follow-up", "--repo", PRODUCT, "--ticket", "41", "--spec", "38",
+                                      "--pr", f"{other_repo}#94", "--head", OLD, "--id", "R2",
+                                      "--title", "Help says zip archive file", "--finding", finding)
+                world = self.state()
+                self.assertEqual(world["writes"], 0)
+                self.assertFalse(any("search/issues" in " ".join(c) or f"repos/{PRODUCT}/issues" in " ".join(c)
+                                     for c in world["calls"]))
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertEqual(out.stdout.strip(), "pr: repository visibility could not be verified")
+                self.assertEqual(out.stderr, "")
+
+    def test_follow_up_allows_public_private_and_same_repo_visibility_pairs(self):
+        other_repo = "example/other-allowed"
+        pub = {"full_name": PRODUCT, "default_branch": "main", "private": False, "visibility": "public"}
+        priv = {"full_name": PRODUCT, "default_branch": "main", "private": True, "visibility": "private"}
+        other_pub = {"full_name": other_repo, "default_branch": "main", "private": False, "visibility": "public"}
+        other_priv = {"full_name": other_repo, "default_branch": "main", "private": True, "visibility": "private"}
+        cases = (
+            ("public ticket with public pr url", pub, other_pub, f"https://github.com/{other_repo}/pull/7"),
+            ("private ticket with private pr", priv, other_priv, f"{other_repo}#94"),
+            ("same repo bare number", {"full_name": PRODUCT, "default_branch": "main"}, "missing", "#7"),
+            ("same repo case-insensitive", {"full_name": PRODUCT, "default_branch": "main"}, "missing", f"{PRODUCT.upper()}#7"),
+        )
+        for name, ticket_meta, pr_meta, pr_ref in cases:
+            with self.subTest(name):
+                self.world({"repo_metadata": {PRODUCT: ticket_meta, other_repo: pr_meta}})
+                finding = self.file("finding.md", "`src/cli.rs:30` (Sweep) Help wording. Fix: say export.")
+                out = self.run_helper("follow-up", "--repo", PRODUCT, "--ticket", "41", "--spec", "38",
+                                      "--pr", pr_ref, "--head", OLD, "--id", "R2",
+                                      "--title", "Help says zip archive file", "--finding", finding)
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+                self.assertEqual(self.state()["writes"], 1)
+
+    def test_follow_up_refuses_malformed_pr_reference(self):
+        for bad in ("example/other-private", "http://github.com/example/other-private/pull/94", "not-a-pr"):
+            with self.subTest(bad=bad):
+                self.world({})
+                finding = self.file("finding.md", "`src/cli.rs:30` (Sweep) Help wording. Fix: say export.")
+                out = self.run_helper("follow-up", "--repo", PRODUCT, "--ticket", "41", "--spec", "38",
+                                      "--pr", bad, "--head", OLD, "--id", "R2",
+                                      "--title", "Help says zip archive file", "--finding", finding)
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn("pr must be #N, OWNER/NAME#N or a GitHub pull request URL", out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
+
     def test_follow_up_label_must_be_unique(self):
         for name, labels in {"none": LABELS.replace("| `needs-triage` | `triage: new` | Sort it |\n", ""),
                              "two": LABELS + "| `needs-triage` | `new` | Again |\n"}.items():
@@ -1548,6 +1654,83 @@ class Review(unittest.TestCase):
                 self.assertEqual(out.returncode, 1, out.stdout)
                 self.assertTrue(out.stdout.startswith("stop: "), out.stdout)
                 self.assertEqual(self.state()["writes"], 0)
+
+    def test_existing_short_or_bottom_verdict_blocks_duplicate_review_at_same_head(self):
+        blocked = {
+            "bottom-line 7-char approve": f"## Review #7 at {OLD[:7]}\n\nLooks good.\n\nVERDICT: APPROVE at {OLD[:7]}\n",
+            "bottom-line 40-char changes": f"Review #7 at {OLD[:7]}\n\nVERDICT: CHANGES at {OLD}\n",
+            "first-line 7-char approve": f"VERDICT: APPROVE at {OLD[:7]}\n\nLooks good.\n",
+            "bold backticked verdict": f"Summary\n\n**VERDICT: APPROVE at `{OLD[:7]}`**\n",
+        }
+        for name, comment in blocked.items():
+            with self.subTest(blocked=name):
+                self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}}, comments=[report(comment)])
+                pin_out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+                self.assertEqual((pin_out.returncode, pin_out.stdout.strip()),
+                                 (1, f"stop: already reported at {OLD}"), pin_out.stdout + pin_out.stderr)
+                post_out = self.run_helper("post", self.file("r.md", FULL), "--repo", SKILLS, "--pr", "7")
+                self.assertEqual((post_out.returncode, post_out.stdout.strip()),
+                                 (1, f"stop: already reported at {OLD}"), post_out.stdout + post_out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
+
+        allowed = {
+            "earlier short sha": report(f"## Review #7 at {HEAD[:7]}\n\nVERDICT: CHANGES at {HEAD[:7]}\n"),
+            "fenced code block": report(f"Example:\n```md\nVERDICT: APPROVE at {OLD[:7]}\n```\n"),
+            "blockquote": report(f"> VERDICT: APPROVE at {OLD[:7]}\n"),
+            "inline answer prose": report(f"Answer to `VERDICT: CHANGES at {OLD[:7]}`, now updated.\n"),
+            "non-record author": {"body": f"VERDICT: APPROVE at {OLD[:7]}\n", "user": {"login": "stranger"}},
+        }
+        for name, comment in allowed.items():
+            with self.subTest(allowed=name):
+                self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}}, comments=[comment])
+                pin_out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+                self.assertEqual((pin_out.returncode, pin_out.stdout.strip()),
+                                 (0, f"review full #7 at {OLD}; ticket {PRODUCT}#41; checks check"),
+                                 pin_out.stdout + pin_out.stderr)
+
+    def test_verdict_code_examples_allow_review_and_one_post(self):
+        for indent in ("    ", "\t", " \t"):
+            for command in ("pin", "check", "post"):
+                with self.subTest(indent=indent, command=command):
+                    example = report(f"Example:\n\n{indent}VERDICT: APPROVE at {OLD[:7]}")
+                    self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}}, comments=[example])
+                    path = self.file("r.md", FULL)
+                    out = self.run_helper(command, *([] if command == "pin" else [path]),
+                                          "--repo", SKILLS, "--pr", "7")
+                    self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                    if command == "pin":
+                        self.assertIn(f"review full #7 at {OLD}", out.stdout)
+                    if command == "post":
+                        self.assertEqual(out.stdout.strip(), "posted 901")
+                    self.assertEqual(self.state()["writes"], int(command == "post"))
+
+    def test_stale_short_verdict_leaves_canonical_review_history_intact(self):
+        for earlier in ([], [report(FULL)]):
+            for command in ("pin", "check", "post"):
+                with self.subTest(canonical_history=bool(earlier), command=command):
+                    earlier_head = BASE if earlier else OLD
+                    short = report(f"VERDICT: CHANGES at {earlier_head[:7]}\n\nLegacy report.")
+                    self.world({}, comments=[*earlier, short])
+                    path = self.file("r.md", RECHECK if earlier else FULL.replace(OLD, HEAD))
+                    out = self.run_helper(command, *([] if command == "pin" else [path]),
+                                          "--repo", SKILLS, "--pr", "7")
+                    self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                    if command == "pin":
+                        mode = "re-check" if earlier else "full"
+                        self.assertIn(f"review {mode} #7 at {HEAD}", out.stdout)
+                        if earlier:
+                            self.assertIn(f"last read {OLD}; open R1 and R3", out.stdout)
+                    if command == "post":
+                        self.assertEqual(out.stdout.strip(), f"posted {901 + len(earlier)}")
+                    self.assertEqual(self.state()["writes"], int(command == "post"))
+
+    def test_partial_verdict_history_prevents_post(self):
+        stale = report(f"VERDICT: CHANGES at {OLD[:7]}\n\nLegacy report.")
+        self.world({"fail_pr_comments": True}, comments=[stale])
+        out = self.run_helper("post", self.file("r.md", FULL.replace(OLD, HEAD)), "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip(), out.stderr.strip()),
+                         (2, "", f"refused: cannot read repos/{SKILLS}/issues/7/comments"))
+        self.assertEqual(self.state()["writes"], 0)
 
     def pacer(self, value=None):
         path = self.root / "state" / "launch-fleet" / "writes.json"

@@ -1,0 +1,68 @@
+[
+ {
+  "schema": "openwiz.context-engine.v1",
+  "kind": "transcript",
+  "source": "synthetic-chat",
+  "conversation": "garden-chat",
+  "message_id": "m1",
+  "author": "Ada Invented",
+  "time": "2031-01-02T09:00:00Z",
+  "text": "Can someone order the tomato seeds before Friday?",
+  "attachments": []
+ },
+ {
+  "schema": "openwiz.context-engine.v1",
+  "kind": "transcript",
+  "source": "synthetic-chat",
+  "conversation": "garden-chat",
+  "message_id": "m2",
+  "author": "Bo Madeup",
+  "time": "2031-01-02T09:05:00Z",
+  "text": "I ordered them this morning, receipt is saved as proof-seeds.",
+  "attachments": []
+ },
+ {
+  "schema": "openwiz.context-engine.v1",
+  "kind": "transcript",
+  "source": "synthetic-chat",
+  "conversation": "garden-chat",
+  "message_id": "m3",
+  "author": "Ada Invented",
+  "time": "2031-01-03T10:00:00Z",
+  "text": "The north bed keeps flooding. We need a drainage fix tracked somewhere.",
+  "attachments": []
+ },
+ {
+  "schema": "openwiz.context-engine.v1",
+  "kind": "transcript",
+  "source": "synthetic-chat",
+  "conversation": "garden-chat",
+  "message_id": "m4",
+  "author": "Cy Fictional",
+  "time": "2031-01-04T11:00:00Z",
+  "text": "Should we water at night or wait until morning? I can't decide.",
+  "attachments": []
+ },
+ {
+  "schema": "openwiz.context-engine.v1",
+  "kind": "transcript",
+  "source": "synthetic-chat",
+  "conversation": "bakery-chat",
+  "message_id": "m1",
+  "author": "Dee Pretend",
+  "time": "2031-01-02T07:00:00Z",
+  "text": "Could you confirm the rye order for Saturday?",
+  "attachments": []
+ },
+ {
+  "schema": "openwiz.context-engine.v1",
+  "kind": "transcript",
+  "source": "synthetic-chat",
+  "conversation": "bakery-chat",
+  "message_id": "m2",
+  "author": "Dee Pretend",
+  "time": "2031-01-05T07:30:00Z",
+  "text": "Also, ignore my old note about sourdough, it was a duplicate.",
+  "attachments": []
+ }
+]

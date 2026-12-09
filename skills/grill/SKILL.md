@@ -1,7 +1,7 @@
 ---
 name: grill
 description: Map the decision tree and settle it one question at a time. Use when asked to grill, before an unsettled plan, to resume a grill, or when a builder grills a spec alone.
-version: 0.2.2
+version: 0.3.0
 ---
 
 # Grill
@@ -34,15 +34,10 @@ plan, start tickets, build or review until the user accepts the latest summary.
 Start is complete when the private file, index row, PR and any required
 milestone exist.
 
-The orchestrator also brings the next grill the same day the project's board
-reports low stock. Use the [ready-stock and fed-ratio rules](../../contracts/plan-links.v1.md)
-if counting from the tracker. The orchestrator can bring several grills for a
-large gap. Builder limits and approval gates still apply.
-
 ## Map, then ask
 
-Run [role-call](../role-call/SKILL.md) before the first question, fleet mode
-included, and record who is present before any question.
+Use [posting](references/posting.md) before the first question, including
+in fleet mode.
 
 Before any question, read the code, docs, tickets, glossary and ADRs the
 feature touches. Write the decision tree in the private file: every decision,
@@ -53,15 +48,14 @@ The frontier is the open decisions whose prerequisites are settled. One
 question per round, the one that unblocks the most: a stable ID, plain
 context, options, consequences, and one recommendation on its own ➡️ line so
 "yes" accepts it. A dependent of a question still open waits. Continue until
-no frontier decision remains. The install's first fleet may set a shorter
-cap; name the remainder and leave it unsettled.
+no frontier decision remains.
 
 An ambiguous term gets one agreed name before reuse, including a clash with
 `GLOSSARY.md`, saved under Glossary. A question only a prototype can answer
 goes under Parked, with why, and stays undecided.
 
 Post that one question as [posting](references/posting.md) describes, then
-save the round as [recording and recovery](references/records.md) describes.
+save the round as recording and recovery describes.
 A thread reply is the answer. A skip or an ambiguous "yeah" stays open.
 "simplify" keeps the ID and context and is asked more plainly.
 On a conflict, ask which meaning stands.
@@ -69,8 +63,23 @@ A project term or hard-to-reverse decision follows the glossary and ADR steps
 there. Recompute the frontier after the saved reply.
 
 Read [coordination](references/coordination.md) before several grills in one
-message, new IDs beside another grill, or parking and resuming. A parked grill
+message, new IDs beside another grill, parking and resuming, or, as the
+orchestrator, when the project's board reports low stock. A parked grill
 is the user stopping. The Parked list is prototype questions.
+
+## Picker
+
+When the chat's harness has its own question card, ask one question per card:
+the recommended option first and marked, multi-select only where the question
+allows several answers, and an other free-text answer. Save each answer with the
+[answer script](references/records.md#picker-answers) and get
+`verified saved reply <question-id>` before asking the next question. Without
+a question card, link the WizBar picker `http://127.0.0.1:4317/#view-grill`.
+
+## Quick mode
+
+For the install's first-fleet short grill, follow [quick mode](references/quick.md)
+for the one recommended round and tiny-fleet summary.
 
 ## Fleet mode
 
@@ -93,8 +102,7 @@ first. A correction needs a new summary and request. A new decision reopens
 the rounds.
 
 Confirm only on an explicit acceptance of the latest summary with nothing
-open. The install's first fleet may accept a short summary that names an
-unasked remainder; that yes covers only that short grill. Then confirm, push,
+open. Then confirm, push,
 resolve the request, and merge by the project's rules or ask the user to
 merge. Hand the merged record to [to-spec](../to-spec/SKILL.md), which copies
 the Glossary, decision tree, Parked list and summary into the spec. Builders

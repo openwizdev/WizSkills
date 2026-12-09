@@ -40,6 +40,7 @@ SUITES = {
     'huntr': [['sh', 'skills/huntr/scripts/test.sh']],
     'grill': [['sh', 'skills/grill/scripts/test.sh'],
               ['python3', '-I', 'skills/grill/scripts/test_records.py'], ['python3', '-I', 'skills/grill/scripts/test_answer.py'],
+              ['python3', '-I', 'skills/grill/scripts/test_picker_rules.py'],
               ['python3', '-I', 'skills/grill/scripts/test-quick.py']],
     'role-call': [['python3', '-I', 'skills/role-call/scripts/test_channel.py']],
     'diagnose': [['node', '--test', 'skills/diagnose/tests/hitl-loop.test.mjs'],
@@ -113,6 +114,7 @@ SUITES = {
                      ['env', '-u', 'OPENWIZ_GITHUB_APP_KEY', 'python3', '-I', 'skills/launch-fleet/scripts/test-gh-meter.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-propose.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-quota-feed.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-fallback.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-quiet.py']],
     # Not a skill: the check's own version rule and changesets (WS18).
     'check': [['python3', '-I', 'check/test_notice.py'],

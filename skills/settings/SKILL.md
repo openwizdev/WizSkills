@@ -23,12 +23,12 @@ Turn the owner's plain-words request in Wiz chat into `openwiz settings` calls, 
    ```sh
    python3 -I <skill-directory>/scripts/apply.py set --changes-json '[{"path":"roles.reviewer.effort","value":"high"}]'
    ```
-   `apply.py` runs `openwiz settings set <path> <value> --by "Wiz chat" --json` for each pair (rolling back earlier changes in a multi-change batch if a later call fails or is refused), then prints each `changed <path>: <old> -> <new>` line, `version <N>`, and `Say 'undo' to put it back.`
+   `apply.py` runs `openwiz settings set <path> <value> --by "Wiz chat" --json` for each pair (rolling back earlier changes in a multi-change batch if a later call fails or is refused), records the batch size for `undo`, and prints each `changed <path>: <old> -> <new>` line, `version <N>`, and `Say 'undo' to put it back.`
 4. **Undo.** When the owner asks to undo ("undo", "undo that last change"), run:
    ```sh
    python3 -I <skill-directory>/scripts/apply.py undo
    ```
-   Report the `changed` lines it printed and note that `undo` can itself be undone (`Say 'undo' to put it back.`).
+   When the last request was a multi-change batch and no intervening change moved settings, `apply.py undo` reverts the whole batch in one step (pass `--steps <N>` to override). Report the `changed` lines it printed and note that `undo` can itself be undone (`Say 'undo' to put it back.`).
 5. **Refusals.** When `openwiz settings set` or `undo` exits `5` (for example, cross-family Reviewer violation or a `reserved` account), explain its refusal reason in plain words and confirm nothing changed. Never claim a change or offer `undo` on a refusal.
 
 ## Proposals

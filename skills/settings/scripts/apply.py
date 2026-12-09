@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 
@@ -146,6 +150,114 @@ def format_changed_lines(changes, version, note=UNDO_HINT):
     return '\n'.join(lines)
 
 
+def batch_state_path(openwiz_bin):
+    explicit = os.environ.get('OPENWIZ_SETTINGS_BATCH_STATE')
+    if explicit:
+        return Path(explicit)
+    resolved = shutil.which(openwiz_bin) or openwiz_bin
+    key_src = f"{os.path.realpath(resolved)}\0{os.environ.get('FAKE_SETTINGS_STATE', '')}"
+    digest = hashlib.sha256(key_src.encode('utf-8')).hexdigest()[:24]
+    return Path(tempfile.gettempdir()) / f'openwiz-settings-batch-{os.getuid()}' / f'{digest}.json'
+
+
+def value_digest(value):
+    return hashlib.sha256(compact_json(value).encode('utf-8')).hexdigest()
+
+
+def clear_batch_state(openwiz_bin):
+    path = batch_state_path(openwiz_bin)
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def save_batch_state(openwiz_bin, version, steps, changes):
+    if steps <= 1:
+        clear_batch_state(openwiz_bin)
+        return
+    path = batch_state_path(openwiz_bin)
+    parent = path.parent
+    try:
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pstat = os.lstat(parent)
+        if not stat.S_ISDIR(pstat.st_mode) or pstat.st_uid != os.getuid() or path.is_symlink():
+            return
+        hashes = {
+            item['path']: value_digest(item.get('new'))
+            for item in changes
+            if isinstance(item, dict) and 'path' in item
+        }
+        record = {'version': version, 'steps': steps, 'hashes': hashes}
+        fd, tmp_name = tempfile.mkstemp(dir=parent, prefix='.batch-', suffix='.tmp')
+        try:
+            os.chmod(fd, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                handle.write(compact_json(record) + '\n')
+            os.replace(tmp_name, path)
+        except OSError:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def load_batch_state(openwiz_bin):
+    path = batch_state_path(openwiz_bin)
+    try:
+        pstat = os.lstat(path.parent)
+        if not stat.S_ISDIR(pstat.st_mode) or pstat.st_uid != os.getuid():
+            return None
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+            data = json.loads(handle.read())
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(data, dict)
+            or not isinstance(data.get('steps'), int) or isinstance(data.get('steps'), bool) or data['steps'] <= 1
+            or not isinstance(data.get('hashes'), dict)
+            or not all(isinstance(k, str) and isinstance(v, str) for k, v in data['hashes'].items())):
+        return None
+    version = data.get('version')
+    if version is not None and (not isinstance(version, int) or isinstance(version, bool)):
+        return None
+    return data
+
+
+def resolve_undo_steps(openwiz_bin, explicit_steps, timeout):
+    if explicit_steps is not None:
+        return explicit_steps
+    recorded = load_batch_state(openwiz_bin)
+    if recorded is None:
+        return 1
+    code, doc, _ = run_openwiz(openwiz_bin, ['settings', 'show', '--json'], timeout)
+    if code != 0 or not isinstance(doc, dict) or doc.get('kind') != 'show':
+        return 1
+    settings = doc.get('settings') or {}
+    if not isinstance(settings, dict):
+        return 1
+    live_version = settings.get('version')
+    rec_version = recorded.get('version')
+    if isinstance(live_version, int) and not isinstance(live_version, bool) and rec_version is not None:
+        if live_version != rec_version:
+            clear_batch_state(openwiz_bin)
+            return 1
+    for path, expected_hash in recorded['hashes'].items():
+        try:
+            found, live_val = get_path(settings, path)
+        except ValueError:
+            clear_batch_state(openwiz_bin)
+            return 1
+        if not found or value_digest(live_val) != expected_hash:
+            clear_batch_state(openwiz_bin)
+            return 1
+    return recorded['steps']
+
+
 def parse_changes_list(raw_text):
     try:
         data = json.loads(raw_text)
@@ -186,6 +298,7 @@ def apply_changes(openwiz_bin, pairs, timeout):
         if applied > 0:
             undo_argv = ['settings', 'undo', str(applied), '--by', BY_LABEL, '--json']
             run_openwiz(openwiz_bin, undo_argv, timeout)
+            clear_batch_state(openwiz_bin)
 
         if code == 5 and isinstance(doc, dict) and doc.get('kind') == 'refused':
             reason = sanitize_line(doc.get('reason') or 'Change refused.')
@@ -194,8 +307,9 @@ def apply_changes(openwiz_bin, pairs, timeout):
             return 3, '', 'No settings file found.', {'kind': 'missing'}
         return code or 1, '', err or 'openwiz settings set failed', {'kind': 'error'}
 
+    save_batch_state(openwiz_bin, version, applied, all_changes)
     reply = format_changed_lines(all_changes, version, UNDO_HINT)
-    return 0, reply, '', {'kind': 'changed', 'version': version, 'changes': all_changes}
+    return 0, reply, '', {'kind': 'changed', 'version': version, 'steps': applied, 'changes': all_changes}
 
 
 def format_show_summary(settings):
@@ -289,7 +403,7 @@ def main(argv=None):
     p_set.add_argument('--changes-file')
 
     p_undo = sub.add_parser('undo')
-    p_undo.add_argument('--steps', type=int, default=1)
+    p_undo.add_argument('--steps', type=int, default=None)
 
     p_prop = sub.add_parser('proposal')
     p_prop.add_argument('--proposal-json')
@@ -336,14 +450,16 @@ def main(argv=None):
         return emit_result(args.as_json, code, reply=reply, stderr_msg=err, payload=payload)
 
     if args.command == 'undo':
-        if args.steps < 1:
+        if args.steps is not None and args.steps < 1:
             return emit_result(args.as_json, 2, stderr_msg='--steps must be a positive integer')
+        steps = resolve_undo_steps(args.openwiz, args.steps, args.timeout)
         cmd = ['settings', 'undo']
-        if args.steps > 1:
-            cmd.append(str(args.steps))
+        if steps > 1:
+            cmd.append(str(steps))
         cmd.extend(['--by', BY_LABEL, '--json'])
         code, doc, err = run_openwiz(args.openwiz, cmd, args.timeout)
         if code == 0 and doc.get('kind') == 'changed':
+            clear_batch_state(args.openwiz)
             reply = format_changed_lines(
                 doc.get('changes') or [],
                 doc.get('version'),

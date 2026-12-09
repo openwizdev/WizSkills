@@ -44,6 +44,21 @@ class CheckSuites(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('suite inventory: check/test_synthetic.py: unlisted', out.getvalue())
 
+    def test_launch_fleet_tests_dir_auto_discovers_new_unittest_files(self):
+        expected = ['python3', '-I', '-m', 'unittest', 'discover', '-s', 'skills/launch-fleet/tests']
+        self.assertIn(expected, run.SUITES['launch-fleet'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'check').mkdir()
+            tests_dir = root / 'skills' / 'launch-fleet' / 'tests'
+            tests_dir.mkdir(parents=True)
+            (tests_dir / 'test_synthetic_extra.py').write_text(
+                'import unittest\n\nclass Extra(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            self.assertEqual(run.unlisted_tests(root), [])
+
+
 
 SYNTHETIC = {
     'alpha': [['python3', '-I', 'skills/alpha/test_one.py'],

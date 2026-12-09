@@ -110,7 +110,8 @@ SUITES = {
                      ['env', '-u', 'OPENWIZ_GITHUB_APP_KEY', 'python3', '-I', 'skills/launch-fleet/scripts/test-gh-meter.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-propose.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-quota-feed.py'],
-                     ['python3', '-I', 'skills/launch-fleet/scripts/test-quiet.py']],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-quiet.py'],
+                     ['python3', '-I', '-m', 'unittest', 'discover', '-s', 'skills/launch-fleet/tests']],
     # Not a skill: the check's own version rule and changesets (WS18).
     'check': [['python3', '-I', 'check/test_notice.py'],
               ['python3', '-I', 'check/test_versions.py'],

@@ -59,6 +59,12 @@ SECTION_END = re.compile(r" {0,3}#{1,2}(?:[ \t]|$)")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 PROBE = re.compile(r"`[^`]+`.*\bprinted\b[^A-Za-z0-9`]*[A-Za-z0-9`]|\bn/a:[^A-Za-z0-9]*[A-Za-z0-9]")
 PRIVATE = re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bthr_[A-Za-z0-9]{4,}|(?i:\bbearer\s+[A-Za-z0-9._-]{8,})")
+FAMILY_TRAILER = re.compile(r"^(?:Built-by|Fixed-by):[ \t]+(\S.*)$", re.I)
+MODEL_FAMILY = re.compile(
+    r"\b(?:claude|anthropic|opus|sonnet|fable|haiku|codex|openai|gpt|sol"
+    r"|gemini|google|neon|antigravity|grok|xai|deepseek|qwen|kimi|glm|llama|mistral)\b",
+    re.I,
+)
 
 
 class Refusal(Exception):
@@ -581,6 +587,29 @@ def self_check_misses(description):
             "nor n/a: <why>" for n, x in lines if not PROBE.search(x)]
 
 
+def family_trailer_misses(base):
+    raw = git("--no-replace-objects", "log", "--reverse", "-z",
+              "--format=%H%x1f%P%x1f%B", f"{base}..HEAD")
+    misses = []
+    for record in raw.split("\0"):
+        if not record:
+            continue
+        fields = record.split("\x1f", 2)
+        if len(fields) != 3:
+            raise Refusal(f"cannot read {base}..HEAD with git")
+        sha, parents, message = fields
+        if len(parents.split()) >= 2:
+            continue
+        paragraphs = [part for part in re.split(r"\r?\n[ \t]*\r?\n", message.strip()) if part.strip()]
+        trailer_lines = paragraphs[-1].splitlines() if len(paragraphs) >= 2 else []
+        values = [m[1].strip() for line in trailer_lines for m in (FAMILY_TRAILER.fullmatch(line.strip()),) if m]
+        if not values:
+            misses.append(f"commit {sha[:12]} is missing a Built-by: or Fixed-by: model-family trailer")
+        elif not any(MODEL_FAMILY.search(v) for v in values):
+            misses.append(f"commit {sha[:12]} Built-by:/Fixed-by: trailer names no recognized model family")
+    return misses
+
+
 def self_check(path, base):
     try:
         description = Path(path).read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -616,6 +645,7 @@ def self_check(path, base):
         elif not header and line.startswith("+") and PRIVATE.search(line) and name not in leaks:
             leaks.append(name)
     misses += [f"private material (a token or thread id) in {x}" for x in leaks]
+    misses += family_trailer_misses(base)
     lines = [f"miss: {m}" for m in misses]
     return lines + [f"self-check: {len(misses)} miss{'es' if len(misses) != 1 else ''}" if misses else "self-check: ok"]
 

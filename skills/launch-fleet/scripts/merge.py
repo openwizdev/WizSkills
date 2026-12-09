@@ -1101,7 +1101,7 @@ def reason_of(pending):
 def retried(repo, p, line, claimed, before=None):
     added = ((p.get('enqueued') or {}).get('nodes') or [None])[-1]
     added = added if isinstance(added, dict) else {}
-    at, login, left = added.get('createdAt'), (added.get('enqueuer') or {}).get('login'), line.rsplit(' at ', 1)[-1]
+    at, login, left = added.get('createdAt'), enqueued_login(added), line.rsplit(' at ', 1)[-1]
     return (isinstance(at, str) and isinstance(claimed, str) and bool(TIME.fullmatch(claimed))
             and claimed <= at <= left and isinstance(added.get('id'), str) and added['id'] != before
             and isinstance(login, str) and post.ours({'user': {'login': login}}, post.authors(repo)))
@@ -1146,7 +1146,7 @@ def tied(repo, p, head, number=None):
     left = exact[-1].get('createdAt')
     added = ((p.get('enqueued') or {}).get('nodes') or [None])[-1]
     added = added if isinstance(added, dict) else {}
-    at, login = added.get('createdAt'), (added.get('enqueuer') or {}).get('login')
+    at, login = added.get('createdAt'), enqueued_login(added)
     if not (isinstance(at, str) and isinstance(left, str) and isinstance(login, str)) or at > left:
         return (f'pending: {head} left the merge queue at {left}, and the enqueue it left does not read yet; '
                 'nothing was written, so read it again next wake')

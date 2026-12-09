@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1173
+CASES=1186
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -2278,6 +2278,51 @@ go #31
 EOF
 log_has 'PR review claim merges: same-repo review claim skips merges and file-list scan (#633)' 0 '^graphql Merged '
 log_has 'PR review claim merges: same-repo review claim skips merges and file-list scan (#633)' 0 '^files '
+
+expect "multi-repo PR: one open PR per repository routes both without duplicate look (#5559)" 0 check.json "pr31 | open_pr(32; 12; \"#12: tools companion, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\" | .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}]) | $TOOLS_FLEET" -- check <<EOF
+review #31 for #12 at $S31: first review
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
+expect "multi-repo PR: sibling-repo review claim goes through when primary PR is also open (#5559)" 0 check.json "pr31 | open_pr(32; 12; \"#12: tools companion, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\" | .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}]) | pr_say(32; 3205; \"11:59\"; \"launch-fleet: review starting \(sha(32))\") | $TOOLS_FLEET" -- claim synthetic-owner/synthetic-tools#32 3205 <<EOF
+go synthetic-owner/synthetic-tools#32
+EOF
+expect "multi-repo PR: closed sibling re-test PR still reopens while primary PR stays open (#5559)" 0 check.json "pr31 | open_pr(32; 12; \"#12: tools companion, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\" | .state = \"CLOSED\" | .closedAt = at(\"11:20\")) | pr_say(32; 3203; \"11:20\"; \"launch-fleet: re-test starting \(sha(32))\") | $TOOLS_FLEET" -- check <<EOF
+review #31 for #12 at $S31: first review
+reopen synthetic-owner/synthetic-tools#32 for #12 at $S32: closed by its re-test (comment 3203) and not reopened; reopen it
+EOF
+expect "multi-repo PR: two open PRs in the same sibling repository still emit a duplicate look (#5559)" 0 check.json "pr31 | $TOOLS | open_pr(32; 12; \"#12: duplicate tools PR, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\")" -- check <<EOF
+look #12: more than one open pull request: synthetic-owner/synthetic-tools#31, synthetic-owner/synthetic-tools#32
+EOF
+TOOLS32='open_pr(32; 12; "#12: tools companion, green") | pull(32; .repo = "synthetic-owner/synthetic-tools" | .files = [changed("skills/tools.md"; "modified")] | .checks = [{name: "site-check", status: "COMPLETED", conclusion: "SUCCESS", run: at("11:00")}]) | '"$TOOLS_FLEET"
+TOOLS32_OK="$TOOLS32 | pr_say(32; 3201; \"11:10\"; \"launch-fleet: review started \(sha(32)), thread room-rev32\") | pr_say(32; 3202; \"11:30\"; \"VERDICT: APPROVE at \(sha(32))\")"
+MERGED31='store31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub("thread thr_" + "syn12"; "thread room-12") | (.pulls[] | select(.number == 31) | .comments[].body) |= gsub("thread thr_" + "synrev31"; "thread room-rev31") | pull(31; .state = "MERGED" | .mergedAt = at("11:55") | .updatedAt = at("11:55") | .mergeCommit = sha("31ec")) | issue(12; .state = "CLOSED")'
+expect "multi-repo PR: approved sibling holds its merge while another open sibling is unreviewed (#5559 R1)" 0 check.json "store31 | $TOOLS32" -- check <<EOF
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
+expect "multi-repo PR: approved sibling holds its merge while another open sibling is a draft (#5559 R1)" 0 check.json "store31 | $TOOLS32 | pull(32; .draft = true)" -- check < /dev/null
+expect "multi-repo PR: both siblings approved and green merge together in one pass (#5559 R1)" 0 check.json "store31 | $TOOLS32_OK" -- check <<EOF
+merge #31 for #12 at $S31: APPROVE and CI green
+merge synthetic-owner/synthetic-tools#32 for #12 at $S32: APPROVE and CI green
+EOF
+expect "multi-repo PR: approved sibling holds its merge when the other sibling needs re-test (#5559 R1)" 0 check.json "store31 | $TOOLS32_OK | main24(\"11:15\"; [changed(\"src/store/store.rs\"; \"modified\")])" -- check <<EOF
+re-test #31 for #12 at $S31: main changed src/store/store.rs in #24 after 2026-11-01T10:30:00Z, which its CI may not have tested; run its CI again on the latest main
+EOF
+expect "multi-repo PR: closed ticket after first sibling merges still routes open sibling without archiving or unblocking (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32" -- check <<EOF
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
+expect "multi-repo PR: sibling review claim succeeds after first sibling merged and closed the ticket (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32 | pr_say(32; 3205; \"11:59\"; \"launch-fleet: review starting \(sha(32))\")" -- claim synthetic-owner/synthetic-tools#32 3205 <<EOF
+go synthetic-owner/synthetic-tools#32
+EOF
+expect "multi-repo PR: closed ticket archives and unblocks once its last companion PR also merges (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32_OK | pull(32; .state = \"MERGED\" | .mergedAt = at(\"11:58\") | .updatedAt = at(\"11:58\") | .mergeCommit = sha(\"32ec\"))" -- check <<EOF
+archive #12: closed; archive room-12, room-rev31, room-rev32
+start #13: W3: widget page (spec #10)
+EOF
+expect "multi-repo PR: closed ticket after first sibling merges still reopens sibling closed by re-test (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32 | pull(32; .state = \"CLOSED\" | .closedAt = at(\"11:20\")) | pr_say(32; 3203; \"11:20\"; \"launch-fleet: re-test starting \(sha(32))\")" -- check <<EOF
+reopen synthetic-owner/synthetic-tools#32 for #12 at $S32: closed by its re-test (comment 3203) and not reopened; reopen it
+EOF
+expect "multi-repo PR: spec does not mark planned done while a closed ticket still has an open companion PR (#5559 R1)" 0 check.json "all_closed | issue(12; .comments |= map(select(.id != 1202))) | $TOOLS32" -- check <<EOF
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
 expect 'PR review claim merges: cross-repo review claim skips merges and file-list scan (#633)' 0 check.json "$TOOLS_CLAIM | $CLAIM633_RELIES" FAKE_GH_FAIL=graphql_Merged -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
 go synthetic-owner/synthetic-tools#31
 EOF

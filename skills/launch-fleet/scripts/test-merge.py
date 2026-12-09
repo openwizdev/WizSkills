@@ -2216,6 +2216,55 @@ class Drops(unittest.TestCase):
         self.assertEqual(self.merge(w), (1, 'blocked: dropped twice at this head; recorded 5003'))
         self.assertEqual(len(self.enqueues(w)), 1)
 
+    def test_app_bot_actor_with_null_enqueuer_is_recognized_in_tied_and_retried(self):
+        green = [run_of('SUCCESS', '2026-11-22T09:40:00Z')]
+        removal = {'createdAt': REMOVED_AT, 'reason': 'failed_checks', 'actor': BOT}
+        bot_actor = {'__typename': 'Bot', 'login': 'openwiz'}
+
+        with self.subTest('tied accepts Bot actor when enqueuer is null'):
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[removal],
+                                  enqueued={'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': None, 'actor': bot_actor}),
+                      comments={'7': []})
+            project(w, PRINTS)
+            self.assertEqual(self.merge(w), (0, 'dropped; recorded 5001'))
+
+        with self.subTest('tied stays pending when both enqueuer and actor are null'):
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[removal],
+                                  enqueued={'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': None, 'actor': None}),
+                      comments={'7': []})
+            project(w, PRINTS)
+            code, out = self.merge(w)
+            self.assertEqual(code, 0, out)
+            self.assertTrue(out.startswith('pending: '), out)
+
+        with self.subTest('tied does not attribute User actor with app slug or outsider enqueuer to the fleet'):
+            for enqueued in (
+                {'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': None,
+                 'actor': {'__typename': 'User', 'login': 'openwiz'}},
+                {'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': {'login': 'someone-else'}, 'actor': bot_actor},
+            ):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[removal], enqueued=enqueued),
+                          comments={'7': []})
+                project(w, PRINTS)
+                code, out = self.merge(w)
+                self.assertEqual((code, out), (0, 'queued; recorded 5001'))
+
+        with self.subTest('retried accepts Bot actor when enqueuer is null'):
+            again = {'createdAt': '2026-11-22T10:30:00Z', 'reason': 'failed_checks', 'actor': BOT, 'hidden': True}
+            w = self.world(checks=[run_of('SUCCESS', '2026-11-22T10:20:00Z')], recorded=True, faults={'enqueue': again})
+            receipt, drop = w.bodies(7)
+            self.add(w, comment(4002, drop))
+            self.merge(w)
+            value = w.load()
+            value['comments']['7'][-1]['created_at'] = '2026-11-22T10:24:00Z'
+            w.save(value)
+            self.change(w, enqueued={'id': 'AE9', 'createdAt': '2026-11-22T10:25:00Z',
+                                     'enqueuer': None, 'actor': bot_actor},
+                        added_at='2026-11-22T10:25:00Z')
+            self.assertEqual(self.merge(w), (0, 'dropped; recorded 5002'))
+            self.assertEqual(w.bodies(7), [receipt, drop, CLAIMED,
+                                           'launch-fleet: merge dropped %s: failed_checks at 2026-11-22T10:30:00Z' % HEAD])
+
     def test_a_merge_conflict_or_a_persons_removal_blocks_with_no_enqueue(self):
         for reason, actor, why in [
                 ('merge_conflict', BOT, 'merge_conflict needs its builder to merge main in'),

@@ -98,6 +98,7 @@ WORKER_ROWS = ('Builder', 'Small builder', 'Fixer', 'Reviewer')
 ROLE_ROWS = {'builder': WORKER_ROWS, 'reviewer': WORKER_ROWS, 'orchestrator': ('Orchestrator',)}
 RECORDS = re.compile(r'openwiz:records v[1-9][0-9]{0,2}')
 MODELS_ROWS = WORKER_ROWS + ('Orchestrator',)
+FALLBACK_ROW = re.compile(r'Reviewer fall-back [1-9][0-9]*')
 ROWLESS = 'refused: a Roster start needs --row, naming the Models row its harness and model were picked from'
 FLEET = ('LAUNCH_FLEET_HARNESS', 'LAUNCH_FLEET_MODEL', 'LAUNCH_FLEET_SKILLS')
 WITHHELD = 'withheld, as it held a credential, a private id or a machine path; run the driver by hand'
@@ -111,7 +112,7 @@ KINDS = ('harness', 'host', 'bot')
 ROSTER_ROLES = ('orchestrator', 'builder', 'reviewer', 'helper')
 SKILL_ROLES = {'build-ticket': 'builder', 'review-ticket': 'reviewer', 'launch-fleet': 'orchestrator'}
 NO_ROSTER_REQUESTERS = {'review-ticket': 'reviewer', 'launch-fleet': 'fleet'}
-HARNESS_NAMES = {'claude-code': 'Claude Code', 'codex': 'Codex'}
+HARNESS_NAMES = {'claude-code': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity'}
 ENTRY = re.compile(r'(?=.{1,40}$)[A-Za-z0-9](?:[A-Za-z0-9._-]| (?! ))*(?<=[A-Za-z0-9])')
 LOGIN = re.compile(r'[A-Za-z0-9]+(-[A-Za-z0-9]+)*')
 DRIVER_HARNESS = re.compile(r'[a-z0-9][a-z0-9._-]{0,59}')
@@ -298,7 +299,8 @@ def pick(entries, repo, ticket, role, choice):
         return {'pick': None, 'waits': 'driver', 'look': "roster: driver v1 can't start %s %s; choose another model "
                                                          "in the Models table" % (harness, model)}
     named = HARNESS_NAMES.get(provider, provider)
-    entry = next((e for e in entries if role in e['roles'] and (e['kind'] != 'harness' or e['name'] == named)), None)
+    matches = (named, provider) if provider == 'antigravity' else (named,)
+    entry = next((e for e in entries if role in e['roles'] and (e['kind'] != 'harness' or e['name'] in matches)), None)
     if entry is None:
         return {'pick': None, 'waits': 'roster',
                 'look': 'roster: no entry may take the %s role with %s' % (role, named)}
@@ -311,20 +313,35 @@ def pick(entries, repo, ticket, role, choice):
             'waits': None, 'look': None}
 
 
+def valid_row(row):
+    return row in MODELS_ROWS or bool(FALLBACK_ROW.fullmatch(row))
+
+
+def allowed_row(taking, picked):
+    return picked in ROLE_ROWS.get(taking, ()) or (taking == 'reviewer' and bool(FALLBACK_ROW.fullmatch(picked)))
+
+
 def models_row(text, provider, model, taking, picked):
     rows = [row for row in (roster_cells(line) for line in ops._section(text, 'Models') or []) if row]
     header = rows[0] if rows else []
     own = ROLE_ROWS.get(taking, ())
-    if picked not in own:
+    if not allowed_row(taking, picked):
         raise Outcome("refused: --row %s is not one of the %s role's Models rows: %s" % (picked, taking, ', '.join(own)))
     if not ('Role' in header and 'Model' in header and len(rows) > 2):
         return None
-    found = {}
+    found, next_fb = {}, 1
     for row in rows[2:]:
         if len(row) != len(header):
             continue
         role = row[header.index('Role')]
-        if [c for i, c in enumerate(row) if c and i != header.index('Role')] == ['follows Builder']:
+        if FALLBACK_ROW.fullmatch(role):
+            if role != 'Reviewer fall-back %d' % next_fb:
+                found.pop(role, None)
+                next_fb = 0
+                continue
+            next_fb += 1
+        elif role in ('Small builder', 'Fixer') and [
+                c for i, c in enumerate(row) if c and i != header.index('Role')] == ['follows Builder']:
             found.setdefault(role, 'Builder')
             continue
         words = row[-1][1:-1].split(' ') if len(row[-1]) > 1 and row[-1][0] == row[-1][-1] == '`' else []
@@ -759,7 +776,7 @@ def main(argv):
     shapes = {'start': (5, 6), 'wake': (3,), 'stop': (3,)}
     skill = argv[5] if kind == 'start' and len(argv) == 6 else 'build-ticket'
     if (len(argv) not in shapes.get(kind, ()) or not REPO.fullmatch(argv[1]) or not TICKET.fullmatch(argv[2])
-            or not NAME.fullmatch(skill) or len(skill) > 60 or row not in (None, *MODELS_ROWS)):
+            or not NAME.fullmatch(skill) or len(skill) > 60 or (row is not None and not valid_row(row))):
         raise Unreadable('usage: which | roster | start OWNER/NAME N HARNESS MODEL [SKILL] [--row ROW] | '
                          'wake OWNER/NAME N | stop OWNER/NAME N')
     repo, n = argv[1], argv[2]

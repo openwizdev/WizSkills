@@ -1212,7 +1212,8 @@ wake_world() {
         partial: true, subIssues: {pageInfo: {hasNextPage: false}, nodes: (map(del(.parent)) | unique_by(.number))}})' \
     "$TMP/items.txt" > "$TMP/partial.json" || die "can't read the tickets named"
   jq -s --arg l "$label" '[.[] | select(.parent == null and .subIssuesSummary.total == 0 and (any(.labels.nodes[]; .name == $l or .name == "held")
-        or any(.comments.nodes[]; (.body | split("\n")[0]) | test("^launch-fleet: release starting "))))]
+        or any(.comments.nodes[]; (.body | split("\n")[0]) | test("^launch-fleet: release starting "))
+        or any(.comments.nodes[]; (.body | gsub("\r"; "") | split("\n")) | any(.[]; test("^\\s*\\*\\*Approved on its own by ")))))]
     | unique_by(.number)' "$TMP/items.txt" > "$TMP/singles.json" || die "can't read the issues named"
   # The specs of the tickets named that could start.
   cp "$TMP/partial.json" "$TMP/specs.json" && printf '[]' > "$TMP/followups.json" || die "can't write"
@@ -1256,6 +1257,8 @@ singles() {
     search "repo:$REPO is:issue label:\"$single_label\" no:parent-issue" "$TMP/search-items.txt" \
       "issues outside specs" "issues outside specs, so a start or an archive could be missed"
   done
+  search "repo:$REPO is:issue is:open linked:pr no:parent-issue" "$TMP/search-items.txt" \
+    "issues outside specs" "issues outside specs, so a start or an archive could be missed"
   sort -u "$TMP/search-items.txt" > "$TMP/search-items.sorted" \
     && mv "$TMP/search-items.sorted" "$TMP/search-items.txt" || die "can't deduplicate the issues outside specs"
   # All search pages share one pool; a slow page cannot strand readers.
@@ -2135,9 +2138,10 @@ def ticket_lines_now($s): . as $t
                 | select(.body | first_line | test("^VERDICT: (APPROVE|CHANGES) at [0-9a-f]{7,39}\\s*$"; "i") | not)]
               | max_by(.databaseId)) as $v
            | ([$v.body // "" | first_line | capture("^VERDICT: (?<verdict>APPROVE|CHANGES) at (?<commit>[0-9a-f]{40})\\s*$")] | first) as $verdict
+           | ($verdict != null and $verdict.verdict == "APPROVE" and $verdict.commit == $head) as $approved
+           | ($verdict != null and $verdict.verdict == "CHANGES" and $verdict.commit == $head) as $changes
            | [$p.comments.nodes[] | select(.body | has_head_verdict($head)) | .databaseId] as $reported
-           | ($verdict != null and $verdict.commit == $head and $verdict.verdict == "CHANGES") as $changes
-           | if ($handback | not) and ($changes | not) and $ci != "failed" then empty
+           | if ($handback | not) and ($approved | not) and ($changes | not) and $ci != "failed" then empty
              elif $ci == "unreadable" then
                look($p.number; $rs; "can'"'"'t read required CI checks for \($p.repository.nameWithOwner) from docs/agents/fleet.md")
              elif $ci != "green" then
@@ -2147,7 +2151,7 @@ def ticket_lines_now($s): . as $t
                  elif $W.base == null then "base read"
                  else base_lines($at; $rs; $head; $c; $t | bthread) end
                 else empty end),
-               (if $handback and $p.isMergeQueueEnabled == true and $verdict.verdict == "APPROVE" and $verdict.commit == $head
+               (if $p.isMergeQueueEnabled == true and $approved
                    and any($p.comments.nodes[]; .body | split("\n")[0] | test("^launch-fleet: merge queued " + $head + "\\b"))
                    and (any($rs[]; kind("merge blocked") | .r | names($head)) | not) then
                   "merge \($at): exact-head queue receipt; run merge.py merge to read the drop, skipping merge.py admit"

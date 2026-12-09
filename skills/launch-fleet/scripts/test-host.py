@@ -698,6 +698,16 @@ class Failures(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(out.startswith('%s: the local driver refused #7\'s start 3 times; next: %s; unknown: the ticket\'s '
                                        'report is incomplete (' % (STOPPED, NEXT)), out)
+
+    def test_usage_limit_error_marks_stopped_line_without_leaking_error(self):
+        p = Project(self)
+        code, out, _ = p.host('start', REPO, 7, 'codex', 'm', FAKE_DRIVER_MODE='refuse',
+                              FAKE_DRIVER_ERROR='codex usage limit reached at /srv/synthetic/box',
+                              FAKE_DRIVER_NEXT='wait for window reset')
+        self.assertEqual((code, out), (1, "%s: the local driver refused #7's start 3 times (usage limit); "
+                                          "next: wait for window reset" % STOPPED))
+        self.assertNotIn('/srv/synthetic/box', out)
+        self.assertNotIn('/srv/synthetic/box', json.dumps(p.github()))
         self.assertEqual(p.host('start', REPO, 7, 'claude', 'm', FAKE_DRIVER_MODE='refuse')[0], 1)
         self.assertEqual((p.fleet_notes(), len(p.failures())), ([STOPPED], 1))
 

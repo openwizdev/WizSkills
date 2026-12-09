@@ -32,7 +32,7 @@ if os.environ.get('FAKE_DRIVER_REFUSALS'):
         made = sum(json.loads(line)['command'] == command for line in log)
     mode = 'refuse' if made <= int(os.environ['FAKE_DRIVER_REFUSALS']) else mode
 if mode == 'refuse':
-    print(json.dumps({'error': 'the synthetic harness is not signed in',
+    print(json.dumps({'error': os.environ.get('FAKE_DRIVER_ERROR', 'the synthetic harness is not signed in'),
                       'next': os.environ.get('FAKE_DRIVER_NEXT', 'sign in to the harness, then start again')}))
     sys.exit(1)
 if mode == 'garbage':

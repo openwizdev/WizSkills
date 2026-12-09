@@ -26,6 +26,12 @@ C3_EMAIL = re.compile(r'(?:[1-9][0-9]*\+[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?|'
                       r'[A-Za-z0-9][A-Za-z0-9-]*)@users\.noreply\.github\.com')
 MESSAGE_EMAIL = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}')
 MESSAGE_THREAD = re.compile(r'\bthr_[A-Za-z0-9][A-Za-z0-9_-]*')
+FAMILY_TRAILER = re.compile(r'^(?:Built-by|Fixed-by):[ \t]+(\S.*)$', re.I)
+MODEL_FAMILY = re.compile(
+    r'\b(?:claude|anthropic|opus|sonnet|fable|haiku|codex|openai|gpt|sol'
+    r'|gemini|google|neon|antigravity|grok|xai|deepseek|qwen|kimi|glm|llama|mistral)\b',
+    re.I,
+)
 ALLOWED_EMAIL_DOMAINS = {'example.com', 'example.org', 'example.net', 'example.invalid'}
 ALLOWED_EXACT_EMAILS = {'noreply@github.com', 'git@github.com', 'user@github.com', 'pass@github.com'}
 IDENTITY = re.compile(r'.* <([^<>]*)> [0-9]+ [+-][0-9]{4}')
@@ -763,9 +769,20 @@ def allowed_message_email(address):
     return address in ALLOWED_EXACT_EMAILS
 
 
+def family_trailer_violation(message):
+    paragraphs = [p for p in re.split(r'\r?\n[ \t]*\r?\n', message.strip()) if p.strip()]
+    lines = paragraphs[-1].splitlines() if len(paragraphs) >= 2 else []
+    values = [m[1].strip() for line in lines for m in [FAMILY_TRAILER.fullmatch(line.strip())] if m]
+    if not values:
+        return 'is missing a Built-by: or Fixed-by: model-family trailer'
+    if not any(MODEL_FAMILY.search(v) for v in values):
+        return 'Built-by:/Fixed-by: trailer names no recognized model family'
+    return None
+
+
 def first_identity_violation(env, git, tips, head='HEAD'):
     try:
-        r = subprocess.run([*git, 'log', '-z', '--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B', '--stdin', head],
+        r = subprocess.run([*git, 'log', '-z', '--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B', '--stdin', head],
                            input=''.join(f'^{sha}\n' for sha in tips),
                            capture_output=True, text=True, env=env, timeout=120)
     except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
@@ -775,11 +792,11 @@ def first_identity_violation(env, git, tips, head='HEAD'):
     for record in r.stdout.split('\0'):
         if not record:
             continue
-        fields = record.split('\x1f', 5)
-        if len(fields) != 6:
+        fields = record.split('\x1f', 6)
+        if len(fields) != 7:
             sha = fields[0] if fields else ''
             return sha, 'author or committer is not a GitHub noreply address'
-        sha, an, ae, cn, ce, message = fields
+        sha, parents, an, ae, cn, ce, message = fields
         for who, name, email in (('author', an, ae), ('committer', cn, ce)):
             got = NOREPLY.fullmatch(email)
             if not got:
@@ -790,6 +807,10 @@ def first_identity_violation(env, git, tips, head='HEAD'):
             return sha, 'message contains a thread id'
         if any(not allowed_message_email(m[0]) for m in MESSAGE_EMAIL.finditer(message)):
             return sha, 'message contains a non-allowlisted email address'
+        if len(parents.split()) < 2:
+            missing = family_trailer_violation(message)
+            if missing:
+                return sha, missing
     return None
 
 

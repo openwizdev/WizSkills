@@ -3,6 +3,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -137,7 +138,10 @@ class Case(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def commit(self, message='change', **extra):
+    def commit(self, message='change', trailer='Built-by: claude-opus-5-5', **extra):
+        if trailer and not re.search(r'^(?:Built-by|Fixed-by):', message, re.I | re.M):
+            sep = '\n' if '\n\n' in message else '\n\n'
+            message = f'{message}{sep}{trailer}'
         self.git('add', '-A')
         self.git('commit', '-q', '-m', message, **extra)
 
@@ -1040,6 +1044,66 @@ class Identity(Case):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.remote_work('work-synth-thread').split()[0], self.git('rev-parse', 'HEAD').strip())
         self.assertTrue(ok_receipt.exists())
+
+    def test_push_refuses_non_merge_commit_without_family_trailer(self):
+        self.git('checkout', '-q', '-b', 'work-no-trailer', 'main')
+        self.write('src/export/run.py', 'x = 40\n')
+        self.commit('#9999: red: trailerless commit', trailer=None)
+        sha = self.git('rev-parse', 'HEAD').strip()
+        receipt = self.dir / 'r-no-trailer.txt'
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} is missing a Built-by: or '
+                                                'Fixed-by: model-family trailer; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-no-trailer'), receipt.exists()), ('', False))
+
+        self.write('src/export/run.py', 'x = 41\n')
+        self.commit('#9999: green: follow-up with trailer', trailer='Built-by: gemini-4-neon')
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} is missing a Built-by: or '
+                                                'Fixed-by: model-family trailer; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-no-trailer'), receipt.exists()), ('', False))
+
+        self.git('checkout', '-q', '-b', 'work-unknown-family', 'main')
+        self.write('src/export/run.py', 'x = 42\n')
+        self.commit('#9999: green: unknown model', trailer='Built-by: unknown-bot')
+        usha = self.git('rev-parse', 'HEAD').strip()
+        ureceipt = self.dir / 'r-unknown-family.txt'
+        code, out, err = self.run_ticket('push', str(ureceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {usha[:12]} Built-by:/Fixed-by: trailer '
+                                                'names no recognized model family; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-unknown-family'), ureceipt.exists()), ('', False))
+
+        self.git('checkout', '-q', '-b', 'work-body-only-trailer', 'main')
+        self.write('src/export/run.py', 'x = 43\n')
+        self.commit('#9999: Built-by: claude-opus-5-5 in body only\n\nBody paragraph without trailer block.',
+                    trailer=None)
+        bsha = self.git('rev-parse', 'HEAD').strip()
+        breceipt = self.dir / 'r-body-only.txt'
+        code, out, err = self.run_ticket('push', str(breceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {bsha[:12]} is missing a Built-by: or '
+                                                'Fixed-by: model-family trailer; nothing pushed'), err)
+
+        for idx, trailer in enumerate(('Built-by: gemini-4-neon', 'Fixed-by: OpenAI Codex sol-medium'), 1):
+            with self.subTest(trailer=trailer):
+                branch = f'work-ok-trailer-{idx}'
+                self.git('checkout', '-q', '-b', branch, 'main')
+                self.write('src/export/run.py', f'x = {50 + idx}\n')
+                self.commit(f'#9999: green: ok {idx}', trailer=trailer)
+                ok_receipt = self.dir / f'r-ok-trailer-{idx}.txt'
+                code, out, err = self.run_ticket('push', str(ok_receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(self.remote_work(branch).split()[0], self.git('rev-parse', 'HEAD').strip())
+
+        self.git('checkout', '-q', 'main')
+        self.write('src/other.py', 'y = 44\n')
+        self.commit('upstream without trailer', trailer=None)
+        self.git('push', '-q', 'origin', 'main')
+        self.git('checkout', '-q', '-b', 'work-merge-no-trailer', 'work-ok-trailer-1')
+        self.git('merge', '-q', '--no-edit', 'main')
+        mreceipt = self.dir / 'r-merge-no-trailer.txt'
+        code, out, err = self.run_ticket('push', str(mreceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.remote_work('work-merge-no-trailer').split()[0], self.git('rev-parse', 'HEAD').strip())
 
 
 class Seed(Case):

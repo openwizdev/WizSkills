@@ -9,6 +9,9 @@ def main():
     origin = os.environ.get('OPENWIZ_HOSTKEY_TEST_ORIGIN', '')
     request = json.loads(sys.stdin.read())
     hosts = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hosts.json')))
+    extra = os.environ.get('OPENWIZ_HOSTKEY_TEST_REGISTRY')
+    if extra:
+        hosts = dict(hosts, **json.load(open(extra)))
     if not origin.startswith('http://127.0.0.1:') or request.get('host') not in hosts:
         print(json.dumps({'error': 'the synthetic helper runs only against a fake host', 'next': 'run its tests'}))
         return 1

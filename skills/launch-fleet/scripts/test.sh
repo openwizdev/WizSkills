@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1163
+CASES=1166
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -1212,6 +1212,11 @@ EOF
 expect 'CHANGES on this head: findings to the builder' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))\n\nFull review by a synthetic reviewer.\n\n- **R1 [medium]** a finding")' -- check <<EOF
 findings #31 for #12 at $S31: tell its builder, thread thr_syn12
 EOF
+expect 'CHANGES on this head without green subject: findings to the builder' 0 check.json 'reviewing31 | pull(31; .headline = "#12: align install docs") | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))\n\nFull review by a synthetic reviewer.\n\n- **R1 [medium]** a finding")' -- check <<EOF
+findings #31 for #12 at $S31: tell its builder, thread thr_syn12
+EOF
+expect 'CHANGES on this head without green subject: findings already sent stays quiet' 0 check.json 'reviewing31 | pull(31; .headline = "#12: align install docs") | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))") | pr_say(31; 3103; "11:35"; "launch-fleet: findings sent \(sha(31))")' -- check < /dev/null
+expect 'CHANGES on an older head without green subject: WIP head stays quiet' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))") | pr_say(31; 3103; "11:35"; "launch-fleet: findings sent \(sha(31))") | pull(31; .head = ("31f" * 40)[:40] | .headline = "#12: wip fix")' -- check < /dev/null
 PARKED31='reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))\n\nFinal check of R2, by a synthetic reviewer.\n\nNext: park R2 as a decision for Jake.") | pr_say(31; 3103; "11:35"; "launch-fleet: parked \(sha(31)): R2 for Jake")'
 expect 'decision: a decision on a parked head wakes the fleet' 0 check.json "$PARKED31"' | pr_say(31; 3104; "11:40"; "**Orchestrator decision:** fix once more: R2 at \(sha(31)). Why: synthetic.")' -- check <<EOF
 decision #31 for #12 at $S31: Jake's answer in comment 3104; act on it as references/reviews.md says
@@ -4972,7 +4977,9 @@ expect 'merge admission: unapproved standalone PR without ready-for-agent stays 
 expect 'merge admission: standalone own-approved issue without ready-for-agent and no PR starts no builder' 0 check.json 'issue(70; .labels = []) | own_approval(70; 7001; "10:00")' -- check < /dev/null
 expect 'merge admission: short-SHA APPROVE without green in subject stays refused' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: short sha") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71)[:7])")' -- check < /dev/null
 expect 'merge admission: stale-head APPROVE without green in subject stays refused' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: stale sha") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(99))")' -- check < /dev/null
-expect 'merge admission: CHANGES verdict without green in subject stays held' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: changes pending") | pr_say(71; 7101; "11:10"; "VERDICT: CHANGES at \(sha(71))")' -- check < /dev/null
+expect 'merge admission: CHANGES verdict without green in subject routes to findings instead of merging' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: changes pending") | pr_say(71; 7101; "11:10"; "VERDICT: CHANGES at \(sha(71))")' -- check <<EOF
+findings #71 for #70 at $S71: tell its builder
+EOF
 
 ### Every case ran, and every call was a read
 

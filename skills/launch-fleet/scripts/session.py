@@ -613,6 +613,24 @@ class Session:
         found = FLAGS.fullmatch(r.stdout.strip())
         return (PROVIDERS.get(found[1]), found[2]) if found else None
 
+    def refused_families(self, p, head):
+        comments = [c['body'] for c in sorted(self.thread(p), key=lambda c: c['id'])]
+        return host.ops.refused_families_for_commit(comments, head)
+
+    def review_order_choice(self, built, refused):
+        argv = ['ops-starts.py', 'reviewer-order', '--repo', self.repo, '--built', built]
+        for family in refused:
+            argv.extend(['--refused', family])
+        r = script(*argv)
+        if r.returncode == 1:
+            return None
+        if r.returncode != 0:
+            raise NeedsYou('the models rule could not be read: %s'
+                           % ((r.stderr.strip().split('\n') or [''])[-1] or 'ops-starts.py exit %d' % r.returncode))
+        lines = [line.strip() for line in r.stdout.splitlines() if line.strip()]
+        found = FLAGS.fullmatch(lines[0]) if lines else None
+        return (PROVIDERS.get(found[1]), found[2]) if found else None
+
     def other_family_ok(self, built, harness):
         return harness in REVIEW_HARNESSES and harness != built
 
@@ -689,18 +707,44 @@ class Session:
         host_name = out[len('host: '):] if out.startswith('host: ') and out != 'host: none' else ''
         return self.driver_has_own_sandbox(host_name)
 
-    def review_row(self, built, choice):
+    def review_row(self, built, choice, fallback_text=None):
         if choice is None or not self.other_family_ok(built, choice[0]):
+            return None
+        if fallback_text is not None:
+            for harness, _, cli, row in self.identities(fallback_text):
+                if (harness, cli) == choice and row and (
+                        row.startswith('Reviewer fall-back ') or row in ('Reviewer', 'Builder')):
+                    return row
             return None
         r = script('ops-starts.py', 'host', '--repo', self.repo, REVIEWS[built])
         parts = r.stdout.strip().split(' ', 2)
         return (parts[2] if r.returncode == 0 and len(parts) == 3
                 and tuple(parts[:2]) == (cli_harness(choice[0]), choice[1]) else None)
 
-    def reviewer(self, p, n):
+    def reviewer(self, p, n, head=None):
         built = self.built(n)
-        row = self.review_choice(built)
+        refused = self.refused_families(p, head) if head else ()
+        row = self.review_order_choice(built, refused) if refused else self.review_choice(built)
         roster = self.roster_settings()
+        if refused:
+            if row is None:
+                raise NeedsYou('the review of #%s waits: ops-starts: reviewer-order waits: '
+                               'no independent-family reviewer available' % p)
+            if not self.other_family_ok(built, row[0]):
+                raise NeedsYou('the review of #%s waits: the models rule names no other-family reviewer' % p)
+            picked = self.review_row(built, row, roster[0]) if roster is not None else None
+            remote = self.remote_review_host(p, row, roster, picked)
+            cli = cli_harness(row[0])
+            local_other = bool(row[0] in REVIEW_HARNESSES and shutil.which(cli))
+            if remote or local_other:
+                if roster is None:
+                    return cli, row[1], 'other-family', []
+                if picked is None:
+                    raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
+                                   % (p, row[0]))
+                return cli, row[1], 'other-family', ['--row', picked]
+            raise NeedsYou("#%s's reviewer harness %s is not installed, so its review waits"
+                           % (n, row[0] or 'other-family'))
         picked = self.review_row(built, row) if roster is not None else None
         remote = self.remote_review_host(p, row, roster, picked)
         local_other = bool(
@@ -753,7 +797,7 @@ class Session:
                            "reviewer row of the Models table" % (p, recorded))
         return models.pop(), rows[0]
 
-    def reviewer_note_matches(self, p, n, note, built, selected, same):
+    def reviewer_note_matches(self, p, n, note, built, selected, same, refused=()):
         if driver(note['harness']) is not None:
             return driver(note['harness']) == selected
         roster = self.roster_settings()
@@ -762,10 +806,10 @@ class Session:
         if same:
             model, row = self.builder_model(p, n, built, roster)
         else:
-            choice = self.review_choice(built)
+            choice = self.review_order_choice(built, refused) if refused else self.review_choice(built)
             if not choice or choice[0] != selected:
                 return False
-            model, row = choice[1], self.review_row(built, choice)
+            model, row = choice[1], self.review_row(built, choice, roster[0] if refused else None)
         entry, effort = self.roster_assignment(roster, p, 'review-ticket', cli_harness(selected), model, row)
         return self.roster_note_matches(note, entry, effort)
 
@@ -791,7 +835,7 @@ class Session:
         return found
 
     def review(self, p, n, head, line=None):
-        harness, model, family, row = self.reviewer(p, n)
+        harness, model, family, row = self.reviewer(p, n, head)
         claim = self.claim(p, 'launch-fleet: review starting %s' % head, 'launch-fleet: review withdrawn %s' % head,
                            line=line)
         if not claim:
@@ -966,12 +1010,13 @@ class Session:
         else:
             same = False
         built = self.built(n)
+        refused = host.ops.refused_families_for_commit([c['body'] for c in comments], head)
         if same:
             if built not in OTHER:
                 return 'block', 'same-family review is not supported for %s-built pull requests' % built
             selected = built
         else:
-            row = self.review_choice(built)
+            row = self.review_order_choice(built, refused) if refused else self.review_choice(built)
             if not (row and self.other_family_ok(built, row[0])):
                 return 'block', 'the models rule names no other-family reviewer for %s-built pull requests' % built
             selected = row[0]
@@ -989,7 +1034,7 @@ class Session:
             return 'block', ("%d reviewer notes were posted on #%s since its reviewer started, so its selected "
                              "reviewer can't be told apart" % (len(notes), n))
         pr_url = notes[0][1].get('pr', '').lower() if notes else ''
-        harness_ok = bool(notes) and self.reviewer_note_matches(p, n, notes[0][1], built, selected, same)
+        harness_ok = bool(notes) and self.reviewer_note_matches(p, n, notes[0][1], built, selected, same, refused)
         if harness_ok and (not pr_url or pr_url == url.lower()):
             if notes[0][1]['state'] == 'working':
                 return 'wait', stamp(started[-1].get('created_at')), notes[0][0]['id']
@@ -1141,6 +1186,11 @@ class Session:
                 self.held.add(p)
         if not ready:
             return moved
+        if self.a.no_merge:
+            items = ', '.join('#%s for #%s at %s' % found.groups() for found in ready)
+            label = 'pull requests' if len(ready) > 1 else 'pull request'
+            raise NeedsYou('build-and-review-only (--no-merge): merge-ready %s %s; merge %s yourself, then carry on'
+                           % (label, items, 'them' if len(ready) > 1 else 'it'))
         self.batch(checks)
         encoded_checks = json.dumps(checks) if any(',' in c or c.startswith('[') for c in checks) else ','.join(checks)
         for found in ready:
@@ -1249,6 +1299,7 @@ def arguments(argv):
     entry.add_argument('--poll', type=float, default=10)
     entry.add_argument('--ci-poll', type=float, default=30)
     entry.add_argument('--idle', type=float, default=1800)
+    entry.add_argument('--no-merge', action='store_true')
     args = parser.parse_args(argv)
     if not REPO.fullmatch(args.repo) or args.repo.split('/')[1] in ('.', '..') or not NUMBER.fullmatch(args.spec):
         parser.error('expected OWNER/NAME and a positive spec number')

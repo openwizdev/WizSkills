@@ -70,6 +70,7 @@
 # stderr; never 1, which a CloudRoom loop's check takes as "nothing due".
 
 die() { printf 'fleet.sh: %s\n' "$*" >&2; exit 2; }
+back_off() { printf 'fleet.sh: backing off: %s\n' "$*" >&2; exit 0; }
 usage() { die "usage: fleet.sh [check | frontier | holds | every | claim NUMBER|OWNER/NAME#NUMBER COMMENT_ID | wake NUMBER... | spec NUMBER]"; }
 is_number() { case $1 in '' | *[!0-9]*) return 1 ;; esac; }
 
@@ -181,10 +182,43 @@ fi
 RECORD=''
 
 
+repo_lookup_failed() {
+  out=$1 err=$2
+  if [ -s "$out" ] && jq -e 'any(.errors[]?.type; . == "RATE_LIMIT" or . == "RATE_LIMITED")' "$out" > /dev/null 2>&1; then
+    back_off "GitHub's allowance has run out during repository lookup; retry after it resets, or set GH_REPO=owner/name"
+  fi
+  if [ -s "$err" ] && jq -e 'any(.errors[]?.type; . == "RATE_LIMIT" or . == "RATE_LIMITED")' "$err" > /dev/null 2>&1; then
+    back_off "GitHub's allowance has run out during repository lookup; retry after it resets, or set GH_REPO=owner/name"
+  fi
+  if grep -iEq '(^|[^[:alnum:]_])(api[[:space:]]+rate[[:space:]]+limit|secondary[[:space:]]+rate[[:space:]]+limit|rate[[:space:]]+limit([[:space:]]+already)?[[:space:]]+exceeded|rate_limited?|http[[:space:]]+429|too[[:space:]]+many[[:space:]]+requests)([^[:alnum:]_]|$)' "$out" "$err" 2> /dev/null; then
+    back_off "GitHub's allowance has run out during repository lookup; retry after it resets, or set GH_REPO=owner/name"
+  fi
+  if grep -iEq 'not a git repository|no git remotes found|none of the git remotes|known github host|failed to find git remotes|could not determine base repository' "$err" 2> /dev/null; then
+    die "this folder has no usable GitHub remote; run inside a GitHub clone or set GH_REPO=owner/name"
+  fi
+  if ! grep -iEq 'graphql:|http[[:space:]]+[45][0-9][0-9]|gh auth|timed out|timeout|connection|network|could not resolve to a repository' "$err" 2> /dev/null; then
+    if command -v git > /dev/null 2>&1; then
+      wt=$(git rev-parse --is-inside-work-tree 2> /dev/null) || wt=''
+      if [ "$wt" != true ]; then
+        die "this folder has no usable GitHub remote; run inside a GitHub clone or set GH_REPO=owner/name"
+      fi
+      remotes=$(git remote 2> /dev/null) || remotes=''
+      if [ -z "$remotes" ]; then
+        die "this folder has no usable GitHub remote; run inside a GitHub clone or set GH_REPO=owner/name"
+      fi
+    fi
+  fi
+  die "GitHub repository lookup failed for this checkout; retry, or set GH_REPO=owner/name"
+}
+
 REPO=${GH_REPO:-}
 discovery=''
 if [ -z "$REPO" ]; then
-  REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner) || die "set GH_REPO=owner/name, or run inside a clone"
+  if ! gh repo view --json nameWithOwner --jq .nameWithOwner > "$TMP/repo.out" 2> "$TMP/repo.err"; then
+    repo_lookup_failed "$TMP/repo.out" "$TMP/repo.err"
+  fi
+  REPO=$(cat "$TMP/repo.out")
+  [ -n "$REPO" ] || die "GitHub repository lookup failed for this checkout; retry, or set GH_REPO=owner/name"
   discovery="repository discovery GraphQL cost unmeasured"
 fi
 case $REPO in
@@ -380,10 +414,6 @@ query() {
 }' ;;
   esac
 }
-
-# back_off WHY: stop quietly, since GitHub's allowance is low: one line on
-# stderr, nothing on stdout, exit 0.
-back_off() { printf 'fleet.sh: backing off: %s\n' "$*" >&2; exit 0; }
 
 stop() {
   printf 'fleet.sh: backing off: %s\n' "$*" >&2

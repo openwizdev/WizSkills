@@ -3050,6 +3050,99 @@ class OneSetupPullRequest(unittest.TestCase):
         self.assertEqual(ModelsTable.models(self, branch['docs/agents/fleet.md'])['Builder'], OPUS)
         self.assertNotIn('Harness permission mode', branch['docs/agents/fleet.md'])
 
+    def wrap_repo_view(self, j, exit_code=1, stdout='', stderr=''):
+        script = j.dir / 'repo_view_gh.py'
+        script.write_text(
+            'import os, sys\n'
+            'if sys.argv[1:] == ["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]:\n'
+            '    sys.stdout.write(%r)\n'
+            '    sys.stderr.write(%r)\n'
+            '    sys.exit(%d)\n'
+            'os.execv(sys.executable, [sys.executable, "-I", "-S", %r, *sys.argv[1:]])\n'
+            % (stdout, stderr, exit_code, str(FAKE_GH))
+        )
+        gh = j.dir / 'bin/gh'
+        gh.write_text('#!/bin/sh\nexec "%s" -I -S "%s" "$@"\n' % (sys.executable, script))
+        gh.chmod(0o755)
+
+    def run_helper_in(self, j, args, cwd, drop_gh_repo=False):
+        env = j.env()
+        if drop_gh_repo:
+            env.pop('GH_REPO', None)
+        argv = [sys.executable, '-I', str(HELPER), *args, '--state', str(j.state)]
+        return subprocess.run(argv, env=env, capture_output=True, text=True, cwd=cwd, timeout=120)
+
+    def test_connect_and_launch_explain_rate_limited_checkout_lookup(self):
+        for case, out, err in (
+            ('stderr', '', 'GraphQL: API rate limit already exceeded\n'),
+            ('structured', json.dumps({'errors': [{'type': 'RATE_LIMIT', 'message': 'API rate limit exceeded'}]}), ''),
+        ):
+            with self.subTest(case=case):
+                j = self.road()
+                before = j.state.read_text()
+                self.wrap_repo_view(j, exit_code=1, stdout=out, stderr=err)
+                connect = self.run_helper_in(j, ['defaults', '--options', str(j.options)], j.dir, drop_gh_repo=True)
+                self.assertEqual(connect.returncode, 1, connect.stdout + connect.stderr)
+                self.assertIn('rate limit', connect.stdout.lower())
+                self.assertIn('reset', connect.stdout.lower())
+                self.assertIn('again', connect.stdout.lower())
+                self.assertNotIn('no usable GitHub remote', connect.stdout)
+                self.assertNotIn('GraphQL:', connect.stdout)
+                self.assertEqual(j.state.read_text(), before)
+        j = Journey(self)
+        j.replay(until='launch')
+        before = j.state.read_text()
+        self.wrap_repo_view(j, exit_code=1, stderr='GraphQL: API rate limit already exceeded\n')
+        launch_res = self.run_helper_in(j, ['launch', '--spec', '900'], j.dir, drop_gh_repo=True)
+        self.assertEqual(launch_res.returncode, 1, launch_res.stdout + launch_res.stderr)
+        self.assertIn('rate limit', launch_res.stdout.lower())
+        self.assertIn('reset', launch_res.stdout.lower())
+        self.assertNotIn('no usable GitHub remote', launch_res.stdout)
+        self.assertEqual(j.state.read_text(), before)
+        self.assertEqual(j.spawns() + j.logged(), [])
+
+    def test_checkout_lookup_distinguishes_missing_remote_api_failure_and_mismatch(self):
+        j = self.road()
+        before = j.state.read_text()
+        self.wrap_repo_view(
+            j, exit_code=1,
+            stderr='none of the git remotes configured for this repository point to a known GitHub host\n',
+        )
+        no_gh = self.run_helper_in(j, ['defaults', '--options', str(j.options)], j.dir, drop_gh_repo=True)
+        self.assertEqual(no_gh.returncode, 1, no_gh.stdout + no_gh.stderr)
+        self.assertIn('no usable GitHub remote', no_gh.stdout)
+        self.assertIn(REPO, no_gh.stdout)
+        self.assertEqual(j.state.read_text(), before)
+
+        plain = Path(tempfile.mkdtemp(prefix='plain-'))
+        self.addCleanup(shutil.rmtree, plain, True)
+        self.wrap_repo_view(j, exit_code=1, stderr='planted failure: repo view\n')
+        outside = self.run_helper_in(j, ['defaults', '--options', str(j.options)], plain, drop_gh_repo=True)
+        self.assertEqual(outside.returncode, 1, outside.stdout + outside.stderr)
+        self.assertIn('no usable GitHub remote', outside.stdout)
+
+        noremote = Path(tempfile.mkdtemp(prefix='noremote-'))
+        self.addCleanup(shutil.rmtree, noremote, True)
+        j.git('init', '-q', '-b', 'main', str(noremote))
+        no_remote = self.run_helper_in(j, ['defaults', '--options', str(j.options)], noremote, drop_gh_repo=True)
+        self.assertEqual(no_remote.returncode, 1, no_remote.stdout + no_remote.stderr)
+        self.assertIn('no usable GitHub remote', no_remote.stdout)
+
+        self.wrap_repo_view(j, exit_code=1, stderr='GraphQL: HTTP 502 Bad Gateway\n')
+        transient = self.run_helper_in(j, ['defaults', '--options', str(j.options)], j.dir, drop_gh_repo=True)
+        self.assertEqual(transient.returncode, 1, transient.stdout + transient.stderr)
+        self.assertIn('lookup failed', transient.stdout.lower())
+        self.assertNotIn('no usable GitHub remote', transient.stdout)
+        self.assertNotIn('HTTP 502', transient.stdout)
+        self.assertEqual(j.state.read_text(), before)
+
+        self.wrap_repo_view(j, exit_code=0, stdout='fork-owner/synthetic-demo\n')
+        fork = self.run_helper_in(j, ['defaults', '--options', str(j.options)], j.dir, drop_gh_repo=True)
+        self.assertEqual(fork.returncode, 5, fork.stdout + fork.stderr)
+        self.assertIn('fork-owner/synthetic-demo', fork.stdout)
+        self.assertIn(REPO, fork.stdout)
+        self.assertEqual(j.state.read_text(), before)
+
 
 if __name__ == '__main__':
     unittest.main()

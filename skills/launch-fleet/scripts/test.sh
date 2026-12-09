@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1159
+CASES=1166
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -4864,6 +4864,95 @@ if selected 'FR9: a saved full read never replays a spec done line, so a new fol
     else bad "$name" "run 3 printed $(head -c 300 "$d/out-3")"; fi
   else bad "$name" "${gi1_why:-setup}"; fi
 fi
+
+repo_lookup_case() {
+  name=$1 want_status=$2 dir_kind=$3 gh_mode=$4 want_err=$5
+  selected "$name" || return
+  take || return 0
+  cases=$((cases + 1))
+  d=$tmp/repo-lookup-$cases
+  if ! mkdir -p "$d/bin" "$d/plain" "$d/clone" "$d/noremote"; then
+    bad "$name" "setup"
+    return
+  fi
+  if ! world check.json 'merge12' "$d" > "$d/world.json"; then
+    bad "$name" "fixture"
+    return
+  fi
+  if ! (git -C "$d/clone" init -q && git -C "$d/clone" remote add origin https://github.com/synthetic-owner/synthetic-repo.git && git -C "$d/noremote" init -q); then
+    bad "$name" "git setup"
+    return
+  fi
+  cat > "$d/bin/gh" <<EOF
+#!/bin/sh
+if [ "\$*" = "repo view --json nameWithOwner --jq .nameWithOwner" ]; then
+  printf 'repo view\n' >> "\$FAKE_GH_LOG"
+  case "$gh_mode" in
+    rate-stderr) printf 'GraphQL: API rate limit already exceeded\n' >&2; exit 1 ;;
+    rate-json) printf '{"errors":[{"type":"RATE_LIMIT","message":"API rate limit exceeded"}]}\n'; exit 1 ;;
+    no-github-host) printf 'none of the git remotes configured for this repository point to a known GitHub host\n' >&2; exit 1 ;;
+    http-502) printf 'GraphQL: HTTP 502 Bad Gateway\n' >&2; exit 1 ;;
+    generic) printf 'planted failure: repo view\n' >&2; exit 1 ;;
+  esac
+fi
+exec "$tmp/bin/gh" "\$@"
+EOF
+  chmod +x "$d/bin/gh" || { bad "$name" "chmod"; return; }
+  run_dir=$d/$dir_kind
+  if [ "$gh_mode" = explicit-ok ]; then
+    (cd "$run_dir" && env PATH="$d/bin:$tmp/bin:$PATH" GH_REPO=synthetic-owner/synthetic-repo \
+      OPENWIZ_STATE_DIR="$d/no-installation" FAKE_GH_WORLD="$d/world.json" FAKE_GH_LOG="$d/gh.log" \
+      LAUNCH_FLEET_NOW=$NOW LAUNCH_FLEET_CACHE="$d/cache" LAUNCH_FLEET_REVISION="$FIX/revision.sh" \
+      /bin/sh "$FLEET" spec 10 > "$d/out" 2> "$d/err")
+    rc=$?
+    if [ "$rc" != 0 ] || [ "$(cat "$d/out")" != 'start #13: W3: widget page (spec #10)' ] || [ "$(grep -c '^repo view$' "$d/gh.log" 2>/dev/null)" != 0 ]; then
+      bad "$name" "exit $rc; out=$(head -c 200 "$d/out"); err=$(head -c 200 "$d/err")"
+      return
+    fi
+    echo "ok   $name"
+    return
+  fi
+  (cd "$run_dir" && env -u GH_REPO PATH="$d/bin:$tmp/bin:$PATH" \
+    OPENWIZ_STATE_DIR="$d/no-installation" FAKE_GH_WORLD="$d/world.json" FAKE_GH_LOG="$d/gh.log" \
+    LAUNCH_FLEET_NOW=$NOW LAUNCH_FLEET_CACHE="$d/cache" LAUNCH_FLEET_REVISION="$FIX/revision.sh" \
+    /bin/sh "$FLEET" spec 10 > "$d/out" 2> "$d/err")
+  rc=$?
+  if [ "$rc" != "$want_status" ]; then
+    bad "$name" "exit $rc, not $want_status; stdout: $(head -c 200 "$d/out"); stderr: $(head -c 200 "$d/err")"
+    return
+  fi
+  if [ -s "$d/out" ]; then
+    bad "$name" "stdout is not empty: $(head -c 200 "$d/out")"
+    return
+  fi
+  if [ "$(cat "$d/err")" != "$want_err" ]; then
+    bad "$name" "stderr was '$(cat "$d/err")', want '$want_err'"
+    return
+  fi
+  if [ -e "$d/cache" ]; then
+    bad "$name" "cache directory created on unresolved lookup"
+    return
+  fi
+  if [ "$(wc -l < "$d/gh.log" | tr -d ' ')" != 1 ]; then
+    bad "$name" "expected 1 gh call, got $(cat "$d/gh.log")"
+    return
+  fi
+  echo "ok   $name"
+}
+
+repo_lookup_case 'repo lookup: rate-limited stderr backs off safely in a valid clone' 0 clone rate-stderr \
+  "fleet.sh: backing off: GitHub's allowance has run out during repository lookup; retry after it resets, or set GH_REPO=owner/name"
+repo_lookup_case 'repo lookup: structured GraphQL RATE_LIMIT backs off safely in a valid clone' 0 clone rate-json \
+  "fleet.sh: backing off: GitHub's allowance has run out during repository lookup; retry after it resets, or set GH_REPO=owner/name"
+repo_lookup_case 'repo lookup: transient API failure in a valid clone never blames the checkout' 2 clone http-502 \
+  "fleet.sh: GitHub repository lookup failed for this checkout; retry, or set GH_REPO=owner/name"
+repo_lookup_case 'repo lookup: non-GitHub remote fails with missing remote diagnostic' 2 clone no-github-host \
+  "fleet.sh: this folder has no usable GitHub remote; run inside a GitHub clone or set GH_REPO=owner/name"
+repo_lookup_case 'repo lookup: non-git folder fails with missing remote diagnostic' 2 plain generic \
+  "fleet.sh: this folder has no usable GitHub remote; run inside a GitHub clone or set GH_REPO=owner/name"
+repo_lookup_case 'repo lookup: git repo with no remotes fails with missing remote diagnostic' 2 noremote generic \
+  "fleet.sh: this folder has no usable GitHub remote; run inside a GitHub clone or set GH_REPO=owner/name"
+repo_lookup_case 'repo lookup: explicit GH_REPO skips checkout lookup and keeps behavior' 0 clone explicit-ok ''
 
 S71=$(sha 71)
 expect 'merge admission: standalone own-approved PR without ready-for-agent merges on check' 0 check.json 'issue(70; .labels = ["needs-triage"]) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "#70: fix wording, green") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check <<EOF

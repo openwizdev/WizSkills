@@ -2226,6 +2226,60 @@ def ensure_routing(directory, repo, existing):
     return env
 
 
+RATE_LIMIT_RE = re.compile(
+    r'(?:^|[^A-Za-z0-9_])(?:api\s+rate\s+limit|secondary\s+rate\s+limit|'
+    r'rate\s+limit(?:\s+already)?\s+exceeded|rate_limited?|http\s+429|too\s+many\s+requests)(?:[^A-Za-z0-9_]|$)',
+    re.I,
+)
+NO_REMOTE_RE = re.compile(
+    r'not a git repository|no git remotes found|none of the git remotes|'
+    r'known github host|failed to find git remotes|could not determine base repository',
+    re.I,
+)
+API_FAILURE_RE = re.compile(
+    r'graphql:|http\s+[45][0-9]{2}|gh auth|timed out|timeout|connection|network|could not resolve to a repository',
+    re.I,
+)
+
+
+def has_rate_limit(text):
+    if RATE_LIMIT_RE.search(text):
+        return True
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return False
+    errors = parsed.get('errors') if isinstance(parsed, dict) else None
+    return isinstance(errors, list) and any(
+        isinstance(item, dict) and item.get('type') in ('RATE_LIMIT', 'RATE_LIMITED') for item in errors
+    )
+
+
+def checkout_lookup_error(result, env, recorded):
+    if result is None:
+        return ('GitHub repository lookup failed for this checkout; check your GitHub login and network, '
+                'then run this again; ' + NOTHING)
+    out = result.stdout.decode('utf-8', 'replace')
+    err = result.stderr.decode('utf-8', 'replace')
+    if has_rate_limit(out) or has_rate_limit(err):
+        return ("GitHub's rate limit stopped reading which repository this checkout is; "
+                'wait for it to reset and run this again; ' + NOTHING)
+    if NO_REMOTE_RE.search(err):
+        return 'This folder has no usable GitHub remote; run from a GitHub clone of %s; %s' % (recorded, NOTHING)
+    if not API_FAILURE_RE.search(err):
+        work_tree = run(['git', 'rev-parse', '--is-inside-work-tree'], env, timeout=10)
+        if work_tree is not None:
+            if work_tree.returncode != 0 or work_tree.stdout.strip() != b'true':
+                return 'This folder has no usable GitHub remote; run from a GitHub clone of %s; %s' % (
+                    recorded, NOTHING)
+            remotes = run(['git', 'remote'], env, timeout=10)
+            if remotes is not None and remotes.returncode == 0 and not remotes.stdout.strip():
+                return 'This folder has no usable GitHub remote; run from a GitHub clone of %s; %s' % (
+                    recorded, NOTHING)
+    return ('GitHub repository lookup failed for this checkout; check your GitHub login and network, '
+            'then run this again; ' + NOTHING)
+
+
 def repository(recorded):
     """The environment for every read and run, once the checkout is the recorded repository."""
     if not recorded:
@@ -2236,8 +2290,11 @@ def repository(recorded):
         raise Exit(5, 'GH_REPO names %s, but this onboarding is for %s; %s' % (named, recorded, NOTHING))
     result = run(['gh', 'repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], env)
     if result is None or result.returncode != 0:
-        raise Exit(1, 'Could not read which repository this checkout is; ' + NOTHING)
+        raise Exit(1, checkout_lookup_error(result, env, recorded))
     here = result.stdout.decode('utf-8', 'replace').strip()
+    if not here:
+        raise Exit(1, 'GitHub repository lookup failed for this checkout; check your GitHub login and network, '
+                      'then run this again; ' + NOTHING)
     if here != recorded:
         raise Exit(5, 'This checkout is %s, but this onboarding is for %s; %s' % (here, recorded, NOTHING))
     env['GH_REPO'] = recorded

@@ -11,9 +11,6 @@
   brief.py tick OWNER/NAME ORCHESTRATOR_THREAD      the project's safety-net loop
   brief.py wakes OWNER/NAME ORCHESTRATOR_THREAD     the project's webhook loop
 
-A loop prompt is private routing: it may name the orchestrator's thread, which
-never goes into a public record.
-
 Exit 2 and print nothing for an unknown kind or a malformed target. The
 skill-file lookup belongs to the recipient, so it is printed unexpanded.
 """
@@ -53,7 +50,7 @@ HARNESS_SKILL_PATHS = (
 )
 WIZSKILLS_REPO = 'https://github.com/openwizdev/WizSkills.git'
 SEMVER = r'[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?'
-WIZSKILLS_VERSION = '0.5.0'
+WIZSKILLS_VERSION = '0.6.0'
 SHARED_SKILL_ROOTS = ("Every harness also reads HOME/.agents/skills, the project's .agents/skills, "
                       'and $HOME/wizskills/skills.')
 
@@ -94,16 +91,18 @@ FORMS = {
               'section, first wake.'),
     'wake': ([N, REPO],
              'Fleet wake for spec {1}#{0}. Use the launch-fleet skill. {f}; do its Fleet threads section, Each wake.'),
-    'tick': ([REPO, r'thr_[A-Za-z0-9_-]+'],
+    'tick': ([REPO],
              "You are a launch-fleet tick for {0}. Use the launch-fleet skill. {f}; do its Each wake section for the "
-             "due lines below. The orchestrator's thread is {1}."),
-    'wakes': ([REPO, r'thr_[A-Za-z0-9_-]+'],
+             "due lines below."),
+    'wakes': ([REPO],
               "You are a launch-fleet tick for {0}, woken by GitHub's messages. Use the launch-fleet skill. {f}; do its "
-              "Each wake section for the messages below. The orchestrator's thread is {1}."),
+              "Each wake section for the messages below."),
 }
 
+LEGACY_THREAD = r'thr_[A-Za-z0-9_-]+'
 PASS_REPO = (" Every ticket and pull request above is written as OWNER/NAME#N: pass that OWNER/NAME with `--repo` on "
              "every `gh` command (in `gh api`, as the `repos/OWNER/NAME/` path), never your sandbox's own repository.")
+REPORT_TARGET = ' Report every result only to its GitHub record, and file a Needs-you card when the owner is needed.'
 
 REQUESTERS = {'builder': ('builder-{0}', None), 'fresh': ('builder-{0}', None), 'reviewer': ('reviewer-{0}', None),
               're-check': ('reviewer-{0}', None), 'diagnose': ('diagnose', None), 'fleet': ('fleet-{0}', '{1}'),
@@ -160,6 +159,10 @@ def main(argv):
     same_family = len(argv) == 4 and argv[0] == 'reviewer' and argv[3] == 'same-family'
     if same_family:
         argv = argv[:3]
+    if len(argv) == 3 and argv[0] in ('tick', 'wakes'):
+        if not re.fullmatch(LEGACY_THREAD, argv[2]):
+            return 2
+        argv = argv[:2]
     form = FORMS.get(argv[0]) if argv else None
     if form is None or len(argv) - 1 != len(form[0]) \
             or not all(re.fullmatch(p, a) for p, a in zip(form[0], argv[1:])):
@@ -170,7 +173,7 @@ def main(argv):
                                       ('f', 'launch-fleet'))})
     if same_family:
         brief += ' Put "same-family review" on the line immediately below the VERDICT header.'
-    brief += PASS_REPO + token_step(argv[0], argv[1:])
+    brief += PASS_REPO + REPORT_TARGET + token_step(argv[0], argv[1:])
     print(brief + (snapshot_block(snapshot, argv[1]) if snapshot else ''))
     return 0
 

@@ -1,7 +1,7 @@
 ---
 name: jev
 description: "Reach for TypeSafe Jev for a typed judgment: prompt-and-parse, keyword or regex matching, brittle heuristics, routing, classification, or a done, safe, or which-one call."
-version: 0.1.0
+version: 0.2.0
 ---
 
 # Jev

@@ -1,7 +1,7 @@
 ---
 name: launch-fleet
 description: Launch fleets and move approved tickets through build, review and merge. Use when a plan graph is approved, a fleet wakes or you need to see what is due.
-version: 1.0.0
+version: 2.0.0
 ---
 
 # Launch fleet

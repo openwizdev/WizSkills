@@ -1,0 +1,51 @@
+{
+  "schema": "openwiz.close-the-loop.run.v1",
+  "period": {"start": "2031-01-01T00:00:00Z", "end": "2031-01-08T00:00:00Z"},
+  "repos": {"synthetic-garden": "synthetic-owner/synthetic-garden-work", "synthetic-bakery": "synthetic-owner/synthetic-bakery-work"},
+  "recaps": [
+    {
+      "schema": "openwiz.context-engine.v1",
+      "kind": "recap",
+      "pillar": "synthetic-garden",
+      "period": {"start": "2031-01-01T00:00:00Z", "end": "2031-01-08T00:00:00Z"},
+      "text": "Ada Invented asked on 2 January for the tomato seeds to be ordered before Friday, and Bo Madeup ordered them the same morning and saved the receipt as proof-seeds, so the planting plan for the week holds. On 3 January Ada reported that the north bed keeps flooding and asked for the drainage fix to be tracked; it is now an issue in the garden work repository so it is not lost between chats. On 4 January Cy Fictional asked whether to water at night or wait until morning and could not decide; that choice is left to the owner as a question with a recommendation to wait until morning, since night watering on a flooding bed adds to the drainage problem.",
+      "citations": [
+        {"source": "synthetic-chat", "conversation": "garden-chat", "message_id": "m1"},
+        {"source": "synthetic-chat", "conversation": "garden-chat", "message_id": "m2"},
+        {"source": "synthetic-chat", "conversation": "garden-chat", "message_id": "m3"},
+        {"source": "synthetic-chat", "conversation": "garden-chat", "message_id": "m4"}
+      ]
+    },
+    {
+      "schema": "openwiz.context-engine.v1",
+      "kind": "recap",
+      "pillar": "synthetic-bakery",
+      "period": {"start": "2031-01-01T00:00:00Z", "end": "2031-01-08T00:00:00Z"},
+      "text": "Dee Pretend asked on 2 January for confirmation of the Saturday rye order; no confirmation went out in the period, so a reply is drafted and waits for the owner's approval. On 5 January Dee withdrew an older sourdough note as a duplicate, which closes that thread without further work.",
+      "citations": [
+        {"source": "synthetic-chat", "conversation": "bakery-chat", "message_id": "m1"},
+        {"source": "synthetic-chat", "conversation": "bakery-chat", "message_id": "m2"}
+      ]
+    }
+  ],
+  "items": [
+    {"pillar": "synthetic-garden", "kind": "ask",
+     "citations": [{"source": "synthetic-chat", "conversation": "garden-chat", "message_id": "m1"}, {"source": "synthetic-chat", "conversation": "garden-chat", "message_id": "m2"}],
+     "record": {"schema": "openwiz.context-engine.v1", "kind": "ledger-item", "id": "item-seeds", "state": {"kind": "Done", "proof": {"record": "proof-seeds"}}}},
+    {"pillar": "synthetic-garden", "kind": "ask",
+     "citations": [{"source": "synthetic-chat", "conversation": "garden-chat", "message_id": "m3"}],
+     "record": {"schema": "openwiz.context-engine.v1", "kind": "ledger-item", "id": "item-drainage", "state": {"kind": "Ticketed", "issue": "https://github.com/synthetic-owner/synthetic-garden-work/issues/12"}}},
+    {"pillar": "synthetic-garden", "kind": "question",
+     "citations": [{"source": "synthetic-chat", "conversation": "garden-chat", "message_id": "m4"}],
+     "record": {"schema": "openwiz.context-engine.v1", "kind": "ledger-item", "id": "item-watering", "state": {"kind": "Decide", "question": "Water the garden at night or wait until morning?", "recommendation": "Wait until morning: night watering adds to the north bed's flooding."}}},
+    {"pillar": "synthetic-bakery", "kind": "ask",
+     "citations": [{"source": "synthetic-chat", "conversation": "bakery-chat", "message_id": "m1"}],
+     "record": {"schema": "openwiz.context-engine.v1", "kind": "ledger-item", "id": "item-rye", "state": {"kind": "Reply", "draft": "Hi Dee, the Saturday rye order is confirmed.", "approval": "pending", "sent_by_engine": false}}},
+    {"pillar": "synthetic-bakery", "kind": "promise",
+     "citations": [{"source": "synthetic-chat", "conversation": "bakery-chat", "message_id": "m2"}],
+     "record": {"schema": "openwiz.context-engine.v1", "kind": "ledger-item", "id": "item-sourdough", "state": {"kind": "Drop", "reason": "Dee withdrew the sourdough note as a duplicate."}}}
+  ],
+  "commands": [
+    ["gh", "issue", "create", "--repo", "synthetic-owner/synthetic-garden-work", "--title", "Fix the north bed drainage", "--body-file", "drainage.md"]
+  ]
+}

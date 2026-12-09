@@ -8,6 +8,7 @@ One folder for each skill: `skills/<name>/SKILL.md`, its `agents/openai.yaml`, a
 | [`agent-pr`](agent-pr/SKILL.md) |
 | [`ask-wiz`](ask-wiz/SKILL.md) |
 | [`build-ticket`](build-ticket/SKILL.md) |
+| [`close-the-loop`](close-the-loop/SKILL.md) |
 | [`diagnose`](diagnose/SKILL.md) |
 | [`drivers`](drivers/SKILL.md) |
 | [`dream-cycle`](dream-cycle/SKILL.md) |
@@ -21,6 +22,7 @@ One folder for each skill: `skills/<name>/SKILL.md`, its `agents/openai.yaml`, a
 | [`image`](image/SKILL.md) |
 | [`install`](install/SKILL.md) |
 | [`jev`](jev/SKILL.md) |
+| [`keys`](keys/SKILL.md) |
 | [`launch-fleet`](launch-fleet/SKILL.md) |
 | [`research`](research/SKILL.md) |
 | [`review-ticket`](review-ticket/SKILL.md) |

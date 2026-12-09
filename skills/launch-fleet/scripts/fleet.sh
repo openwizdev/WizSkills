@@ -2152,8 +2152,9 @@ def ticket_lines_now($s): . as $t
               and ($p0_green or $p0_verdict)) as $default_merge_handback
            | (($subject | test("\\bgreen\\b"; "i")) or $default_merge_handback) as $handback
            | ($verdict != null and $verdict.verdict == "APPROVE" and $verdict.commit == $head) as $approved
+           | ($verdict != null and $verdict.verdict == "CHANGES" and $verdict.commit == $head) as $changes
            | [$p.comments.nodes[] | select(.body | has_head_verdict($head)) | .databaseId] as $reported
-           | if ($handback | not) and ($approved | not) and $ci != "failed" then empty
+           | if ($handback | not) and ($approved | not) and ($changes | not) and $ci != "failed" then empty
              elif $ci == "unreadable" then
                look($p.number; $rs; "can'"'"'t read required CI checks for \($p.repository.nameWithOwner) from docs/agents/fleet.md")
              elif $ci != "green" then

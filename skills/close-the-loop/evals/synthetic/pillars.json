@@ -1,0 +1,8 @@
+{
+  "schema": "openwiz.context-engine.v1",
+  "kind": "pillars",
+  "pillars": {
+    "synthetic-garden": {"name": "Synthetic garden", "description": "Invented planting work."},
+    "synthetic-bakery": {"name": "Synthetic bakery", "description": "Invented bread orders."}
+  }
+}

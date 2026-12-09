@@ -50,6 +50,7 @@ SUITES = {
                     ['python3', '-I', 'skills/dream-cycle/test/test_links.py']],
     'where-are-we': [['python3', '-I', 'skills/where-are-we/test/test_read_github.py']],
     'handoff': [['python3', '-I', 'skills/handoff/test/test_handoff.py']],
+    'close-the-loop': [['python3', '-I', 'skills/close-the-loop/test/test_eval.py']],
     'home': [['python3', '-I', 'skills/home/tests/test_home.py']],
     'keys': [['python3', '-I', 'skills/keys/test/test_keys.py'],
              ['python3', '-I', 'skills/keys/test/test_evals.py']],
@@ -144,6 +145,7 @@ ORIGINAL = "**Source:** new, original to OpenWiz. Not adapted from Matt Pocock's
 SOURCE_LINES = {
     'agent-issue': ORIGINAL,
     'agent-pr': ORIGINAL,
+    'close-the-loop': ORIGINAL,
     'drivers': ORIGINAL,
     'dream-cycle': ORIGINAL,
     'role-call': ORIGINAL,

@@ -1078,7 +1078,6 @@ class Review(unittest.TestCase):
                     f"printed `FAILED (failures=1)`.\n\n## Facts\n\n- **Head:** `{head}`\n"
                     f"- **Tests:** `test_export_refuses`. catches: a second export overwriting the first.\n")
 
-        # 1. Missing trailer at head
         work, bad_sha = self.hand_back("raise FileExistsError('cookbook.zip')", trailer=None)
         out = self.builder_pass(work, desc(bad_sha))
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
@@ -1087,7 +1086,6 @@ class Review(unittest.TestCase):
             "self-check: 1 miss",
         ])
 
-        # 2. Earlier trailerless commit under a valid head (fix-round / multi-commit pattern)
         (work / "export.py").write_text("def export():\n    raise FileExistsError('cookbook2.zip')\n")
         git(work, "commit", "-qam", "#41 green: follow-up\n\nBuilt-by: gemini-4-neon")
         head2 = git(work, "rev-parse", "HEAD")
@@ -1098,7 +1096,6 @@ class Review(unittest.TestCase):
             "self-check: 1 miss",
         ])
 
-        # 3. Built-by outside the trailer block (body only)
         work, body_sha = self.hand_back("raise FileExistsError('cookbook.zip')",
                                         trailer="Built-by: claude-opus-5-5 in body only.\n\nPlain paragraph.")
         out = self.builder_pass(work, desc(body_sha))
@@ -1108,7 +1105,6 @@ class Review(unittest.TestCase):
             "self-check: 1 miss",
         ])
 
-        # 4. Unrecognized model family
         work, unk_sha = self.hand_back("raise FileExistsError('cookbook.zip')", trailer="Built-by: unknown-bot")
         out = self.builder_pass(work, desc(unk_sha))
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
@@ -1117,14 +1113,12 @@ class Review(unittest.TestCase):
             "self-check: 1 miss",
         ])
 
-        # 5. Valid Built-by and Fixed-by trailers pass
         for trailer in ("Built-by: gemini-4-neon", "Fixed-by: Anthropic Claude opus-high"):
             with self.subTest(trailer=trailer):
                 work, ok_sha = self.hand_back("raise FileExistsError('cookbook.zip')", trailer=trailer)
                 out = self.builder_pass(work, desc(ok_sha))
                 self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stdout + out.stderr)
 
-        # 6. Merge commit without a trailer passes
         upstream = self.root / "upstream"
         (upstream / "other.py").write_text("x = 1\n")
         git(upstream, "add", "-A")

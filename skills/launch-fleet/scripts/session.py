@@ -65,6 +65,7 @@ STATE = Path.home() / '.local/state/openwiz-heartbeat'
 TIMEOUT = 1000
 VERDICT = re.compile(r'VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})')
 FAMILY = re.compile(r'Driver review: (other-family|same-family)')
+USAGE_LIMIT = re.compile(r'\busage limit\b', re.I)
 GREEN = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 RUNS = ('queued', 'in_progress', 'waiting', 'pending', 'requested')
 ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
@@ -518,9 +519,16 @@ class Session:
         except post.Stop as e:
             raise NeedsYou('comment %s was not edited to "%s": %s' % (claim, body.split('\n')[0], e))
 
-    def refusal(self, claim, kind, number, r):
+    def refusal(self, claim, kind, number, r, usage_family=None):
         line = r.stdout.strip().split('\n')[0] or r.stderr.strip() or 'host.py exit %d' % r.returncode
-        if r.returncode == 1 and line.startswith('stopped (driver start failed)'):
+        refused_start = r.returncode == 1 and (
+            line.startswith('stopped (driver start failed)')
+            or line.startswith('refused:')
+            or line.startswith('Roster refused:')
+        )
+        if refused_start and usage_family and USAGE_LIMIT.search(line):
+            self.edit(claim, kind % ('%s usage limit' % usage_family))
+        elif r.returncode == 1 and line.startswith('stopped (driver start failed)'):
             self.edit(claim, kind % 'driver start failed')
         elif r.returncode == 1 and line.startswith("stopped (driver can't run)"):
             self.edit(claim, kind % "driver can't run")
@@ -854,7 +862,7 @@ class Session:
                                          'review-ticket', *row)])
         if r.returncode:
             raise NeedsYou(self.refusal(claim, 'launch-fleet: review refused %s: %%s%s' % (head, rest.replace('%', '%%')),
-                                        p, r))
+                                        p, r, usage_family=harness))
         self.live[('reviewer', p)] = (since, n)
         self.prs[p] = n
         self.edit(claim, 'launch-fleet: review started %s%s' % (head, rest))

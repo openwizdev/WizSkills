@@ -2789,6 +2789,74 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.assertIn('#12 was not merged: it has no review assignment', out)
         self.assertEqual(self.merges(), [])
 
+    def test_refusal_records_usage_limit_family_only_on_eligible_review_refusals(self):
+        spec = importlib.util.spec_from_file_location('session_usage_refusal', HERE / 'session.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        edits = []
+
+        class Stub(mod.Session):
+            def __init__(self):
+                pass
+
+            def edit(self, claim, body):
+                edits.append((claim, body))
+
+        stub = Stub()
+        kind = 'launch-fleet: review refused %s: %%s' % HEAD
+        stub.refusal('201', kind, '12', SimpleNamespace(
+            returncode=1,
+            stdout="stopped (driver start failed): the boat driver refused #12's start 3 times (usage limit); next: wait\n",
+            stderr=''), usage_family='codex')
+        stub.refusal('202', kind, '12', SimpleNamespace(
+            returncode=1, stdout='refused: codex usage limit; next: wait\n', stderr=''), usage_family='codex')
+        stub.refusal('203', kind, '12', SimpleNamespace(
+            returncode=1, stdout='Roster refused: claude usage limit\n', stderr=''), usage_family='claude')
+        stub.refusal('204', kind, '12', SimpleNamespace(
+            returncode=1,
+            stdout="stopped (driver can't run): local driver can't run codex usage limit at high effort\n",
+            stderr=''), usage_family='codex')
+        stub.refusal('205', kind, '12', SimpleNamespace(
+            returncode=1,
+            stdout="stopped (driver start failed): the local driver refused #12's start 3 times; next: sign in\n",
+            stderr=''), usage_family='codex')
+        stub.refusal('206', 'launch-fleet: start refused: %s', '5', SimpleNamespace(
+            returncode=1,
+            stdout="stopped (driver start failed): the boat driver refused #5's start 3 times (usage limit); next: wait\n",
+            stderr=''))
+        stub.refusal('207', kind, '12', SimpleNamespace(
+            returncode=1, stdout='unknown: usage limit maybe started\n', stderr=''), usage_family='codex')
+        self.assertEqual(edits, [
+            ('201', 'launch-fleet: review refused %s: codex usage limit' % HEAD),
+            ('202', 'launch-fleet: review refused %s: codex usage limit' % HEAD),
+            ('203', 'launch-fleet: review refused %s: claude usage limit' % HEAD),
+            ('204', "launch-fleet: review refused %s: driver can't run" % HEAD),
+            ('205', 'launch-fleet: review refused %s: driver start failed' % HEAD),
+            ('206', 'launch-fleet: start refused: driver start failed'),
+        ])
+
+    def test_usage_limit_driver_refusal_records_family_and_next_pass_starts_fallback(self):
+        fleet = self.fallback_fleet_md(
+            '| Reviewer fall-back 1 | Claude Code | Opus 5.5 | Medium | '
+            '`--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |'
+        )
+        self.change(lambda w: w.update(fleet_md=fleet))
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Google Antigravity', model='Gemini 4 Neon')
+        self.green(12, 5)
+        self.ended(self.session('--idle', '1', FAKE_DRIVER_MODE='refuse',
+                                FAKE_DRIVER_ERROR='codex usage limit reached',
+                                FAKE_DRIVER_NEXT='wait for window reset'), 3)
+        first_lines = [rec.splitlines()[0] for rec in self.records(12)]
+        self.assertIn('launch-fleet: review refused %s: codex usage limit' % HEAD, first_lines)
+        self.change(lambda w: [c.update(created_at='2026-11-01T11:40:00Z', updated_at='2026-11-01T11:40:00Z')
+                               for c in w['comments']['12']
+                               if c['body'].startswith('launch-fleet: review refused ')])
+        self.ended(self.session('--idle', '1'), 3)
+        self.assertEqual([(s['harness'], s['model']) for s in self.starts() if s['harness'] == 'claude'],
+                         [('claude', 'claude-opus-5-5')])
+
 
 if __name__ == '__main__':
     unittest.main()

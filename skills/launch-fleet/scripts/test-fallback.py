@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""fallback.py (openwizdev/OpenWiz#3500): on a usage limit a role's new launches move down its fallback list and
-return after the reset, with one transition sent to the quota card writer each way.
-
-python3 -I skills/launch-fleet/scripts/test-fallback.py
-
-CASES are the quota fallback (B6) scenarios, and the two eligibility ones, of the usage-routing case table in
-openwizdev/OpenWiz (tests/fixtures/usage-routing/cases.json, spec #3492), with its `syn-` and `synthetic` prefixes
-stripped as its README says: fixed clocks, synthetic lanes, the expected lane and the expected number of cards.
-The host cases start through the real host.py on test-host.py's synthetic project: synthetic drivers that log every
-call, a private runs file and a synthetic GitHub. Nothing reaches GitHub, a host or a meter.
-"""
 import calendar
 import importlib.util
 import json
@@ -73,7 +62,6 @@ def at(text):
 
 
 def plan(order, lanes=None, role='builder'):
-    """A launch's plan: ORDER as the role's list, and a usage answer with one session window per lane."""
     lanes = lanes or {}
     rows = []
     for name in order:
@@ -108,8 +96,6 @@ class Folder(unittest.TestCase):
 
 class Scenarios(Folder):
     def test_each_usage_routing_case_launches_its_lane_and_sends_its_cards(self):
-        # catches: a limit that doesn't move the launch, a move that skips an eligible entry or lands on a reserved
-        # or signed-out one, a missing return, a card on a wait or a repeat.
         self.assertEqual([c['id'] for c in CASES], ['full-window', 'usage-limit-start-refusal', 'run-limit-outcome',
                                                     'all-limited', 'reset-and-repeat', 'no-budget-order',
                                                     'ineligible-lanes'])
@@ -128,7 +114,6 @@ class Scenarios(Folder):
                     self.assertEqual(found['notes'], [])
 
     def test_a_switch_and_a_return_send_the_exact_transition(self):
-        # catches: a transition that names the wrong lane, reason or reset, which the card would then carry.
         self.put(['amber', 'indigo'], {'amber': {'used': 100, 'resets': '2030-06-12T13:00:00Z'}})
         fallback.consult(self.plan, REPO, 7, 'builder', at(T12), self.write)
         self.put(['amber', 'indigo'], {'amber': {'used': 3, 'resets': '2030-06-12T18:00:00Z'}})
@@ -142,7 +127,6 @@ class Scenarios(Folder):
                                                             'pending': []})
 
     def test_a_recorded_limit_holds_until_its_reset_then_the_launch_returns(self):
-        # catches: a refusal forgotten at the next start while the meter still shows room, or one held for ever.
         self.put(['amber', 'indigo'])
         until = fallback.record_limit(self.plan, LANE['amber'], 'start-refusal', '2030-06-12T14:00:00Z', at(T12))
         self.assertEqual(until, at('2030-06-12T14:00:00Z'))
@@ -152,13 +136,11 @@ class Scenarios(Folder):
         self.assertEqual([(t['reason'], t['resets_at']) for t in self.sent],
                          [('start refused', '2030-06-12T14:00:00Z'), ('window reset', None)])
         self.assertEqual(self.state()['limits'], {})
-        # With no reset time the limit holds for HOLD seconds, and a shorter repeat never shortens a longer one.
         self.assertEqual(fallback.record_limit(self.plan, LANE['indigo'], 'run-limit', None, at(T12)), at(T12) + 600)
         self.assertEqual(fallback.record_limit(self.plan, LANE['indigo'], 'run-limit', '2030-06-12T12:05:00Z',
                                                at(T12)), at(T12) + 600)
 
     def test_an_unknown_card_write_keeps_the_switch_and_is_sent_once_more(self):
-        # catches: a failed card write that loses the switch, repeats it at every start, or undoes the routing.
         outcomes = ['unknown: #7 could not be read before writing; nothing was written', 'posted 9001']
 
         def flaky(repo, number, transition):
@@ -182,7 +164,6 @@ class Scenarios(Folder):
         self.assertEqual((third['transition'], len(self.sent)), (None, 2))
 
     def test_a_plan_or_state_that_is_not_exactly_itself_decides_nothing(self):
-        # catches: a guess from a duplicate lane, a repeated key or a half-written file, and a state overwritten.
         good = plan(['amber', 'indigo'], {'amber': {'used': 100}})
         twice = json.loads(json.dumps(good))
         twice['usage']['lanes'].append(dict(twice['usage']['lanes'][0], windows=[]))
@@ -213,7 +194,6 @@ class Scenarios(Folder):
 
 
 class ThroughHost(unittest.TestCase):
-    """host.py start with $LAUNCH_FLEET_FALLBACK: the driver's calls, the runs file and the ticket are the proof."""
 
     def setUp(self):
         self.p = host_tests.Project(self)
@@ -243,8 +223,6 @@ class ThroughHost(unittest.TestCase):
         return [first + '\n' + rest for first, rest in self.p.ticket(n) if first == 'openwiz:quota-switch v1']
 
     def test_a_full_window_starts_the_fallback_entry_and_touches_no_running_job(self):
-        # catches: a start that still goes to the full lane, a second card on a repeat, and a running job that is
-        # stopped, woken or started again by the switch.
         self.assertEqual(self.p.host('start', REPO, 5, 'claude', 'synth-opus')[0], 0)
         running = self.p.saved()['runs']['5']
         self.put(['amber', 'indigo', 'jade'], {'amber': {'used': 100, 'resets': '2099-01-01T00:00:00Z'},
@@ -263,7 +241,6 @@ class ThroughHost(unittest.TestCase):
         self.assertEqual(self.p.ticket(8), [])
 
     def test_every_entry_at_a_limit_waits_with_no_note_no_retry_and_no_card(self):
-        # catches: a wait reported as a driver failure, retried, or started anyway.
         self.put(['amber', 'indigo'], {'amber': {'used': 100}, 'indigo': {'used': 100}})
         code, out, err = self.p.host('start', REPO, 7, 'claude', 'synth-opus', **self.env)
         self.assertEqual((code, err), (1, ''))
@@ -273,7 +250,6 @@ class ThroughHost(unittest.TestCase):
         self.assertEqual(json.loads(fallback.state_path(self.plan).read_text())['roles']['builder']['pending'], [])
 
     def test_a_recorded_start_refusal_moves_the_next_start_and_the_reset_brings_it_back(self):
-        # catches: a `limit` record the next start ignores, and a start that stays on the fallback after the reset.
         self.put(['amber', 'indigo'])
         cli = [sys.executable, '-I', str(HERE / 'fallback.py'), 'limit']
         env = dict(self.p.env, **self.env)
@@ -284,7 +260,7 @@ class ThroughHost(unittest.TestCase):
         self.assertEqual(self.p.host('start', REPO, 7, 'claude', 'synth-opus', **self.env)[0], 0)
         self.assertEqual(self.starts(), [(7, 'codex', 'synth-sol')])
         state = json.loads(fallback.state_path(self.plan).read_text())
-        state['limits'][LANE['amber']].update(until=1, resets_at='1970-01-01T00:00:01Z')  # the reset has passed
+        state['limits'][LANE['amber']].update(until=1, resets_at='1970-01-01T00:00:01Z')
         fallback.state_path(self.plan).write_text(json.dumps(state))
         self.put(['amber', 'indigo'], {'amber': {'used': 2, 'resets': '2099-01-02T00:00:00Z'}})
         code, out, err = self.p.host('start', REPO, 8, 'claude', 'synth-opus', **self.env)
@@ -294,7 +270,6 @@ class ThroughHost(unittest.TestCase):
                                          'resets_at: 2099-01-01T00:00:00Z' % (CHOICE['amber'], CHOICE['indigo'])])
         self.assertEqual(self.cards(8), ['openwiz:quota-switch v1\nrole: builder\nfrom: %s\nto: %s\n'
                                          'resets_at: 2099-01-02T00:00:00Z' % (CHOICE['indigo'], CHOICE['amber'])])
-        # Arguments a shell could mangle are refused whole, and nothing is recorded.
         before = fallback.state_path(self.plan).read_text()
         for args in (['--help'], [LANE['amber']], ['-x:y:z', 'run-limit'], [LANE['amber'], 'run limit'],
                      [LANE['amber'], 'run-limit', '2099-01-01 00:00'], [LANE['amber'] + "'; true", 'run-limit'],
@@ -308,9 +283,8 @@ class ThroughHost(unittest.TestCase):
         self.assertEqual(fallback.state_path(self.plan).read_text(), before)
 
     def test_a_card_that_cannot_be_read_back_is_sent_again_and_lands_once(self):
-        # catches: a failed GitHub read that blocks the start, loses the card, or posts it twice on the retry.
         self.put(['amber', 'indigo'], {'amber': {'used': 100, 'resets': '2099-01-01T00:00:00Z'}})
-        unread = dict(self.env, PATH=self.p.env['PATH'])  # this gh answers no issue state: the writer reads unknown
+        unread = dict(self.env, PATH=self.p.env['PATH'])
         code, out, err = self.p.host('start', REPO, 7, 'claude', 'synth-opus', **unread)
         self.assertEqual((code, out), (0, 'started #7 on local'))
         self.assertIn('host.py: the quota card on #7 is not written yet (unknown: #7 could not be read before '
@@ -325,12 +299,11 @@ class ThroughHost(unittest.TestCase):
         self.assertEqual(self.starts(), [(n, 'codex', 'synth-sol') for n in (7, 8, 9)])
 
     def test_an_unreadable_plan_or_state_starts_nothing_and_no_plan_changes_nothing(self):
-        # catches: a start on a guess when the plan can't be read, and any change for a launch with no plan.
         self.assertEqual(self.p.host('start', REPO, 5, 'claude', 'synth-opus', **self.readable)[:2],
                          (0, 'started #5 on local'))
         self.put(['amber', 'indigo'], {'amber': {'used': 100}}, role='reviewer')
         self.assertEqual(self.p.host('start', REPO, 6, 'claude', 'synth-opus', **self.env)[:2],
-                         (0, 'started #6 on local'))  # the plan lists no builder entries
+                         (0, 'started #6 on local'))
         self.assertEqual(self.starts(), [(5, 'claude', 'synth-opus'), (6, 'claude', 'synth-opus')])
         self.assertFalse(fallback.state_path(self.plan).exists())
         self.plan.write_text('{"roles": {}, "usage": {"schema": "openwiz.usage.v1", "lanes": [')

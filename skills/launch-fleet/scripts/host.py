@@ -75,7 +75,7 @@ def sibling(name):
 
 
 status, post, ops = sibling('status'), sibling('post'), sibling('ops-starts')
-fallback = sibling('fallback')                    # openwizdev/OpenWiz#3500: consulted before each start
+fallback = sibling('fallback')
 SETTING = Path('docs/agents/host.md')
 FLEET_SETTINGS = Path('docs/agents/fleet.md')
 NAME = re.compile(r'[a-z0-9]+(-[a-z0-9]+)*')     # a driver's name, as driver v1's schema has it
@@ -376,8 +376,6 @@ def roster_start(text, entries, repo, n, harness, model, skill, picked):
 
 
 def quota_start(repo, n, skill, row, given):
-    """What fallback.py changes in this start (openwizdev/OpenWiz#3500): nothing, or its fallback entry's harness
-    and model (and effort, when the start already sets one). No entry with room: nothing is started or reported."""
     try:
         found = fallback.before_start(repo, n, skill, row)
     except fallback.Wait as wait:

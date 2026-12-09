@@ -1,33 +1,4 @@
 #!/usr/bin/env python3
-"""Quota fallback (openwizdev/OpenWiz#3500): where a role's next launch goes when its choice is at a usage limit.
-
-  fallback.py limit LANE start-refusal|run-limit [RESETS_AT]
-      record a driver's usage-limit start refusal, or a run that ended on the limit outcome, on LANE
-
-host.py calls before_start() before each start. It does nothing unless $LAUNCH_FLEET_FALLBACK names the launch's
-private plan, an absolute JSON file outside the checkout:
-
-  {"roles": {"<role>": [{"choice": "<harness>:<model>:<effort>:<account-label>",
-                         "lane": "<driver>:<harness or plan>:<account-label>", "reserved": false}, ...]},
-   "usage": <what `openwiz usage --json` printed>}
-
-A role's list is its choice, then its fallback entries in order. An entry takes a new launch when its account is not
-reserved, its lane is not signed out, no window of its lane is at 100% before that window's reset, and no recorded
-limit holds on its lane. A lane with no reading, or an unavailable one, is not at a limit. The launch goes to the
-first such entry; with none, the start waits for the next wake (exit 1 from host.py: nothing is started, posted or
-retried). Leaving an entry at a limit is a switch, and going back up the list a return: each sends one transition
-(role, from, to, reason, observed_at, resets_at) to quota_feed.py's card writer, once, on the issue being started.
-A wait, a repeat, or leaving a reserved or signed-out entry sends none. This script reads no run and calls no
-driver: a running job is never moved, stopped or started again.
-
-The role's current entry, recorded limits and cards not yet settled are kept owner-only beside the plan, in
-`<plan>.state`, under `<plan>.lock`. The state is saved before a card is sent; a card whose write is unknown or
-refused stays there and is sent again at the next start (the writer reads the issue first and keeps a card that
-landed) until its reset passes. A limit recorded with no reset time holds for 10 minutes.
-
-`limit` exits 0 with `recorded: ...`; 1 with a `refused: ...` line; 2 for bad arguments or an unreadable plan or
-state, when nothing is written.
-"""
 import calendar
 from contextlib import contextmanager
 import fcntl
@@ -48,6 +19,9 @@ _spec.loader.exec_module(quota_feed)
 Stop = quota_feed.Stop
 
 PLAN = 'LAUNCH_FLEET_FALLBACK'
+USAGE = ('  fallback.py limit LANE start-refusal|run-limit [RESETS_AT]   record a usage-limit start refusal or a\n'
+         "                                                               run's limit outcome on LANE, for the plan\n"
+         '                                                               $LAUNCH_FLEET_FALLBACK names')
 LANE = re.compile(r'[a-z0-9]+(-[a-z0-9]+)*:[A-Za-z0-9._-]+:[A-Za-z0-9_-]{1,32}')
 KINDS = {'start-refusal': 'start refused', 'run-limit': 'run limit'}
 FULL, RESET = 'window full', 'window reset'
@@ -61,11 +35,11 @@ SETTLED = ('posted ', 'kept ', 'skipped: ')
 
 
 class Unreadable(Exception):
-    """The plan or the state can't be read as itself: nothing is started and nothing is written."""
+    pass
 
 
 class Wait(Exception):
-    """No entry of the role's list has room: the start waits for the next wake."""
+    pass
 
 
 def stamp(seconds):
@@ -90,7 +64,6 @@ def reset_ok(value):
 
 
 def read_plan(path):
-    """The plan's role lists and its usage lanes by lane id, each in exactly its shape."""
     plan = strict(path, 'the fallback plan')
     if not isinstance(plan, dict) or set(plan) != {'roles', 'usage'} or not isinstance(plan['roles'], dict) \
             or not set(plan['roles']) <= set(quota_feed.ROLES):
@@ -164,7 +137,6 @@ def locked(plan):
 
 
 def blocker(entry, lanes, limits, now):
-    """Why ENTRY takes no new launch now, as (word, whether it is a usage limit, its reset or None); None: room."""
     if entry['reserved']:
         return 'reserved', False, None
     held = limits.get(entry['lane'])
@@ -183,7 +155,6 @@ def blocker(entry, lanes, limits, now):
 
 
 def decide(role, order, lanes, limits, current, now):
-    """(the entry the next launch goes to, or None to wait; the transition to send, or None)."""
     blocked = [blocker(entry, lanes, limits, now) for entry in order]
     at = next((i for i, why in enumerate(blocked) if why is None), None)
     if at is None:
@@ -203,7 +174,6 @@ def decide(role, order, lanes, limits, current, now):
 
 
 def consult(plan, repo, number, role, now, write=None):
-    """None when the plan gives ROLE no list; else {'entry', 'first', 'transition', 'notes'} (entry None: wait)."""
     write = write or quota_feed.write_card
     roles, lanes = read_plan(plan)
     order = roles.get(role)
@@ -215,11 +185,11 @@ def consult(plan, repo, number, role, now, write=None):
         entry, transition = decide(role, order, lanes, state['limits'], mine['current'], now)
         state['limits'] = {lane: held for lane, held in state['limits'].items() if held['until'] > now}
         mine['pending'] = [p for p in mine['pending'] if not quota_feed.utc(p['transition'].get('resets_at'))
-                           or seconds(p['transition']['resets_at']) > now]  # a card past its reset shows nothing
+                           or seconds(p['transition']['resets_at']) > now]
         if transition:
             mine['current'] = transition['to']
             mine['pending'].append({'number': number, 'repo': repo, 'transition': transition})
-        save_state(plan, state)  # before any card is sent: a repeat never sends the same switch twice
+        save_state(plan, state)
         notes = []
         for item in list(mine['pending']):
             try:
@@ -237,7 +207,6 @@ def consult(plan, repo, number, role, now, write=None):
 
 
 def record_limit(plan, lane, kind, reset, now):
-    """Record a start refusal or a run limit outcome on LANE; the time until which it takes no new launch."""
     if not LANE.fullmatch(lane) or kind not in KINDS or not reset_ok(reset):
         raise ValueError('arguments')
     if reset is not None and seconds(reset) <= now:
@@ -260,8 +229,6 @@ def plan_path():
 
 
 def before_start(repo, n, skill, row):
-    """host.py's call before a start. None: start as asked. Else {'start': None or the fallback entry's
-    {'harness', 'model', 'effort'}, 'line': what was decided, 'notes': [...]}. Wait: nothing is to be started."""
     plan = plan_path()
     role = ROWS.get(row, 'reviewer' if row else None) if row else SKILLS.get(skill)
     if plan is None or role is None:
@@ -290,7 +257,7 @@ def main(argv):
         read_plan(plan)
         until = record_limit(plan, argv[1], argv[2], argv[3] if len(argv) == 4 else None, int(time.time()))
     except ValueError:
-        print(__doc__.split('\n\n')[1], file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return 2
     except Unreadable as e:
         print('fallback.py: %s' % e, file=sys.stderr)

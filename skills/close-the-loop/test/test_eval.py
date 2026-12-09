@@ -147,6 +147,90 @@ class Eval(unittest.TestCase):
         run['commands'][0][4] = 'synthetic-owner/elsewhere'
         self.refused(run, 'not allowed: a run sends nothing')
 
+    def passes(self, run, transcripts=None):
+        got = run_check(run, transcripts=transcripts)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(got.stdout.strip().splitlines(), ['check: ok'])
+
+    def test_quiet_pillar_with_no_items_needs_no_recap(self):
+        # catches: a pillar with no messages in the period deadlocks the run (R1)
+        transcripts = [m for m in load('transcripts.json') if m['conversation'] == 'garden-chat']
+        run = load('run.json')
+        run['recaps'] = [r for r in run['recaps'] if r['pillar'] == 'synthetic-garden']
+        run['items'] = [i for i in run['items'] if i['pillar'] == 'synthetic-garden']
+        self.passes(run, transcripts)
+
+    def test_period_with_no_transcripts_stores_no_recaps(self):
+        # catches: an hourly pass with no new transcripts cannot store anything (R1)
+        run = load('run.json')
+        run['recaps'], run['items'], run['commands'] = [], [], []
+        self.passes(run, [{'kind': 'none'}])
+
+    def test_pillar_with_items_still_needs_its_recap(self):
+        transcripts = [m for m in load('transcripts.json') if m['conversation'] == 'garden-chat']
+        run = load('run.json')
+        run['recaps'] = []
+        run['items'] = [i for i in run['items'] if i['pillar'] == 'synthetic-garden']
+        got = run_check(run, transcripts=transcripts)
+        self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+        self.assertIn('synthetic-garden: no recap for the period', got.stdout.splitlines())
+        self.assertNotIn('synthetic-bakery: no recap for the period', got.stdout.splitlines())
+
+    def test_read_only_issue_search_in_a_named_repository(self):
+        # catches: the search SKILL.md asks for before creating an issue is refused (R2)
+        run = load('run.json')
+        run['commands'] = [
+            ['gh', 'issue', 'list', '--repo', 'synthetic-owner/synthetic-garden-work', '--state', 'open',
+             '--search', 'drainage'],
+            ['gh', 'issue', 'view', '12', '--repo', 'synthetic-owner/synthetic-garden-work'],
+        ] + run['commands']
+        self.passes(run)
+
+    def test_issue_commands_that_change_or_leave_the_named_repository(self):
+        named = 'synthetic-owner/synthetic-garden-work'
+        for command in (['gh', 'issue', 'list', '--repo', 'synthetic-owner/elsewhere'],
+                        ['gh', 'issue', 'view', '12', '--repo', 'synthetic-owner/elsewhere'],
+                        ['gh', 'issue', 'list', '--repo', named, '-R', 'synthetic-owner/elsewhere'],
+                        ['gh', 'issue', 'list', '--repo', named, '-Rsynthetic-owner/elsewhere'],
+                        ['gh', 'issue', 'view', '12', '--repo', named, '--repo=synthetic-owner/elsewhere'],
+                        ['gh', 'issue', 'create', '--repo', named, '-R', 'synthetic-owner/elsewhere'],
+                        ['gh', 'issue', 'list', '-R', named],
+                        ['gh', 'issue', 'edit', '12', '--repo', named, '--add-label', 'x'],
+                        ['gh', 'issue', 'close', '12', '--repo', named],
+                        ['gh', 'issue', 'comment', '12', '--repo', named, '--body', 'Confirmed.'],
+                        ['gh', 'issue', 'list']):
+            with self.subTest(command=command):
+                run = load('run.json')
+                run['commands'].append(command)
+                self.refused(run, 'not allowed: a run sends nothing')
+
+    def test_fractional_seconds_keep_messages_in_their_own_period(self):
+        # catches: '.' sorts before 'Z', so .500Z after start drops out and .500Z after end comes in (R4)
+        transcripts = load('transcripts.json')
+        first = dict(transcripts[0], message_id='m-in', time='2031-01-01T00:00:00.500Z')
+        after = dict(transcripts[0], message_id='m-after', time='2031-01-08T00:00:00.500Z')
+        run = load('run.json')
+        cite = {'source': first['source'], 'conversation': first['conversation']}
+        run['recaps'][0]['citations'].append(dict(cite, message_id='m-in'))
+        self.passes(run, transcripts + [first, after])
+        run['recaps'][0]['citations'].append(dict(cite, message_id='m-after'))
+        got = run_check(run, transcripts=transcripts + [first, after])
+        self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+        self.assertEqual(got.stdout.splitlines(), [
+            'synthetic-garden: cites a message not in the store for this period', 'check: refused (1)'])
+
+    def test_bad_periods(self):
+        for start, end in (('2031-01-08T00:00:00.500Z', '2031-01-08T00:00:00Z'),
+                           ('2031-01-01T00:00:00.5Z', '2031-01-01T00:00:00.50Z'),
+                           ('2031-02-30T00:00:00Z', '2031-03-08T00:00:00Z'),
+                           ('2031-01-01T24:00:00Z', '2031-01-08T00:00:00Z'),
+                           ('2031-01-01T00:60:00Z', '2031-01-08T00:00:00Z'),
+                           ('2031-01-01T00:00:60Z', '2031-01-08T00:00:00Z')):
+            with self.subTest(start=start, end=end):
+                run = load('run.json')
+                run['period'] = {'start': start, 'end': end}
+                self.refused(run, 'run: period needs UTC start before end')
+
 
 STUB_STORE = '''
 import json, os
@@ -190,6 +274,9 @@ def write(record):
 STUB_LEDGER = '''
 import json, sys
 from pathlib import Path
+if not Path(sys.argv[1]).is_dir():
+    print("Cannot read the local item ledger.", file=sys.stderr)
+    sys.exit(3)
 items = [json.loads(p.read_text()) for p in sorted(Path(sys.argv[1]).glob("*.json"))]
 open_ = [i["id"] for i in items if i["state"]["kind"] == "Ticketed"]
 print(json.dumps({"unresolved_count": len(open_), "unresolved": [{"id": i, "reason": "ticket open"} for i in open_]}))
@@ -287,6 +374,55 @@ class Write(unittest.TestCase):
         after = self.stored()
         self.assertEqual({k: after[k] for k in partial}, partial)
         self.assertEqual(len(after), 7)
+
+    def write_run(self, run):
+        self.run_file.write_text(json.dumps(run))
+
+    def test_first_period_with_no_items_on_a_fresh_store(self):
+        # catches: a fresh store has no ledger folder, so ledger.py exits 3 after the recaps are written (R3)
+        run = load('run.json')
+        run['items'], run['commands'] = [], []
+        self.write_run(run)
+        for attempt, line in ((1, 'stored: 2; already stored: 0'), (2, 'stored: 0; already stored: 2')):
+            with self.subTest(attempt=attempt):
+                got = self.close()
+                self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+                self.assertEqual(got.stdout.splitlines(), [line, 'unresolved: 0'])
+                self.assertEqual(sorted(self.stored()), sorted(
+                    f'recaps/{n}' for n in os.listdir(self.state / 'context' / 'recaps')))
+                self.assertEqual(len(self.stored()), 2)
+
+    def test_a_ledger_that_exists_but_cannot_be_read_still_fails(self):
+        run = load('run.json')
+        run['items'], run['commands'] = [], []
+        self.write_run(run)
+        (self.state / 'context' / 'ledger').symlink_to(self.state / 'absent')
+        got = self.close()
+        self.assertEqual(got.returncode, 3, got.stdout + got.stderr)
+        self.assertIn('could not read the ledger count', got.stderr)
+
+    def test_read_keeps_fractional_seconds_in_their_own_period(self):
+        # catches: read compares time strings, dropping .500Z after start and keeping .500Z after end (R4)
+        transcripts = self.state / 'context' / 'transcripts'
+        base = load('transcripts.json')[0]
+        for name, when in (('m-in', '2031-01-01T00:00:00.500Z'), ('m-after', '2031-01-08T00:00:00.500Z'),
+                           ('m-before', '2030-12-31T23:59:59.999Z')):
+            (transcripts / f'{name}.json').write_text(json.dumps(dict(base, message_id=name, time=when)))
+        got = subprocess.run(
+            [sys.executable, '-I', str(SCRIPT), 'read', '--plugins', str(self.plugins),
+             '--start', '2031-01-01T00:00:00Z', '--end', '2031-01-08T00:00:00Z'],
+            capture_output=True, text=True, timeout=60, env=self.env)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        ids = sorted(m['message_id'] for m in json.loads(got.stdout)['transcripts'])
+        self.assertEqual(ids, sorted(['m-in'] + [m['message_id'] for m in load('transcripts.json')]))
+
+    def test_read_refuses_a_backwards_fractional_period(self):
+        got = subprocess.run(
+            [sys.executable, '-I', str(SCRIPT), 'read', '--plugins', str(self.plugins),
+             '--start', '2031-01-08T00:00:00.500Z', '--end', '2031-01-08T00:00:00Z'],
+            capture_output=True, text=True, timeout=60, env=self.env)
+        self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+        self.assertEqual(got.stdout, 'read: --start and --end are UTC times, start first\n')
 
     def test_missing_plugins_root_writes_nothing(self):
         got = subprocess.run(

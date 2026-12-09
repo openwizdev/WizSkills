@@ -220,6 +220,7 @@ TICKET='number
               nodes {
                 commit {
                   oid message committedDate
+                  parents(first: 2) { totalCount nodes { oid message } }
                   statusCheckRollup {
                     state
                     contexts(first: 20) {
@@ -2133,11 +2134,23 @@ def ticket_lines_now($s): . as $t
            ($c.statusCheckRollup | required_ci(repo_checks($p))) as $ci
            # GitHub shortens messageHeadline; the hand-back marker may be beyond
            # its ellipsis. Read the full subject, never a green word in the body.
-           | (($c.message // "" | split("\n")[0] // "") | test("\\bgreen\\b"; "i")) as $handback
            | ([$p.comments.nodes[] | select(.body | startswith("VERDICT: "))
                 | select(.body | first_line | test("^VERDICT: (APPROVE|CHANGES) at [0-9a-f]{7,39}\\s*$"; "i") | not)]
               | max_by(.databaseId)) as $v
            | ([$v.body // "" | first_line | capture("^VERDICT: (?<verdict>APPROVE|CHANGES) at (?<commit>[0-9a-f]{40})\\s*$")] | first) as $verdict
+           | ($c.message // "" | split("\n")[0] // "") as $subject
+           | ($c.parents.nodes[0] // null) as $p0
+           | (($p0.message // "" | split("\n")[0] // "") | test("\\bgreen\\b"; "i")) as $p0_green
+           | ($verdict != null and $p0 != null and $verdict.commit == ($p0.oid // "")) as $p0_verdict
+           | ("Merge branch \u0027\($W.default)\u0027 into ") as $m1
+           | ("Merge remote-tracking branch \u0027origin/\($W.default)\u0027 into ") as $m2
+           | ("Merge origin/\($W.default) into ") as $m3
+           | (($c.parents.totalCount // 0) == 2 and $p0 != null
+              and ((($subject | startswith($m1)) and ($subject | length) > ($m1 | length))
+                   or (($subject | startswith($m2)) and ($subject | length) > ($m2 | length))
+                   or (($subject | startswith($m3)) and ($subject | length) > ($m3 | length)))
+              and ($p0_green or $p0_verdict)) as $default_merge_handback
+           | (($subject | test("\\bgreen\\b"; "i")) or $default_merge_handback) as $handback
            | ($verdict != null and $verdict.verdict == "APPROVE" and $verdict.commit == $head) as $approved
            | ($verdict != null and $verdict.verdict == "CHANGES" and $verdict.commit == $head) as $changes
            | [$p.comments.nodes[] | select(.body | has_head_verdict($head)) | .databaseId] as $reported

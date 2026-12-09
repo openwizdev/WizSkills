@@ -443,6 +443,81 @@ class Review(unittest.TestCase):
         self.assertEqual((out.returncode, out.stdout.strip()), (0, "posted 900"), out.stdout + out.stderr)
         self.assertEqual(self.state()["writes"], 1)
 
+    def test_part_of_line_admits_multi_repo_ticket_and_fails_closed(self):
+        part = DESCRIPTION.replace("Closes example/product#41", "Part of example/product#41")
+        self.world({}, pr={"body": part})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (0, f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check"), out.stderr)
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7", "--ticket", f"{PRODUCT}#41")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (0, f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check"), out.stderr)
+        self.world({}, pr={"body": part.replace("\n", "\r\n")})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.stdout.strip(), f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check")
+        self.world({}, pr={"body": f"Part of {PRODUCT}#41\n" + part})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.stdout.strip(), f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check")
+        self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}, "body": part})
+        path = self.file("r.md", FULL)
+        out = self.run_helper("check", path, "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "report ok"), out.stdout + out.stderr)
+        out = self.run_helper("post", path, "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "posted 900"), out.stdout + out.stderr)
+        self.world({}, pr={"body": f"Part of {PRODUCT}#41\nPart of {PRODUCT}#42\n## Summary\n"})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (1, f"stop: multiple Part of lines name different tickets ({PRODUCT}#41, {PRODUCT}#42)"))
+        bad_unassigned = {
+            "unqualified": part.replace(PRODUCT, ""),
+            "more on the line": part.replace("#41", "#41 and #42"),
+            "inside a sentence": f"See Part of {PRODUCT}#41.\n",
+            "inside a code fence": f"## Summary\n\n```markdown\nPart of {PRODUCT}#41\n```\n",
+        }
+        for name, body in bad_unassigned.items():
+            with self.subTest("unassigned " + name):
+                self.world({}, pr={"body": body})
+                out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+                self.assertEqual((out.returncode, out.stdout.strip()), (1, "stop: no Closes line names a ticket"))
+        stop = f"stop: no Refs {PRODUCT}#41 line names the assigned ticket"
+        bad_assigned = {
+            "other number": part.replace("#41", "#42"),
+            "unqualified": part.replace(PRODUCT, ""),
+            "other repository": part.replace(PRODUCT, SKILLS),
+            "more on the line": part.replace("#41", "#41 and #42"),
+            "inside a sentence": f"See Part of {PRODUCT}#41.\n",
+            "inside a code fence": f"## Summary\n\n```markdown\nPart of {PRODUCT}#41\n```\n",
+        }
+        for name, body in bad_assigned.items():
+            with self.subTest("assigned " + name):
+                self.world({}, pr={"body": body})
+                out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7", "--ticket", f"{PRODUCT}#41")
+                self.assertEqual((out.returncode, out.stdout.strip()), (1, stop))
+
+    def test_self_check_accepts_exact_part_of_and_refs_and_rejects_ambiguous_or_fenced(self):
+        work, head = self.hand_back("return 1")
+        base = (f"Closes {PRODUCT}#41\n\n## Summary\n\nFix.\n\n## Self-check\n\n"
+                "- Undo: `python3 -I t.py` printed `FAILED`.\n\n"
+                "## Rulings\n\nnone\n\n## Facts\n\n"
+                f"- **Head:** `{head}`\n"
+                "- **Tests:** `t.py`. catches: the bug.\n")
+        for line in (f"Part of {PRODUCT}#41", f"Refs {PRODUCT}#41"):
+            with self.subTest("accepted " + line):
+                out = self.builder_pass(work, base.replace(f"Closes {PRODUCT}#41", line))
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stdout + out.stderr)
+        for name, replacement, expected in [
+            ("unqualified part of", "Part of #41", "no Closes line names the ticket; the review cannot start"),
+            ("unqualified refs", "Refs #41", "no Closes line names the ticket; the review cannot start"),
+            ("fenced part of", f"```markdown\nPart of {PRODUCT}#41\n```",
+             "no Closes line names the ticket; the review cannot start"),
+            ("multiple part of", f"Part of {PRODUCT}#41\nPart of {PRODUCT}#42",
+             f"multiple Part of lines name different tickets ({PRODUCT}#41, {PRODUCT}#42)"),
+        ]:
+            with self.subTest("rejected " + name):
+                out = self.builder_pass(work, base.replace(f"Closes {PRODUCT}#41", replacement))
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertEqual(out.stdout.splitlines(), ["miss: " + expected, "self-check: 1 miss"])
+
     def test_missing_or_malformed_record_authors_trust_nobody(self):
         for name, row in {"absent": "", "empty": "| Record authors | |\n",
                           "malformed": "| Record authors | everyone |\n"}.items():

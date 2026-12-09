@@ -75,6 +75,7 @@ def sibling(name):
 
 
 status, post, ops = sibling('status'), sibling('post'), sibling('ops-starts')
+fallback = sibling('fallback')                    # openwizdev/OpenWiz#3500: consulted before each start
 SETTING = Path('docs/agents/host.md')
 FLEET_SETTINGS = Path('docs/agents/fleet.md')
 NAME = re.compile(r'[a-z0-9]+(-[a-z0-9]+)*')     # a driver's name, as driver v1's schema has it
@@ -372,6 +373,21 @@ def roster_start(text, entries, repo, n, harness, model, skill, picked):
         raise Outcome("refused: the Models table's Effort for %s %s is not one plain word driver v1 takes: %s"
                       % (provider, model, row[1]))
     return taking, chosen['pick'], row[1]
+
+
+def quota_start(repo, n, skill, row, given):
+    """What fallback.py changes in this start (openwizdev/OpenWiz#3500): nothing, or its fallback entry's harness
+    and model (and effort, when the start already sets one). No entry with room: nothing is started or reported."""
+    try:
+        found = fallback.before_start(repo, n, skill, row)
+    except fallback.Wait as wait:
+        raise Outcome(str(wait))
+    except fallback.Unreadable as e:
+        raise Unreadable(str(e))
+    for line in ([found['line']] if found and found['line'] else []) + (found['notes'] if found else []):
+        print('host.py: %s' % line, file=sys.stderr)
+    start = (found or {}).get('start') or {}
+    return {k: v for k, v in start.items() if k != 'effort' or 'effort' in given}
 
 
 def can(host):
@@ -808,6 +824,7 @@ def main(argv):
             raise Outcome(live % (n, run['host']))
         given = dict({'repository': repo, 'ticket': int(n), 'skill': skill, 'harness': argv[3], 'model': argv[4]},
                      **({'effort': effort} if effort else {}))
+        given.update(quota_start(repo, n, skill, row, given))
         if effort and 'effort' not in can(host):
             told(repo, n, host, given, False)
         if configured():

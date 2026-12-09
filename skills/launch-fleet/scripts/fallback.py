@@ -142,11 +142,14 @@ def load_state(plan):
 
 def save_state(plan, state):
     path = state_path(plan)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.fallback-')
-    with os.fdopen(fd, 'w') as f:
-        json.dump(state, f, sort_keys=True)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    try:
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.fallback-')
+        with os.fdopen(fd, 'w') as f:
+            json.dump(state, f, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as e:
+        raise Unreadable('the fallback state %s could not be saved (%s)' % (path, type(e).__name__))
 
 
 @contextmanager
@@ -181,7 +184,6 @@ def blocker(entry, lanes, limits, now):
 
 def decide(role, order, lanes, limits, current, now):
     """(the entry the next launch goes to, or None to wait; the transition to send, or None)."""
-    return order[0], None  # red stub: the first entry always, no transition
     blocked = [blocker(entry, lanes, limits, now) for entry in order]
     at = next((i for i, why in enumerate(blocked) if why is None), None)
     if at is None:

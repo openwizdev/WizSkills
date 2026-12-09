@@ -2718,15 +2718,16 @@ class SessionRoutingAndIsolation(unittest.TestCase):
                 out = self.ended(self.session('--idle', '5', **self.guard()), 3)
                 self.assertIn('#13 merged', out)
                 self.assertIn('merged: #13 for #6 at ' + HEAD, out)
+                state = json.loads(self.world.read_text())
                 if kind == 'approval-block':
                     self.assertIn('#12 was not merged: it has no review assignment', out)
                     self.assertTrue(any('launch-fleet: merge blocked %s: it has no review assignment' % HEAD in c['body']
-                                        for c in self.state()['comments'].get('12', [])))
+                                        for c in state['comments'].get('12', [])))
                 elif kind == 'admit-wait':
                     self.assertIn('#12 was not merged: wait: not every required check is green on it: check', out)
                 else:
                     self.assertIn('#12 did not merge: held: ask-due:', out)
-                self.assertEqual(self.state()['prs']['13']['state'], 'MERGED')
+                self.assertEqual(state['prs']['13']['state'], 'MERGED')
 
     def test_exact_head_queue_receipt_merge_line_skips_admit_and_calls_merge_while_not_green(self):
         self.tickets(5, 6)

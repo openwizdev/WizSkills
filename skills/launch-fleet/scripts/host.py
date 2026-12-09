@@ -823,7 +823,7 @@ def main(argv):
             raise Outcome(live % (n, run['host']))
         given = dict({'repository': repo, 'ticket': int(n), 'skill': skill, 'harness': argv[3], 'model': argv[4]},
                      **({'effort': effort} if effort else {}))
-        try:  # openwiz.escalation.v1 (#3790): the Escalation row's choice comes before quota fallback
+        try:
             escalated = escalate.before_start(text, n, skill, row, given)
         except escalate.Refused as e:
             raise Outcome(str(e))

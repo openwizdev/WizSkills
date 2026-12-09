@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""One builder escalation per ticket, under openwiz.escalation.v1 (contracts/escalation.v1.md; OpenWiz#3790).
-
-  escalate.py choose FLEET_FILE TICKET EVIDENCE_JSON [--role builder|small_builder]
-
-FLEET_FILE is a docs/agents/fleet.md. EVIDENCE_JSON holds the ticket's established evidence in the
-contract's fixture form: `history` (one entry per confirmed builder run), and optionally `unstarted`,
-`prior_escalation` and `quota`. Exit 0 prints the choice as one JSON object; exit 1 prints one line,
-`refused: <reason>` or `waits: <reason>`, and nothing may start; exit 2 is an unreadable input, said on
-stderr, with nothing on stdout.
-
-host.py calls before_start() before a builder start and posted() once quota fallback lets it launch.
-With no `## Escalation` heading in the fleet file, neither reads anything nor changes the start.
-"""
 import json
 import os
 from pathlib import Path
@@ -19,13 +6,13 @@ import re
 import sys
 
 sys.dont_write_bytecode = True
-EVIDENCE = 'LAUNCH_FLEET_ESCALATION'   # an absolute private JSON file of the ticket's evidence, outside the checkout
+EVIDENCE = 'LAUNCH_FLEET_ESCALATION'
 HEADER = ['Harness', 'Model', 'Effort', '`room-cli thread spawn` flags']
 SEPARATOR = re.compile(r':?-{3,}:?')
 HEADING = re.compile(r'(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$')
-ID = re.compile(r'[A-Za-z0-9._-]+')                        # models v1: a provider or effort id
-MODEL_ID = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')  # models v1: segments joined by /
-FAMILY = {'claude-code': 'claude', 'codex': 'gpt', 'antigravity': 'gemini'}  # models v1's Family
+ID = re.compile(r'[A-Za-z0-9._-]+')
+MODEL_ID = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
+FAMILY = {'claude-code': 'claude', 'codex': 'gpt', 'antigravity': 'gemini'}
 ROLES = {'builder': 'Builder', 'small_builder': 'Small builder'}
 ENDS = ('stopped', 'failed', 'replaced')
 CHECKS = ('green', 'not_green', 'no_pr', 'unknown')
@@ -35,15 +22,14 @@ RECORD = 'launch-fleet: escalated #%d after 2 failed attempts: %s %s %s\nAttempt
 
 
 class Unreadable(Exception):
-    """Exit 2: the evidence or fleet file can't be read as the contract says."""
+    pass
 
 
 class Refused(Exception):
-    """Exit 1: start nothing."""
+    pass
 
 
 def headings(text):
-    """(index, level, title) of each Markdown heading outside fenced code."""
     found, fence = [], None
     lines = text.split('\n')
     for i, line in enumerate(lines):
@@ -59,7 +45,6 @@ def headings(text):
 
 
 def sections(text, title):
-    """The body lines of every level-two `## <title>` section, each bounded by the next level-two or higher."""
     lines, found = headings(text)
     out = []
     for k, (i, level, name) in enumerate(found):
@@ -86,21 +71,21 @@ def cells(line):
     return [c.strip() for c in inner.split('|')]
 
 
-def flags(cell):
-    """provider, model and effort ids from one code span in exact flag order, or None."""
+def flags(cell, effort_required=True):
     if not (len(cell) > 2 and cell[0] == cell[-1] == '`' and '`' not in cell[1:-1]):
         return None
     words = cell[1:-1].split(' ')
+    if len(words) == 4 and not effort_required:
+        words += ['--reasoning-level', None]
     if len(words) != 6 or words[0::2] != ['--provider', '--model', '--reasoning-level']:
         return None
     provider, model, effort = words[1::2]
-    if not (ID.fullmatch(provider) and MODEL_ID.fullmatch(model) and ID.fullmatch(effort)):
+    if not (ID.fullmatch(provider) and MODEL_ID.fullmatch(model) and (effort is None or ID.fullmatch(effort))):
         return None
     return {'provider': provider, 'model': model, 'effort': effort}
 
 
 def escalation_row(text):
-    """None with no `## Escalation` heading; the row's choice; or Refused for any malformed section."""
     found = sections(text, 'Escalation')
     if not found:
         return None
@@ -118,7 +103,6 @@ def escalation_row(text):
 
 
 def models(text):
-    """Role name -> choice from the one `## Models` table; a following row takes the Builder's."""
     found = sections(text, 'Models')
     if len(found) != 1:
         raise Refused(INVALID_MODELS)
@@ -132,7 +116,7 @@ def models(text):
         if row[1:] == ['follows Builder', '', '', '']:
             follows.append(row[0])
             continue
-        choice = flags(row[4])
+        choice = flags(row[4], effort_required=False)
         if choice is None:
             raise Refused(INVALID_MODELS)
         out.setdefault(row[0], choice)
@@ -143,7 +127,6 @@ def models(text):
 
 
 def failures(history):
-    """Note ids of established failed attempts, in end order, each run once."""
     if not isinstance(history, list):
         raise Unreadable('history is not a list of builder runs')
     out = []
@@ -159,7 +142,6 @@ def failures(history):
 
 
 def review(table, effective):
-    """Models v1's cross-family rule against the effective builder's provider."""
     family = FAMILY.get(effective['provider'])
     for role in ('Reviewer', 'Builder'):
         other = FAMILY.get((table.get(role) or {}).get('provider'))
@@ -178,7 +160,6 @@ def prior_of(case):
 
 
 def decide(text, case):
-    """The contract's expected object for one case: choice, requested, effective, review, record, failed."""
     role = case.get('role', 'builder')
     if role not in ROLES:
         raise Unreadable('role %r is not builder or small_builder' % (role,))
@@ -239,8 +220,6 @@ def read_evidence(path):
 
 
 def before_start(text, n, skill, row, given):
-    """host.py's call before a builder start. None leaves the start as it was; otherwise the start's harness,
-    model and effort become the Escalation row's and the dict's `record` is posted by posted() before launch."""
     if skill != 'build-ticket' or row not in (None, 'Builder', 'Small builder') or text is None:
         return None
     try:
@@ -254,7 +233,7 @@ def before_start(text, n, skill, row, given):
         raise Unreadable('set %s to an absolute private JSON file, outside the checkout' % EVIDENCE)
     case = dict(read_evidence(path) if path else {'history': []}, ticket=int(n),
                 role='small_builder' if row == 'Small builder' else 'builder')
-    case.pop('quota', None)  # host.py applies the real quota fallback after this choice
+    case.pop('quota', None)
     got = decide(text, case)
     if got['choice'] == 'refused':
         raise Refused('refused: %s in docs/agents/fleet.md; nothing was started' % got['reason'])
@@ -271,7 +250,6 @@ def before_start(text, n, skill, row, given):
 
 
 def posted(post, repo, n, escalated):
-    """Write (or update in place) the reservation before the escalated builder launches."""
     if not escalated or not escalated['record']:
         return
     if escalated['edit']:

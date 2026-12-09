@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""escalate.py against openwiz.escalation.v1's fixtures (OpenWiz#3790, CP5 of spec #3719).
-
-Run: python3 -I skills/launch-fleet/scripts/test-escalate.py
-Every case in contracts/fixtures/escalation/cases.json must give exactly its `expected`; the extra
-tests pin the Models v1 cross-family rule, the CLI's exits and the host.py call.
-"""
 import importlib.util
 import json
 import os
@@ -40,8 +34,6 @@ def fleet(name):
 
 class Fixtures(unittest.TestCase):
     def test_every_escalation_fixture(self):
-        # catches: any drift from the contract's pinned choice, record, failures or review pick
-        # an empty or cut cases.json passes nothing: every choice kind and every refusal fleet runs
         self.assertEqual({c['expected']['choice'] for c in CASES}, {'models', 'escalation', 'wait', 'refused'})
         self.assertEqual({c['fleet'] for c in CASES}, {p.name for p in FIXTURES.glob('*.md')})
         for case in CASES:
@@ -49,7 +41,6 @@ class Fixtures(unittest.TestCase):
                 self.assertEqual(escalate.decide(fleet(case['fleet']), case), case['expected'])
 
     def test_no_row_never_reads_history(self):
-        # catches: a fleet with no Escalation section that still needs (or is changed by) escalation history
         case = {'ticket': 701, 'history': 'unreadable'}
         got = escalate.decide(fleet('absent.md'), case)
         self.assertEqual(got['choice'], 'models')
@@ -57,7 +48,6 @@ class Fixtures(unittest.TestCase):
                                             'effort': 'medium'})
 
     def test_after_an_escalated_start_every_later_start_uses_models(self):
-        # catches: a second escalation after the escalated build itself fails, or a row edit re-arming it
         prior = {'body': 'launch-fleet: escalated #701 after 2 failed attempts: codex old-model xhigh\n'
                          'Attempts: 8101, 8102', 'start': 8003, 'state': 'started'}
         more = TWO + [{'note': 8103, 'start': 8003, 'branch': 'b', 'pr': None, 'end': 'failed', 'checks': 'no_pr'},
@@ -69,7 +59,6 @@ class Fixtures(unittest.TestCase):
             self.assertEqual(got['effective']['provider'], 'claude-code')
 
     def test_a_changed_row_updates_an_unstarted_reservation_in_place(self):
-        # catches: retrying an unstarted reservation with the old row's choice
         prior = {'body': 'launch-fleet: escalated #701 after 2 failed attempts: codex gpt-old xhigh\n'
                          'Attempts: 8101, 8102', 'start': None, 'state': 'not_started'}
         got = escalate.decide(fleet('present.md'), {'ticket': 701, 'history': TWO, 'prior_escalation': prior})
@@ -77,22 +66,29 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(got['record'], 'launch-fleet: escalated #701 after 2 failed attempts: codex gpt-6.2-sol '
                                         'xhigh\nAttempts: 8101, 8102')
 
-    def test_one_run_counts_once_and_ties_break_by_note(self):
-        # catches: an edited note (same id) counted twice reaching the threshold with one real run
+    def test_one_run_counts_once_by_its_note_id(self):
         again = [TWO[0], dict(TWO[0])]
         got = escalate.decide(fleet('present.md'), {'ticket': 701, 'history': again})
         self.assertEqual((got['choice'], got['failed']), ('models', [8101]))
 
     def test_unknown_history_shapes_refuse(self):
-        # catches: a half-read history silently treated as "no failures"
         for bad in ([{'note': 'x'}], [{'note': 1, 'end': 'exploded', 'checks': 'not_green'}], None, {}):
             with self.subTest(bad=bad):
                 with self.assertRaises(escalate.Unreadable):
                     escalate.decide(fleet('present.md'), {'ticket': 701, 'history': bad})
 
+    def test_a_models_row_without_effort_still_routes(self):
+        text = fleet('present.md').replace('--model claude-sonnet-5-5 --reasoning-level medium`',
+                                           '--model claude-sonnet-5-5`')
+        got = escalate.decide(text, {'ticket': 701, 'history': TWO[:1]})
+        self.assertEqual((got['choice'], got['requested']),
+                         ('models', {'provider': 'claude-code', 'model': 'claude-sonnet-5-5', 'effort': None}))
+        row = fleet('present.md').replace('--model gpt-6.2-sol --reasoning-level xhigh`', '--model gpt-6.2-sol`')
+        self.assertEqual(escalate.decide(row, {'ticket': 701, 'history': TWO}),
+                         {'choice': 'refused', 'reason': 'invalid_escalation'})
+
 
 class CrossFamily(unittest.TestCase):
-    """Models v1's cross-family rule (models.v1.md, "The cross-family rule") for an escalated build."""
 
     def table(self, reviewer, builder='claude-code', row='codex'):
         text = fleet('present.md')
@@ -107,7 +103,6 @@ class CrossFamily(unittest.TestCase):
         return escalate.decide(text, {'ticket': 701, 'history': TWO})['review']
 
     def test_reviewer_of_other_family_is_kept(self):
-        # catches: the reviewer picked against the Models Builder instead of the escalated builder
         self.assertEqual(self.review(self.table('claude-code', row='codex')),
                          {'role': 'reviewer', 'provider': 'claude-code'})
 
@@ -115,7 +110,6 @@ class CrossFamily(unittest.TestCase):
         self.assertEqual(self.review(self.table('codex', row='codex')), {'role': 'builder', 'provider': 'claude-code'})
 
     def test_no_other_family_waits(self):
-        # catches: a same-family review swapped in instead of waiting (models v1 step 3)
         self.assertEqual(self.review(self.table('codex', builder='codex', row='codex')), {'role': 'waits'})
 
     def test_unknown_reviewer_family_is_skipped(self):
@@ -129,7 +123,9 @@ class Cli(unittest.TestCase):
                               text=True, timeout=60)
 
     def write(self, folder, value):
-        path = Path(folder) / 'evidence.json'
+        handle, name = tempfile.mkstemp(suffix='.json', dir=folder)
+        os.close(handle)
+        path = Path(name)
         path.write_text(json.dumps(value))
         return str(path)
 
@@ -156,7 +152,14 @@ class Cli(unittest.TestCase):
             for args in (('choose',), ('choose', str(FIXTURES / 'present.md'), '0', str(bad)),
                          ('choose', str(FIXTURES / 'present.md'), '701', str(bad)),
                          ('choose', str(Path(t) / 'missing.md'), '701', self.write(t, {'history': []})),
-                         ('choose', '--', str(FIXTURES / 'present.md'), '701')):
+                         ('choose', str(FIXTURES / 'present.md'), '701', str(Path(t) / 'missing.json')),
+                         ('choose', str(FIXTURES / 'present.md'), '701', self.write(t, {})),
+                         ('choose', str(FIXTURES / 'present.md'), '701', self.write(t, [])),
+                         ('choose', '--', str(FIXTURES / 'present.md'), '701'),
+                         ('choose', '--role', 'builder', str(FIXTURES / 'present.md'), '701',
+                          self.write(t, {'history': []})),
+                         ('choose', str(FIXTURES / 'present.md'), '701', self.write(t, {'history': []}),
+                          '--role', 'fixer')):
                 with self.subTest(args=args):
                     r = self.run_cli(*args)
                     self.assertEqual((r.returncode, r.stdout), (2, ''))
@@ -169,7 +172,6 @@ RECORD = 'launch-fleet: escalated #7 after 2 failed attempts: codex gpt-6.2-sol 
 
 
 class ThroughHost(unittest.TestCase):
-    """host.py's builder start, end to end on a synthetic project, fake GitHub and fake driver."""
 
     def project(self, fleet_name, evidence=None):
         p = host_tests.Project(self)
@@ -189,7 +191,6 @@ class ThroughHost(unittest.TestCase):
         return [c['input'] for c in p.calls() if c['command'] == 'start']
 
     def test_no_row_leaves_every_start_unchanged_and_reads_no_evidence(self):
-        # catches: a fleet without the row whose start changes, or that fails on a missing evidence file
         p, _ = self.project('absent.md')
         code, out, err = p.host('start', REPO, 7, 'claude', 'claude-sonnet-5-5',
                                 LAUNCH_FLEET_ESCALATION=str(p.dir / 'missing.json'))
@@ -199,7 +200,6 @@ class ThroughHost(unittest.TestCase):
         self.assertEqual(p.ticket(7), [])
 
     def test_two_failures_start_on_the_row_after_posting_the_record(self):
-        # catches: an escalation that launches without its record, or keeps the Models table's model
         p, env = self.project('present.md', {'history': TWO})
         self.assertEqual(p.host('start', REPO, 7, 'claude', 'claude-sonnet-5-5', **env)[:2],
                          (0, 'started #7 on local'))
@@ -208,7 +208,6 @@ class ThroughHost(unittest.TestCase):
         self.assertEqual(['\n'.join(c) for c in p.ticket(7)], [RECORD])
 
     def test_an_unwritten_record_starts_nothing_and_a_retry_writes_it_once(self):
-        # catches: a launch after a failed record write, or a retry that loses or doubles the record
         p, env = self.project('present.md', {'history': TWO})
         p.fault(post='fail')
         code, out, _ = p.host('start', REPO, 7, 'claude', 'claude-sonnet-5-5', **env)
@@ -219,7 +218,6 @@ class ThroughHost(unittest.TestCase):
         self.assertEqual(['\n'.join(c) for c in p.ticket(7)], [RECORD])
 
     def test_an_existing_reservation_is_kept_or_updated_in_place(self):
-        # catches: a second record beside an existing reservation, or a started escalation used twice
         p, env = self.project('present.md')
         world = p.github()
         old = RECORD.replace('gpt-6.2-sol', 'gpt-old')
@@ -241,7 +239,6 @@ class ThroughHost(unittest.TestCase):
         self.assertEqual([(c['id'], c['body']) for c in p.github()['comments']['7']], [(4242, RECORD)])
 
     def test_a_bad_row_an_unconfirmed_reservation_or_bad_evidence_starts_nothing(self):
-        # catches: a malformed row or half-read evidence that falls back to some start
         for name, evidence, code, said in (
                 ('two-rows.md', {'history': []}, 1, 'refused: the Escalation section'),
                 ('present.md', {'history': TWO, 'prior_escalation': {'body': RECORD, 'start': None,
@@ -253,6 +250,19 @@ class ThroughHost(unittest.TestCase):
                 self.assertEqual(got[0], code, got)
                 self.assertTrue(got[1].startswith(said), got)
                 self.assertEqual((p.calls(), p.ticket(7), p.saved()), ([], [], None))
+
+    def test_duplicate_keys_or_a_relative_evidence_path_start_and_write_nothing(self):
+        p, env = self.project('present.md', {'history': TWO})
+        Path(env['LAUNCH_FLEET_ESCALATION']).write_text(
+            '{"history": [], "prior_escalation": {"body": "x", "start": null, "state": "started"}, '
+            '"prior_escalation": {"body": "x", "start": null, "state": "not_started"}}')
+        for path in (env['LAUNCH_FLEET_ESCALATION'], 'private/evidence.json'):
+            with self.subTest(path=path):
+                code, out, err = p.host('start', REPO, 7, 'claude', 'claude-sonnet-5-5', LAUNCH_FLEET_ESCALATION=path)
+                self.assertEqual((code, out), (2, ''))
+                self.assertTrue(err.startswith('host.py: '), err)
+                self.assertEqual((p.calls(), p.ticket(7), p.saved()), ([], [], None))
+
 
 if __name__ == '__main__':
     unittest.main()

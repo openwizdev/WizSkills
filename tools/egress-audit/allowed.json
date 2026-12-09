@@ -66,6 +66,7 @@
   {"path": "skills/install/scripts/first_fleet.py", "call": "gh api", "site": "af4da0d43b27d02d-1", "reason": "owner-started: verify the requested first fleet plan, progress or merge on GitHub"},
   {"path": "skills/install/scripts/first_fleet.py", "call": "gh api", "site": "926406862861094e-1", "reason": "owner-started: verify the requested first fleet plan, progress or merge on GitHub"},
   {"path": "skills/launch-fleet/scripts/budget.py", "call": "gh api", "site": "b2ad0e608b6ccf59-1", "reason": "owner-started: check GitHub request capacity before an authorized fleet wake"},
+  {"path": "skills/launch-fleet/scripts/escalate.py", "call": "gh issue comment", "site": "5f1fcc963ffb867c-1", "reason": "owner-started: record the escalation on the ticket before the approved fleet's builder start"},
   {"path": "skills/launch-fleet/scripts/fleet.sh", "call": "gh repo", "site": "7b0bd15c976ead31-1", "reason": "owner-started: read project records to decide what an approved fleet wake should do"},
   {"path": "skills/launch-fleet/scripts/fleet.sh", "call": "gh api", "site": "f2840206ce57476a-1", "reason": "owner-started: read project records to decide what an approved fleet wake should do"},
   {"path": "skills/launch-fleet/scripts/fleet.sh", "call": "gh (delegated arguments)", "site": "5b9553dd0213fe75-1", "reason": "owner-started: read GitHub records for the approved fleet wake"},

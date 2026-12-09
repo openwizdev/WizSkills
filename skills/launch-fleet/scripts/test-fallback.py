@@ -163,6 +163,50 @@ class Scenarios(Folder):
         third = fallback.consult(self.plan, REPO, 9, 'builder', at('2030-06-12T12:10:00Z'), flaky)
         self.assertEqual((third['transition'], len(self.sent)), (None, 2))
 
+    def queue_behind(self, later):
+        outcomes = {7: ['unknown: #7 could not be read before writing; nothing was written', later]}
+
+        def feed(repo, number, transition):
+            self.sent.append((number, transition['to']))
+            told = outcomes.get(number, ['posted %d' % (9000 + number)])
+            outcome = told.pop(0) if len(told) > 1 else told[0]
+            if not outcome.startswith(fallback.SETTLED):
+                raise fallback.Stop(outcome)
+            return outcome
+        week = '2030-06-19T12:00:00Z'
+        order = ['amber', 'indigo', 'jade']
+        self.put(order, {'amber': {'used': 100, 'resets': week}})
+        fallback.consult(self.plan, REPO, 7, 'builder', at(T12), feed)
+        self.put(order, {'amber': {'used': 100, 'resets': week},
+                         'indigo': {'used': 100, 'resets': '2030-06-12T13:00:00Z'}})
+        switched = fallback.consult(self.plan, REPO, 8, 'builder', at('2030-06-12T12:05:00Z'), feed)
+        self.put(order, {'amber': {'used': 100, 'resets': week}, 'indigo': {'used': 0}})
+        returned = fallback.consult(self.plan, REPO, 9, 'builder', at('2030-06-12T13:05:00Z'), feed)
+        return switched, returned
+
+    def test_a_card_refused_for_good_leaves_the_queue_and_later_cards_land(self):
+        for refusal in ('refused: #7 is not open, so the feed would show no card; nothing was written',
+                        "refused: the transition's role is not a feed v1 role",
+                        "refused: the transition's to equals its from, so nothing switched",
+                        'refused: a card goes on OWNER/NAME and a positive issue or pull request number'):
+            self.setUp()
+            with self.subTest(refusal=refusal):
+                switched, returned = self.queue_behind(refusal)
+                self.assertEqual(self.sent, [(7, CHOICE['indigo']), (7, CHOICE['indigo']), (8, CHOICE['jade']),
+                                             (9, CHOICE['indigo'])])
+                self.assertEqual(self.state()['roles']['builder'], {'card': 'posted 9009', 'current': CHOICE['indigo'],
+                                                                    'pending': []})
+                self.assertEqual(switched['notes'], ['the quota card on #7 is dropped (%s)' % refusal])
+                self.assertEqual(returned['notes'], [])
+
+    def test_a_card_held_by_a_busy_lock_stays_first_in_the_queue(self):
+        busy = 'refused: another quota card write is running on this machine; nothing was written'
+        switched, returned = self.queue_behind(busy)
+        self.assertEqual(self.sent, [(7, CHOICE['indigo']), (7, CHOICE['indigo']), (7, CHOICE['indigo'])])
+        self.assertEqual([p['number'] for p in self.state()['roles']['builder']['pending']], [7, 9])
+        self.assertEqual(switched['notes'], ['the quota card on #7 is not written yet (%s); the next start sends it '
+                                             'again' % busy])
+
     def test_a_plan_or_state_that_is_not_exactly_itself_decides_nothing(self):
         good = plan(['amber', 'indigo'], {'amber': {'used': 100}})
         twice = json.loads(json.dumps(good))

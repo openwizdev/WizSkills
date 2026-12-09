@@ -30,7 +30,10 @@ REVIEW = re.compile(r'review (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) 
                     r'([0-9a-f]{40}): (?:first review|a fresh reviewer)(?: \(retry after .*\))?')
 RECHECK = re.compile(r're-check (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) for #([1-9][0-9]*) at '
                      r'([0-9a-f]{40}): .+')
-MERGE = re.compile(r'merge #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): APPROVE and CI green')
+MERGE = re.compile(
+    r'merge #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): '
+    r'(APPROVE and CI green|exact-head queue receipt; run merge\.py merge to read the drop, skipping merge\.py admit)'
+)
 LEFT = re.compile(r'archive #([1-9][0-9]*): ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
 ASSIGNED = ('launch-fleet: review started ', 'launch-fleet: re-check sent ')
@@ -1174,9 +1177,10 @@ class Session:
         if not merges:
             return moved
         checks = self.checks()
-        ready = []
+        ready, stops = [], []
         for found in merges:
-            p, n, head = found.groups()
+            p, n, head, mode = found.groups()
+            receipt_drop = mode != 'APPROVE and CI green'
             found_why = self.approval(p, n, head)
             if found_why and found_why[0] == 'wait':
                 self.live[('reviewer', p)] = (found_why[1], n)
@@ -1185,37 +1189,50 @@ class Session:
                 did.append('#%s waits for its reviewer to finish' % p)
                 continue
             if found_why and found_why[0] == 'stop':
-                raise NeedsYou('#%s was not merged: %s' % (p, found_why[1]))
+                stops.append('#%s was not merged: %s' % (p, found_why[1]))
+                continue
             if found_why:
-                raise NeedsYou('#%s was not merged: %s; %s' % (p, found_why[1], self.block(p, head, found_why[1])))
-            if self.green(p, checks):
-                ready.append(found)
+                stops.append('#%s was not merged: %s; %s' % (p, found_why[1], self.block(p, head, found_why[1])))
+                continue
+            if receipt_drop or self.green(p, checks):
+                ready.append((found, receipt_drop))
             else:
                 self.held.add(p)
         if not ready:
+            if stops:
+                raise NeedsYou('; '.join(stops))
             return moved
         if self.a.no_merge:
-            items = ', '.join('#%s for #%s at %s' % found.groups() for found in ready)
+            items = ', '.join('#%s for #%s at %s' % found.groups()[:3] for found, _ in ready)
             label = 'pull requests' if len(ready) > 1 else 'pull request'
-            raise NeedsYou('build-and-review-only (--no-merge): merge-ready %s %s; merge %s yourself, then carry on'
-                           % (label, items, 'them' if len(ready) > 1 else 'it'))
-        self.batch(checks)
+            stops.append('build-and-review-only (--no-merge): merge-ready %s %s; merge %s yourself, then carry on'
+                         % (label, items, 'them' if len(ready) > 1 else 'it'))
+            raise NeedsYou('; '.join(stops))
+        try:
+            self.batch(checks)
+        except NeedsYou as e:
+            stops.append(str(e))
+            raise NeedsYou('; '.join(stops))
         encoded_checks = json.dumps(checks) if any(',' in c or c.startswith('[') for c in checks) else ','.join(checks)
-        for found in ready:
-            p, n, head = found.groups()
-            admit = script('merge.py', 'admit', self.repo, p, head, encoded_checks).stdout.strip().split('\n')[0]
+        for found, receipt_drop in ready:
+            p, n, head = found.groups()[:3]
             extra = []
-            if admit.startswith('base rule: '):
-                every = run(['sh', str(HERE / 'fleet.sh'), 'every'])
-                reason = backoff_reason(every.stderr)
-                if reason is not None:
-                    raise NeedsYou('#%s was not merged: fleet.sh every backed off%s'
-                                   % (p, ': ' + reason if reason else ''))
-                if every.returncode or found[0] not in every.stdout.splitlines():
-                    raise NeedsYou('#%s was not merged: fleet.sh every no longer prints its merge line' % p)
-                extra = ['--base-rule-checked']
-            elif not admit.startswith('admit: '):
-                raise NeedsYou('#%s was not merged: %s' % (p, admit or 'merge.py admit gave no answer'))
+            if not receipt_drop:
+                admit = script('merge.py', 'admit', self.repo, p, head, encoded_checks).stdout.strip().split('\n')[0]
+                if admit.startswith('base rule: '):
+                    every = run(['sh', str(HERE / 'fleet.sh'), 'every'])
+                    reason = backoff_reason(every.stderr)
+                    if reason is not None:
+                        stops.append('#%s was not merged: fleet.sh every backed off%s'
+                                     % (p, ': ' + reason if reason else ''))
+                        raise NeedsYou('; '.join(stops))
+                    if every.returncode or found[0] not in every.stdout.splitlines():
+                        stops.append('#%s was not merged: fleet.sh every no longer prints its merge line' % p)
+                        continue
+                    extra = ['--base-rule-checked']
+                elif not admit.startswith('admit: '):
+                    stops.append('#%s was not merged: %s' % (p, admit or 'merge.py admit gave no answer'))
+                    continue
             body = 'VERDICT: APPROVE at %s from the selected reviewer, after the plan approval of spec #%s' % (
                 head, self.spec)
             r = script('merge.py', 'merge', self.repo, p, head, encoded_checks, body, '--ticket', n, *extra)
@@ -1233,7 +1250,9 @@ class Session:
                 self.again = True
                 did.append('#%s merge %s' % (p, line.split(':')[0].split(';')[0]))
             else:
-                raise NeedsYou('#%s did not merge: %s' % (p, line or 'merge.py exit %d' % r.returncode))
+                stops.append('#%s did not merge: %s' % (p, line or 'merge.py exit %d' % r.returncode))
+        if stops:
+            raise NeedsYou('; '.join(stops))
         return moved
 
     def ci_moved(self):

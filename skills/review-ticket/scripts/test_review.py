@@ -443,6 +443,81 @@ class Review(unittest.TestCase):
         self.assertEqual((out.returncode, out.stdout.strip()), (0, "posted 900"), out.stdout + out.stderr)
         self.assertEqual(self.state()["writes"], 1)
 
+    def test_part_of_line_admits_multi_repo_ticket_and_fails_closed(self):
+        part = DESCRIPTION.replace("Closes example/product#41", "Part of example/product#41")
+        self.world({}, pr={"body": part})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (0, f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check"), out.stderr)
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7", "--ticket", f"{PRODUCT}#41")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (0, f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check"), out.stderr)
+        self.world({}, pr={"body": part.replace("\n", "\r\n")})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.stdout.strip(), f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check")
+        self.world({}, pr={"body": f"Part of {PRODUCT}#41\n" + part})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual(out.stdout.strip(), f"review full #7 at {HEAD}; ticket {PRODUCT}#41; checks check")
+        self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}, "body": part})
+        path = self.file("r.md", FULL)
+        out = self.run_helper("check", path, "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "report ok"), out.stdout + out.stderr)
+        out = self.run_helper("post", path, "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "posted 900"), out.stdout + out.stderr)
+        self.world({}, pr={"body": f"Part of {PRODUCT}#41\nPart of {PRODUCT}#42\n## Summary\n"})
+        out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+        self.assertEqual((out.returncode, out.stdout.strip()),
+                         (1, f"stop: multiple Part of lines name different tickets ({PRODUCT}#41, {PRODUCT}#42)"))
+        bad_unassigned = {
+            "unqualified": part.replace(PRODUCT, ""),
+            "more on the line": part.replace("#41", "#41 and #42"),
+            "inside a sentence": f"See Part of {PRODUCT}#41.\n",
+            "inside a code fence": f"## Summary\n\n```markdown\nPart of {PRODUCT}#41\n```\n",
+        }
+        for name, body in bad_unassigned.items():
+            with self.subTest("unassigned " + name):
+                self.world({}, pr={"body": body})
+                out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7")
+                self.assertEqual((out.returncode, out.stdout.strip()), (1, "stop: no Closes line names a ticket"))
+        stop = f"stop: no Refs {PRODUCT}#41 line names the assigned ticket"
+        bad_assigned = {
+            "other number": part.replace("#41", "#42"),
+            "unqualified": part.replace(PRODUCT, ""),
+            "other repository": part.replace(PRODUCT, SKILLS),
+            "more on the line": part.replace("#41", "#41 and #42"),
+            "inside a sentence": f"See Part of {PRODUCT}#41.\n",
+            "inside a code fence": f"## Summary\n\n```markdown\nPart of {PRODUCT}#41\n```\n",
+        }
+        for name, body in bad_assigned.items():
+            with self.subTest("assigned " + name):
+                self.world({}, pr={"body": body})
+                out = self.run_helper("pin", "--repo", SKILLS, "--pr", "7", "--ticket", f"{PRODUCT}#41")
+                self.assertEqual((out.returncode, out.stdout.strip()), (1, stop))
+
+    def test_self_check_accepts_exact_part_of_and_refs_and_rejects_ambiguous_or_fenced(self):
+        work, head = self.hand_back("return 1")
+        base = (f"Closes {PRODUCT}#41\n\n## Summary\n\nFix.\n\n## Self-check\n\n"
+                "- Undo: `python3 -I t.py` printed `FAILED`.\n\n"
+                "## Rulings\n\nnone\n\n## Facts\n\n"
+                f"- **Head:** `{head}`\n"
+                "- **Tests:** `t.py`. catches: the bug.\n")
+        for line in (f"Part of {PRODUCT}#41", f"Refs {PRODUCT}#41"):
+            with self.subTest("accepted " + line):
+                out = self.builder_pass(work, base.replace(f"Closes {PRODUCT}#41", line))
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stdout + out.stderr)
+        for name, replacement, expected in [
+            ("unqualified part of", "Part of #41", "no Closes line names the ticket; the review cannot start"),
+            ("unqualified refs", "Refs #41", "no Closes line names the ticket; the review cannot start"),
+            ("fenced part of", f"```markdown\nPart of {PRODUCT}#41\n```",
+             "no Closes line names the ticket; the review cannot start"),
+            ("multiple part of", f"Part of {PRODUCT}#41\nPart of {PRODUCT}#42",
+             f"multiple Part of lines name different tickets ({PRODUCT}#41, {PRODUCT}#42)"),
+        ]:
+            with self.subTest("rejected " + name):
+                out = self.builder_pass(work, base.replace(f"Closes {PRODUCT}#41", replacement))
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertEqual(out.stdout.splitlines(), ["miss: " + expected, "self-check: 1 miss"])
+
     def test_missing_or_malformed_record_authors_trust_nobody(self):
         for name, row in {"absent": "", "empty": "| Record authors | |\n",
                           "malformed": "| Record authors | everyone |\n"}.items():
@@ -915,12 +990,12 @@ class Review(unittest.TestCase):
             self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
             self.assertIn("R2: a finding with a Risk: line is graded blocking", out.stdout.splitlines())
 
-    def hand_back(self, code_line):
+    def hand_back(self, code_line, trailer="Built-by: gemini-4-neon"):
         upstream, work = self.root / "upstream", self.root / "work"
 
         def git(where, *args):
-            return subprocess.run(["git", "-C", str(where), "-c", "user.name=Builder", "-c",
-                                   "user.email=builder@example.com", *args],
+            return subprocess.run(["git", "-C", str(where), "-c", "core.hooksPath=/dev/null",
+                                   "-c", "user.name=Builder", "-c", "user.email=builder@example.com", *args],
                                   check=True, capture_output=True, text=True).stdout.strip()
         for d in (upstream, work):
             if d.exists():
@@ -933,7 +1008,8 @@ class Review(unittest.TestCase):
         git(self.root, "clone", "-q", str(upstream), str(work))
         git(work, "checkout", "-qb", "room/41-export")
         (work / "export.py").write_text(f"def export():\n    {code_line}\n")
-        git(work, "commit", "-qam", "#41 green: export refuses an existing zip")
+        msg = "#41 green: export refuses an existing zip" + (f"\n\n{trailer}" if trailer else "")
+        git(work, "commit", "-qam", msg)
         return work, git(work, "rev-parse", "HEAD")
 
     def builder_pass(self, work, description):
@@ -1063,6 +1139,70 @@ class Review(unittest.TestCase):
                 n = len(expected)
                 self.assertEqual(out.stdout.splitlines(),
                                  [f"miss: {m}" for m in expected] + [f"self-check: {n} miss{'es' if n > 1 else ''}"])
+
+    def test_self_check_requires_family_trailer_on_non_merge_commits(self):
+        def git(where, *args):
+            return subprocess.run(["git", "-C", str(where), "-c", "core.hooksPath=/dev/null",
+                                   "-c", "user.name=Builder", "-c", "user.email=builder@example.com", *args],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+
+        def desc(head):
+            return (f"Closes example/product#41\n\n## Summary\n\nExport refuses an existing zip.\n\n"
+                    f"## Rulings\n\nnone\n\n## Self-check\n\n"
+                    f"- Undo and rerun: `git revert --no-commit HEAD && python3 -m unittest test_export` "
+                    f"printed `FAILED (failures=1)`.\n\n## Facts\n\n- **Head:** `{head}`\n"
+                    f"- **Tests:** `test_export_refuses`. catches: a second export overwriting the first.\n")
+
+        work, bad_sha = self.hand_back("raise FileExistsError('cookbook.zip')", trailer=None)
+        out = self.builder_pass(work, desc(bad_sha))
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(), [
+            f"miss: commit {bad_sha[:12]} is missing a Built-by: or Fixed-by: model-family trailer",
+            "self-check: 1 miss",
+        ])
+
+        (work / "export.py").write_text("def export():\n    raise FileExistsError('cookbook2.zip')\n")
+        git(work, "commit", "-qam", "#41 green: follow-up\n\nBuilt-by: gemini-4-neon")
+        head2 = git(work, "rev-parse", "HEAD")
+        out = self.builder_pass(work, desc(head2))
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(), [
+            f"miss: commit {bad_sha[:12]} is missing a Built-by: or Fixed-by: model-family trailer",
+            "self-check: 1 miss",
+        ])
+
+        work, body_sha = self.hand_back("raise FileExistsError('cookbook.zip')",
+                                        trailer="Built-by: claude-opus-5-5 in body only.\n\nPlain paragraph.")
+        out = self.builder_pass(work, desc(body_sha))
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(), [
+            f"miss: commit {body_sha[:12]} is missing a Built-by: or Fixed-by: model-family trailer",
+            "self-check: 1 miss",
+        ])
+
+        work, unk_sha = self.hand_back("raise FileExistsError('cookbook.zip')", trailer="Built-by: unknown-bot")
+        out = self.builder_pass(work, desc(unk_sha))
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines(), [
+            f"miss: commit {unk_sha[:12]} Built-by:/Fixed-by: trailer names no recognized model family",
+            "self-check: 1 miss",
+        ])
+
+        for trailer in ("Built-by: gemini-4-neon", "Fixed-by: Anthropic Claude opus-high"):
+            with self.subTest(trailer=trailer):
+                work, ok_sha = self.hand_back("raise FileExistsError('cookbook.zip')", trailer=trailer)
+                out = self.builder_pass(work, desc(ok_sha))
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stdout + out.stderr)
+
+        upstream = self.root / "upstream"
+        (upstream / "other.py").write_text("x = 1\n")
+        git(upstream, "add", "-A")
+        git(upstream, "commit", "-qm", "upstream commit without trailer")
+        git(work, "fetch", "-q", "origin", "main")
+        git(work, "merge", "-q", "--no-edit", "origin/main")
+        merge_head = git(work, "rev-parse", "HEAD")
+        out = self.builder_pass(work, desc(merge_head))
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stdout + out.stderr)
 
     def test_post_writes_once_and_reads_back(self):
         self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}})

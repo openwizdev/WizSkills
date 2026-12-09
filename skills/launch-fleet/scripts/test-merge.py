@@ -136,7 +136,8 @@ if args[:2] == ['api', 'graphql'] and any(a.startswith('query=') and 'enqueuePul
         world['faults']['queue'] = 'fail'
     if not refused and kind not in ('pending', 'blind') and not isinstance(kind, dict):
         added = pr.get('enqueue_at', '2026-11-22T10:25:00Z')
-        pr.update(isInMergeQueue=True, mergeQueueEntry={'headCommit': {'oid': pr['headRefOid']}}, added_at=added,
+        queued_entry = pr.get('enqueue_entry', {'headCommit': {'oid': pr['headRefOid']}})
+        pr.update(isInMergeQueue=True, mergeQueueEntry=queued_entry, added_at=added,
                   enqueued={'id': 'AE' + str(len(world['writes'])), 'createdAt': added,
                             'enqueuer': {'login': world['me']}})
         if kind in ('half', 'half lost'):
@@ -162,6 +163,14 @@ if args[:2] == ['api', 'graphql'] and any(a.startswith('query=') and 'removed: t
             return {k: c.get(k) for k in ('__typename', 'name', 'status', 'conclusion', 'startedAt')}
         return {k: c.get(k) for k in ('__typename', 'context', 'state', 'createdAt')}
     node = {k: pr[k] for k in ('state', 'headRefOid', 'isInMergeQueue', 'mergeCommit', 'mergeQueueEntry')}
+    q_text = next((a.split('=', 1)[1] for a in args if a.startswith('query=')), '')
+    wants_entry_parents = bool(re.search(
+        r'\bmergeQueueEntry\s*\{\s*headCommit\s*\{[^{}]*\bparents\s*\(\s*first\s*:\s*2\s*\)\s*\{\s*nodes\s*\{\s*oid\s*\}\s*\}',
+        q_text))
+    if isinstance(node.get('mergeQueueEntry'), dict) and isinstance(node['mergeQueueEntry'].get('headCommit'), dict):
+        hc = node['mergeQueueEntry']['headCommit']
+        if 'parents' in hc and not wants_entry_parents:
+            node['mergeQueueEntry'] = dict(node['mergeQueueEntry'], headCommit={k: v for k, v in hc.items() if k != 'parents'})
     node['added'] = {'nodes': [{'createdAt': pr['added_at']}] if pr.get('added_at') else []}
     node['removed'] = {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [
         {k: r[k] for k in ('createdAt', 'reason', 'actor')} for r in pr.get('removals', [])]}
@@ -183,6 +192,14 @@ if args[:2] == ['api', 'graphql'] and r.returncode == 0:
     value = json.loads(out)
     node = value['data']['repository']['pullRequest']
     if node is not None:
+        if isinstance(node.get('mergeQueueEntry'), dict) and isinstance(node['mergeQueueEntry'].get('headCommit'), dict):
+            q_text = next((a.split('=', 1)[1] for a in args if a.startswith('query=')), '')
+            wants_entry_parents = bool(re.search(
+                r'\bmergeQueueEntry\s*\{\s*headCommit\s*\{[^{}]*\bparents\s*\(\s*first\s*:\s*2\s*\)\s*\{\s*nodes\s*\{\s*oid\s*\}\s*\}',
+                q_text))
+            hc = node['mergeQueueEntry']['headCommit']
+            if 'parents' in hc and not wants_entry_parents:
+                node['mergeQueueEntry'] = dict(node['mergeQueueEntry'], headCommit={k: v for k, v in hc.items() if k != 'parents'})
         with open(path) as f:
             world = json.load(f)
         node['closingIssuesReferences'] = {'pageInfo': {'hasNextPage': False}, 'nodes': world['pr'].get('closes', [])}
@@ -342,6 +359,52 @@ class Read(unittest.TestCase):
         code, out = w.run('merge.py', 'read', REPO, 7, HEAD)
         self.assertEqual(code, 1)
         self.assertTrue(out.startswith('stop: '), out)
+
+    def test_5323_merge_group_queue_entry_matches_second_parent(self):
+        base, group = '1' * 40, '2' * 40
+        group_entry = {'headCommit': {'oid': group, 'parents': {'nodes': [{'oid': base}, {'oid': HEAD}]}}}
+        for name, entry in [
+            ('merge-group second parent matches head', group_entry),
+            ('direct 2-parent head commit',
+             {'headCommit': {'oid': HEAD, 'parents': {'nodes': [{'oid': base}, {'oid': OTHER}]}}}),
+        ]:
+            with self.subTest(queued=name):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, isInMergeQueue=True, mergeQueueEntry=entry))
+                self.assertEqual(w.run('merge.py', 'read', REPO, 7, HEAD), (0, 'queued'))
+
+        for name, entry in [
+            ('merge-group second parent is another head',
+             {'headCommit': {'oid': group, 'parents': {'nodes': [{'oid': base}, {'oid': OTHER}]}}}),
+            ('first-parent-only match refused',
+             {'headCommit': {'oid': group, 'parents': {'nodes': [{'oid': HEAD}, {'oid': OTHER}]}}}),
+            ('single-parent commit whose parent is head refused',
+             {'headCommit': {'oid': group, 'parents': {'nodes': [{'oid': HEAD}]}}}),
+            ('null headCommit stays pending', {'headCommit': None}),
+            ('null parents stays pending', {'headCommit': {'oid': HEAD, 'parents': None}}),
+            ('non-list parents nodes stays pending', {'headCommit': {'oid': HEAD, 'parents': {'nodes': 'bad'}}}),
+            ('malformed parent sha stays pending',
+             {'headCommit': {'oid': group, 'parents': {'nodes': [{'oid': base}, {'oid': 'not-a-sha'}]}}}),
+            ('three parents stays pending',
+             {'headCommit': {'oid': HEAD, 'parents': {'nodes': [{'oid': base}, {'oid': HEAD}, {'oid': OTHER}]}}}),
+        ]:
+            with self.subTest(refused=name):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, isInMergeQueue=True, mergeQueueEntry=entry))
+                code, out = w.run('merge.py', 'read', REPO, 7, HEAD)
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith('pending: its queue facts disagree '), out)
+
+        with self.subTest(end_to_end='enqueue read-back records receipt on merge-group entry'):
+            w = World(self, pr=pr(isMergeQueueEnabled=True, enqueue_entry=group_entry))
+            project(w, PRINTS)
+            receipt = 'launch-fleet: merge queued %s: APPROVE 1 and plan approval 2' % HEAD
+            code, out = w.run('merge.py', 'merge', REPO, 7, HEAD, 'check,privacy',
+                              'APPROVE 1 and plan approval 2', '--ticket', '12', cwd=w.dir / 'project')
+            self.assertEqual((code, out), (0, 'queued; recorded 5001'))
+            self.assertEqual(w.writes(), [{'enqueue': 'PR_synthetic7', 'head': HEAD}, {'post': 7, 'body': receipt}])
+            code2, out2 = w.run('merge.py', 'merge', REPO, 7, HEAD, 'check,privacy',
+                                'APPROVE 1 and plan approval 2', '--ticket', '12', cwd=w.dir / 'project')
+            self.assertEqual((code2, out2), (0, 'queued; the queue merges it or lets it go'))
+            self.assertEqual(len(w.writes()), 2)
 
 
 class Admit(unittest.TestCase):
@@ -2152,6 +2215,55 @@ class Drops(unittest.TestCase):
         self.assertEqual(w.bodies(7)[-1], 'launch-fleet: merge dropped %s: failed_checks at 2026-11-22T10:30:00Z' % HEAD)
         self.assertEqual(self.merge(w), (1, 'blocked: dropped twice at this head; recorded 5003'))
         self.assertEqual(len(self.enqueues(w)), 1)
+
+    def test_app_bot_actor_with_null_enqueuer_is_recognized_in_tied_and_retried(self):
+        green = [run_of('SUCCESS', '2026-11-22T09:40:00Z')]
+        removal = {'createdAt': REMOVED_AT, 'reason': 'failed_checks', 'actor': BOT}
+        bot_actor = {'__typename': 'Bot', 'login': 'openwiz'}
+
+        with self.subTest('tied accepts Bot actor when enqueuer is null'):
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[removal],
+                                  enqueued={'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': None, 'actor': bot_actor}),
+                      comments={'7': []})
+            project(w, PRINTS)
+            self.assertEqual(self.merge(w), (0, 'dropped; recorded 5001'))
+
+        with self.subTest('tied stays pending when both enqueuer and actor are null'):
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[removal],
+                                  enqueued={'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': None, 'actor': None}),
+                      comments={'7': []})
+            project(w, PRINTS)
+            code, out = self.merge(w)
+            self.assertEqual(code, 0, out)
+            self.assertTrue(out.startswith('pending: '), out)
+
+        with self.subTest('tied does not attribute User actor with app slug or outsider enqueuer to the fleet'):
+            for enqueued in (
+                {'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': None,
+                 'actor': {'__typename': 'User', 'login': 'openwiz'}},
+                {'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': {'login': 'someone-else'}, 'actor': bot_actor},
+            ):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[removal], enqueued=enqueued),
+                          comments={'7': []})
+                project(w, PRINTS)
+                code, out = self.merge(w)
+                self.assertEqual((code, out), (0, 'queued; recorded 5001'))
+
+        with self.subTest('retried accepts Bot actor when enqueuer is null'):
+            again = {'createdAt': '2026-11-22T10:30:00Z', 'reason': 'failed_checks', 'actor': BOT, 'hidden': True}
+            w = self.world(checks=[run_of('SUCCESS', '2026-11-22T10:20:00Z')], recorded=True, faults={'enqueue': again})
+            receipt, drop = w.bodies(7)
+            self.add(w, comment(4002, drop))
+            self.merge(w)
+            value = w.load()
+            value['comments']['7'][-1]['created_at'] = '2026-11-22T10:24:00Z'
+            w.save(value)
+            self.change(w, enqueued={'id': 'AE9', 'createdAt': '2026-11-22T10:25:00Z',
+                                     'enqueuer': None, 'actor': bot_actor},
+                        added_at='2026-11-22T10:25:00Z')
+            self.assertEqual(self.merge(w), (0, 'dropped; recorded 5002'))
+            self.assertEqual(w.bodies(7), [receipt, drop, CLAIMED,
+                                           'launch-fleet: merge dropped %s: failed_checks at 2026-11-22T10:30:00Z' % HEAD])
 
     def test_a_merge_conflict_or_a_persons_removal_blocks_with_no_enqueue(self):
         for reason, actor, why in [

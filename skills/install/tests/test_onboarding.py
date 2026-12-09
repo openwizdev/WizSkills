@@ -1548,17 +1548,19 @@ class UserOwnedLoops(unittest.TestCase):
             'no frontmatter': 'trigger: {"cron": "*/5 * * * *", "timezone": "UTC"}\n',
             'unclosed frontmatter': '---\ntrigger: {"cron": "*/5 * * * *", "timezone": "UTC"}\n',
             'carriage returns': wake_loop('*/5 * * * *').replace('\n', '\r\n'),
+            'nul byte': wake_loop('*/5 * * * *').replace('Check', 'Ch\x00eck'),
+            'not utf-8': wake_loop('*/5 * * * *').replace('Check', 'Ch\udce9eck'),
             'empty file': '',
         }
         for case, text in cases.items():
             with self.subTest(case):
-                self.loop.write_text(text)
+                self.loop.write_bytes(text.encode('utf-8', 'surrogateescape'))
                 said = self.heartbeat('install', '--yes', expected=1)
                 self.assertTrue(said.startswith('heartbeat: loops/fleet-wake.md '), said)
                 self.assertIn('nothing changed', said)
                 self.assertEqual((self.home / 'crontab').read_text(), UNRELATED_CRON)
                 self.assertIsNone(self.state())
-                self.assertEqual(self.loop.read_text(), text)
+                self.assertEqual(self.loop.read_bytes(), text.encode('utf-8', 'surrogateescape'))
 
     def test_an_unreadable_loop_file_installs_nothing(self):
         self.loop.mkdir()

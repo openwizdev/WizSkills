@@ -7,7 +7,9 @@ Read this when a plan graph is approved, when a spec moves to fresh wakes, or wh
 The orchestrator launches a fleet when a plan graph is approved, by its machine approval (J203, no human reply) or by the user: check the approval is recorded, make sure the project's two loops exist, ask about GitHub's messages, and start the spec's fleet loop. Follow [references/launch.md](launch.md). Done when both loops exist, the approver of `fleet.md`'s Approval rules row for installing the repository webhook (the user when that section is absent) said yes or no to GitHub's messages, and the spec has a read-back `launch-fleet: fleet active, loop fleet-<S>` record (or a `look` saying why not).
 
 1. **Check the approval is recorded** on the spec issue, as `to-tickets` writes it. No record, no fleet. A machine approval needs no human reply (J203): re-run to-tickets' checks on the plan as it stands (its step 4, with the record's grill link, revision number, date and changed line) and launch only when `approve.py` prints exactly the record.
-2. **Make sure the project has its two loops.** They drive every fleet in the project. `room-cli loop list` shows them if they exist. If not, create them. The safety net, a check every 10 minutes until GitHub's messages are on (step 3), then every 30:
+2. **Make sure the project has its two loops.** They drive every fleet in the project. `room-cli loop list` shows them if they exist. If not, create them. The safety net, a check every 10 minutes until GitHub's messages are on (step 3), then every 30, unless the user owns its cadence:
+
+   **The user's loop file wins.** When the project has `loops/fleet-wake.md` (the [WizLoops loop file](https://github.com/openwizdev/OpenWiz/blob/main/contracts/wizloops-loop.v1.md) OpenWiz sets up as the fleet's wake-up), it is the user's: create the safety net with its `trigger`'s `cron` in place of `*/10 * * * *`, leave that cadence alone in step 3 and when turning GitHub's messages off, and never edit, replace or delete the file. A trigger that is not a `cron` one, or a file that does not read, is a question for the user, never a fall-back to a default. The 10 and 30 minute cadences are only for a project with no such file.
 
    ```sh
    sh "<this skill's folder>/scripts/loop.sh" --bundle "<owner>/<repo>" \
@@ -104,7 +106,7 @@ Legacy records keep their existing takeover semantics during rollout.
 
 ## Hosts without CloudRoom
 
-Use the [local heartbeat](launch.md#hosts-without-cloudroom) to launch a fleet and to handle each driver-started `launch-fleet` wake. It polls GitHub every ten minutes, and “run the fleet now” runs the same check immediately. Follow the same claim and merge gates. Use the driver's `wake` for delivery. Loop reporting and thread archiving are no-ops on this path.
+Use the [local heartbeat](launch.md#hosts-without-cloudroom) to launch a fleet and to handle each driver-started `launch-fleet` wake. It polls GitHub at the cadence of the project's `loops/fleet-wake.md` trigger (`*/N * * * *` in any timezone, N from 1 to 59), or every ten minutes when the project has no such file; any other trigger, or a file that does not read, refuses and installs nothing. After the user edits that file, `heartbeat.py pause` then `resume` applies it; a resume that refuses stays paused. “Run the fleet now” runs the same check immediately. Follow the same claim and merge gates. Use the driver's `wake` for delivery. Loop reporting and thread archiving are no-ops on this path.
 
 After checking the spec's recorded approval, run the fleet in the open chat with the session runner. This is the default local launch. Run the commands from a checkout of the project with `origin` set. Use the installed launch-fleet skill's absolute folder, the approved harness and model IDs, and the absolute `OPENWIZ_ADAPTERS` folder from host setup. GitHub CLI, Git, jq, Python 3 and the harness must be available to the signed-in user.
 

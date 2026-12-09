@@ -96,7 +96,9 @@ FORMS = {
              "due lines below."),
     'wakes': ([REPO],
               "You are a launch-fleet tick for {0}, woken by GitHub's messages. Use the launch-fleet skill. {f}; do its "
-              "Each wake section for the messages below."),
+              "Each wake section for the messages below. A `wake held` line below means the wake gate held earlier "
+              "messages of a burst that are not below: then also run `fleet.sh` for the whole project, as a safety-net "
+              "tick does."),
 }
 
 LEGACY_THREAD = r'thr_[A-Za-z0-9_-]+'

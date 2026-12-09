@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import resource
 import secrets
 import subprocess
 import sys
@@ -191,14 +192,13 @@ SIGNED = 'duplicate-delivery.json'
 
 
 class WakeGateTest(unittest.TestCase):
-    """The wake gate coalesces a burst of fleet wakes into one thread start (openwizdev/OpenWiz#5650)."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def gate(self, lines='', now=None, window=None, extra=(), root=None):
+    def gate(self, lines='', now=None, window=None, extra=(), root=None, no_writes=False):
         env = dict(os.environ)
         env.pop('LAUNCH_FLEET_WAKE_WINDOW', None)
         if window is not None:
@@ -206,12 +206,12 @@ class WakeGateTest(unittest.TestCase):
         cmd = [sys.executable, '-I', str(ROUTER), 'wake', *extra]
         if now is not None:
             cmd += ['--now', str(now)]
+        limit = (lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))) if no_writes else None
         result = subprocess.run(cmd, cwd=root or self.root, env=env, input=lines.encode(), capture_output=True,
-                                timeout=30)
+                                timeout=30, preexec_fn=limit)
         return result.returncode, result.stdout.decode()
 
-    def routed(self, events):
-        """Run each signed delivery through the router and then the gate, as the T3 route does."""
+    def routed_through_the_router_then_the_gate(self, events):
         world = json.loads((FIXTURES / SIGNED).read_text())
         world['secret_configured'] = True
         secret = secrets.token_hex(32)
@@ -236,10 +236,10 @@ class WakeGateTest(unittest.TestCase):
         return starts, root
 
     def test_a_burst_of_ten_signed_events_starts_one_thread_then_one_trailing_wake(self):
-        starts, root = self.routed([(1000 + 50 * i, True) for i in range(10)])
-        self.assertEqual(starts, [(1000, 'check spec 82\n')])
+        starts, root = self.routed_through_the_router_then_the_gate([(1000 + 50 * i, True) for i in range(10)])
+        self.assertEqual(starts, [(1000, 'check spec 1008\n')])
         self.assertEqual(self.gate(now=1599, root=root), (0, ''))
-        self.assertEqual(self.gate(now=1600, root=root), (0, 'check spec 82\n'))
+        self.assertEqual(self.gate(now=1600, root=root), (0, 'check spec 1008\n'))
         self.assertEqual(self.gate(now=1601, root=root), (0, ''))
         self.assertEqual(self.gate(now=9000, root=root), (0, ''))
 
@@ -267,8 +267,9 @@ class WakeGateTest(unittest.TestCase):
         self.assertEqual(self.gate(extra=['--event'], now=1000, window='0'), (0, 'wake\n'))
 
     def test_unsigned_or_refused_deliveries_start_no_window_and_no_thread(self):
-        starts, root = self.routed([(1000, False), (1001, False), (1002, True), (1003, True)])
-        self.assertEqual(starts, [(1000, 'refused'), (1001, 'refused'), (1002, 'check spec 82\n')])
+        events = [(1000, False), (1001, False), (1002, True), (1003, True)]
+        starts, root = self.routed_through_the_router_then_the_gate(events)
+        self.assertEqual(starts, [(1000, 'refused'), (1001, 'refused'), (1002, 'check spec 1008\n')])
         self.assertEqual(self.gate(now=1601, root=root), (0, ''), 'the duplicate at 1003 was never routed')
         self.assertEqual(self.gate('', now=1004), (0, ''), 'an ignored delivery is no event')
         self.assertFalse((self.root / WAKES).exists())
@@ -276,7 +277,12 @@ class WakeGateTest(unittest.TestCase):
     def test_cloudroom_runs_count_each_run_as_one_event(self):
         printed = [self.gate(extra=['--event'], now=1000 + i)[1] for i in range(10)]
         self.assertEqual(printed, ['wake\n'] + [''] * 9)
-        self.assertEqual(self.gate(now=1600), (0, 'wake\n'))
+        self.assertEqual(self.gate(now=1600), (0, 'wake held\n'))
+        self.assertEqual(self.gate(extra=['--event'], now=2300), (0, 'wake\n'))
+        brief = subprocess.run([sys.executable, '-I', str(ROUTER.with_name('brief.py')), 'wakes', REPO],
+                               capture_output=True, text=True, timeout=30, env={'PATH': os.environ['PATH']})
+        self.assertEqual(brief.returncode, 0)
+        self.assertIn('A `wake held` line below means the wake gate held earlier messages of a burst', brief.stdout)
 
     def test_the_generated_loop_script_coalesces_real_runs(self):
         code, script = self.gate(extra=['script'], window='600')
@@ -311,15 +317,17 @@ class WakeGateTest(unittest.TestCase):
         self.assertEqual(self.gate('check spec 9\n', now=1700), (2, ''))
         self.assertEqual(state.read_text(), '{not json')
         state.write_bytes(record)
-        home = state.parent
-        home.chmod(0o500)
-        try:
-            self.assertEqual(self.gate(now=1700), (2, ''), 'an unwritable record prints no start it cannot keep')
-        finally:
-            home.chmod(0o700)
+        self.assertEqual(self.gate(now=1700, no_writes=True), (2, ''),
+                         'an unwritable record prints no start it cannot keep')
         self.assertEqual(state.read_bytes(), record)
         self.assertEqual(self.gate(now=1700), (0, 'check spec 8\n'))
         self.assertEqual(self.gate(now=1701), (0, ''))
+
+    def test_unknown_options_refuse_without_a_record(self):
+        for extra in (['--bogus'], ['--event', '--covered'], ['script', '--event'], ['--now', 'nan'], ['other']):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.gate('check spec 7\n', extra=extra), (2, ''))
+        self.assertFalse((self.root / WAKES).exists())
 
     def test_a_clock_that_moves_back_never_holds_a_wake(self):
         self.assertEqual(self.gate('check spec 7\n', now=5000), (0, 'check spec 7\n'))

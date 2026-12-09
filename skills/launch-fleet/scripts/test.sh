@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1180
+CASES=1186
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -3537,6 +3537,23 @@ EOF
 EDITED31='pr31 | pr_say(31; 3101; "11:40"; "launch-fleet: review starting \(sha(31))") | pr_edit(31; 3101; "11:59"; "launch-fleet: review refused \(sha(31)): no reviewer free")'
 expect 'a review claimed 20 minutes ago and refused 1 minute ago waits: a wake (Sol R1)' 0 check.json "$EDITED31" -- wake 31 < /dev/null
 again 'a review claimed 20 minutes ago and refused 1 minute ago waits: the check (Sol R1)' . -- check < /dev/null
+USAGE_FALLBACK_ONE='pr31 | pr_say(31; 3101; "11:59"; "launch-fleet: review refused \(sha(31)): codex usage limit")'
+expect 'usage-limit fallback: first single-family usage-limit refusal retries at once (check)' 0 check.json "$USAGE_FALLBACK_ONE" -- check <<EOF
+review #31 for #12 at $S31: first review (retry after "review refused $S31: codex usage limit")
+EOF
+again 'usage-limit fallback: first single-family usage-limit refusal retries at once (wake)' . -- wake 31 <<EOF
+review #31 for #12 at $S31: first review (retry after "review refused $S31: codex usage limit")
+EOF
+USAGE_FALLBACK_TWO='pr31 | pr_say(31; 3101; "11:58"; "launch-fleet: review refused \(sha(31)): codex usage limit") | pr_say(31; 3102; "11:59"; "launch-fleet: review refused \(sha(31)): antigravity usage limit")'
+expect 'usage-limit fallback: second distinct family usage-limit refusal retries at once' 0 check.json "$USAGE_FALLBACK_TWO" -- check <<EOF
+review #31 for #12 at $S31: first review (retry after "review refused $S31: antigravity usage limit")
+EOF
+USAGE_FALLBACK_DUP='pr31 | pr_say(31; 3101; "11:58"; "launch-fleet: review refused \(sha(31)): codex usage limit") | pr_say(31; 3102; "11:59"; "launch-fleet: review refused \(sha(31)): gpt usage limit")'
+expect 'usage-limit fallback: repeated same canonical family usage-limit refusal waits' 0 check.json "$USAGE_FALLBACK_DUP" -- check < /dev/null
+USAGE_FALLBACK_TERM='pr31 | pr_say(31; 3101; "11:58"; "launch-fleet: review refused \(sha(31)): codex usage limit") | pr_say(31; 3102; "11:59"; "launch-fleet: review refused \(sha(31)): no reviewer free")'
+expect 'usage-limit fallback: non-usage-limit refusal after usage-limit refusal waits' 0 check.json "$USAGE_FALLBACK_TERM" -- check < /dev/null
+USAGE_FALLBACK_RECHECK='reviewing31 | pr_say(31; 3102; "11:20"; "VERDICT: CHANGES at \(sha(31))") | pr_say(31; 3103; "11:21"; "launch-fleet: findings sent \(sha(31))") | pull(31; .head = sha("31e")) | pr_say(31; 3104; "11:59"; "launch-fleet: review refused \(sha("31e")): codex usage limit")'
+expect 'usage-limit fallback: re-check usage-limit refusal still waits' 0 check.json "$USAGE_FALLBACK_RECHECK" -- check < /dev/null
 expect 'wake: a reviewer given up on gets a fresh one at once' 0 check.json 'quiet31' -- wake 31 <<EOF
 review #31 for #12 at $S31: a fresh reviewer (retry after "review failed $S31, thread thr_synrev31: no verdict 30 minutes after it was told again")
 EOF
@@ -4993,6 +5010,7 @@ case ${TEST_ONLY:-} in
   'base red:*') expected=29 ;;
   'FR9:*') expected=11 ;;
   'merge admission:*') expected=11 ;;
+  'usage-limit fallback:*') expected=6 ;;
 esac
 cases=$((cases - support))
 [ "$cases" = "$expected" ] || bad 'the selected cases ran' "$cases cases ran, not $expected: is \"$TEST_ONLY\" a case's name?"

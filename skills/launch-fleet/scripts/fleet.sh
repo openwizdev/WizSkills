@@ -1469,6 +1469,19 @@ def required_ci($checks):
 # being tried, and waits the same 10 minutes, so the batch retries together.
 def refused_lately($last; $k): $last != null and ($last.r | test("^" + $k + " (refused|not tried)\\b"))
   and ($W.now - ($last.edited | fromdateiso8601)) < 600;
+def refusal_usage_family:
+  if . == null then null
+  else
+    ([.r | capture("^review refused [0-9a-f]{40}: (?<f>[A-Za-z0-9._-]+) usage limit\\s*$"; "i") | .f | ascii_downcase] | first) as $f
+    | if $f == null then null
+      elif $f == "codex" or $f == "gpt" then "gpt"
+      elif $f == "claude" or $f == "claude-code" then "claude"
+      elif $f == "gemini" or $f == "antigravity" then "gemini"
+      else $f end
+  end;
+def usage_limit_fallback_due($here; $last):
+  ($last | refusal_usage_family) as $fam
+  | $fam != null and (any($here[]; .id < $last.id and (. | refusal_usage_family) == $fam) | not);
 # A "look" line for #$n, unless one was raised already (its record "look: <why>").
 def look($n; $rs; $why): ($why | gsub("\\bthr_[A-Za-z0-9][A-Za-z0-9_-]*"; "[private thread]")) as $why | if any($rs[]; (.r | gsub("\\bthr_[A-Za-z0-9][A-Za-z0-9_-]*"; "[private thread]")) == "look: \($why)") then empty else "look #\($n): \($why)" end;
 
@@ -2238,7 +2251,7 @@ def ticket_lines_now($s): . as $t
                    | ([$here[] | kind("review refused|review failed|review given up")] | max_by(.id)) as $last
                    | (if $last == null then "" else " (retry after \"\($last.r)\")" end) as $retry
                    | fleet_of($s) as $f
-                   | if refused_lately($last; "review") then empty
+                   | if refused_lately($last; "review") and (($first == null and usage_limit_fallback_due($here; $last)) | not) then empty
                      elif $first != null and ($first | thread) != null and ($first | thread | startswith("run:") | not) and ($first | inherited($f)) then
                        out_of_reach($at; $first | thread; $f; $first)
                      elif $first != null then "re-check \($at): tell its reviewer, thread \($first | thread)\($retry)"

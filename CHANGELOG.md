@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 - 2026-12-10
+
+- `launch-fleet` 1.0.1: Refuse non-public cross-repository pull request links when writing a status note on a public or internal ticket, and refuse the write if either repository's visibility cannot be verified (#638).
+- `review-ticket` 0.5.1: Refuse non-public cross-repository `--pr` references when `review.py follow-up` files on a public or internal ticket repository, and stop if either repository's visibility cannot be verified (#644).
+
 ## 0.5.0 - 2026-11-24
 
 - The bundle stays on 0.x while the skills settle (docs/versions.md), so launch-fleet's major bump makes this release 0.5.0, not 1.0.0.

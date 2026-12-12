@@ -145,7 +145,7 @@ class Setup:
 
 
 def prepare_step(setup):
-    return ("Fix: prepare setup for %s with the install skill's Prepare step (2. Connect; it asks for the host, "
+    return ("Fix: prepare setup for %s with the install skill's Prepare step (3. Connect; it asks for the host, "
             'operator, service issue, harness, model and effort — and CloudRoom project and answer thread only with '
             'CloudRoom), then python3 -I -B %s/runtime/setup/setup.py check --state-dir %s'
             % (REPO, setup.build, setup.state))
@@ -349,9 +349,28 @@ class Doctor(unittest.TestCase):
         self.s.save()
         self.assertEqual(self.only(self.s.run()),
                          '4. Harness: syn-harness, syn-model, high effort is not offered (harness_unavailable). '
-                         'Fix: choose a harness, model and effort that openwiz models --json offers and prepare setup '
-                         "again with them (the install skill's Prepare step, 2. Connect), then python3 -I -B "
-                         '%s/runtime/setup/setup.py check --state-dir %s' % (self.s.build, self.s.state))
+                         'Fix: choose a harness, model and effort that %s/openwiz models --json offers and prepare '
+                         "setup again with them (the install skill's Prepare step, 3. Connect), then python3 -I -B "
+                         '%s/runtime/setup/setup.py check --state-dir %s' % (self.s.build, self.s.build, self.s.state))
+
+    def test_harness_selection_not_offered_on_non_cloud_host_includes_host_flag(self):
+        self.s.observations['harness'] = 'harness_unavailable'
+        for host in ('local', 'boat'):
+            with self.subTest(host=host):
+                self.s.project.update(host=host, project=None, answer_thread=None)
+                self.s.save()
+                self.assertEqual(
+                    self.only(self.s.run()),
+                    '4. Harness: syn-harness, syn-model, high effort is not offered (harness_unavailable). '
+                    'Fix: choose a harness, model and effort that %s/openwiz models --json --host %s offers and '
+                    "prepare setup again with them (the install skill's Prepare step, 3. Connect), then python3 -I -B "
+                    '%s/runtime/setup/setup.py check --state-dir %s'
+                    % (self.s.build, host, self.s.build, self.s.state))
+        self.s.project.update(host=LEAK, project=None, answer_thread=None)
+        self.s.save()
+        line = self.only(self.s.run())
+        self.assertNotIn(LEAK, line)
+        self.assertIn('%s/openwiz models --json offers' % self.s.build, line)
 
     def test_missing_harness_executable_gets_install_and_path_advice(self):
         self.s.observations['harness'] = 'harness_not_installed'
@@ -530,11 +549,20 @@ class Doctor(unittest.TestCase):
                          'then the doctor again' % (self.s.driver, self.s.driver))
 
     def test_checkout_driver_is_told_to_pull_openwiz(self):
+        (self.s.openwiz / '.git').mkdir()
         self.s.driver = self.s.openwiz / 'adapters/driver'
         write(self.s.driver, V2_DRIVER, 0o755)
         self.assertEqual(self.only(self.s.run()),
                          '5. Driver: %s does not answer version: it names no openwiz:records v1. '
                          'Fix: git -C %s pull --ff-only, then the doctor again' % (self.s.driver, self.s.openwiz))
+
+    def test_packaged_runtime_driver_is_told_to_reinstall_not_git_pull(self):
+        self.s.driver = self.s.openwiz / 'adapters/driver'
+        write(self.s.driver, V2_DRIVER, 0o755)
+        self.assertEqual(self.only(self.s.run()),
+                         '5. Driver: %s does not answer version: it names no openwiz:records v1. '
+                         "Fix: reinstall OpenWiz from a fresh release clone (the install skill's Recovery and removal "
+                         'step), then the doctor again' % self.s.driver)
 
     def test_flagged_driver_answer_is_reported_and_withheld(self):
         write(self.s.driver, GOOD_DRIVER.replace("echo '", "echo %s >&2\necho '" % LEAK, 1), 0o755)
@@ -557,11 +585,19 @@ class Doctor(unittest.TestCase):
                          'for this OpenWiz, then the doctor again' % (self.s.driver, self.s.driver, self.s.driver))
 
     def test_skills_not_installed(self):
+        write(self.s.openwiz / 'tools/install/install', '#!/usr/bin/env python3\n', 0o755)
         (self.s.build / 'runtime/skills/grill/SKILL.md').unlink()
         self.assertEqual(self.only(self.s.run()),
                          '6. Skills: the build at %s is missing its skills. Fix: python3 -I %s/tools/install/'
                          'install install --assets <download folder> --target <target> --root <root>'
                          % (self.s.build, self.s.openwiz))
+
+    def test_packaged_runtime_missing_skills_does_not_point_to_nonexistent_installer(self):
+        (self.s.build / 'runtime/skills/grill/SKILL.md').unlink()
+        self.assertEqual(self.only(self.s.run()),
+                         '6. Skills: the build at %s is missing its skills. Fix: clone the OpenWiz release tag '
+                         'into <openwiz> and run python3 -I <openwiz>/tools/install/install install '
+                         '--assets <download folder> --target <target> --root <root>' % self.s.build)
 
     def test_every_problem_in_order(self):
         write(self.s.fake / 'labels.json', json.dumps([{'name': l} for l in LABELS if l != 'needs-info']))

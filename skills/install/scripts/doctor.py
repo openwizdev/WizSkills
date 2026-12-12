@@ -82,13 +82,13 @@ def setup_state(folder):
 def recorded(args, value, why, component):
     check = 'python3 -I -B %s --state-dir %s' % (
         shlex.quote(str(Path(args.build) / 'runtime/setup/setup.py')) + ' check', shlex.quote(args.state_dir))
-    guided = ("prepare setup for %s with the install skill's Prepare step (2. Connect; it asks for the host, "
+    guided = ("prepare setup for %s with the install skill's Prepare step (3. Connect; it asks for the host, "
               'operator, service issue, harness, model and effort — and CloudRoom project and answer thread only with '
               'CloudRoom), then %s' % (args.repo, check))
     if value is None:
         return why, guided if why == 'setup has not run yet' else check
     project = value.get('project')
-    step = "the install skill's Prepare step, 2. Connect"
+    step = "the install skill's Prepare step, 3. Connect"
     if not isinstance(project, dict) or not isinstance(project.get('repository'), str):
         return 'setup has no prepared project', guided
     host = project.get('host')
@@ -156,9 +156,13 @@ def recorded(args, value, why, component):
     if code == 'harness_unavailable':
         parts = (project.get('harness'), project.get('model'), project.get('effort'))
         chosen = '%s, %s, %s effort' % parts
+        models = '%s models --json%s' % (
+            shlex.quote(str(Path(args.build) / 'openwiz')),
+            ' --host %s' % shlex.quote(host) if non_cloud and shown(host) else '',
+        )
         return ('%s is not offered (%s)' % (chosen if all(shown(part) for part in parts) and shown(chosen) else 'the saved harness, model or effort', code),
-                'choose a harness, model and effort that openwiz models --json offers and prepare setup again '
-                'with them (%s), then %s' % (step, check))
+                'choose a harness, model and effort that %s offers and prepare setup again '
+                'with them (%s), then %s' % (models, step, check))
     harness = project.get('harness')
     if code == 'harness_not_installed':
         program = first_fleet.PROGRAMS.get(harness) if isinstance(harness, str) else None
@@ -192,7 +196,11 @@ def author(args):
 
 
 def driver(args):
-    pull = 'git -C %s pull --ff-only, then the doctor again' % shlex.quote(args.openwiz)
+    openwiz_root = Path(args.openwiz)
+    pull = ('git -C %s pull --ff-only, then the doctor again' % shlex.quote(args.openwiz)
+            if (openwiz_root / '.git').exists() else
+            "reinstall OpenWiz from a fresh release clone (the install skill's Recovery and removal step), "
+            'then the doctor again')
     try:
         kit = load('openwiz_driver_kit', Path(args.openwiz) / 'kernel/driver-kit/kit.py')
         checker = kit.Kit(types.SimpleNamespace(driver=args.driver), None)
@@ -225,9 +233,13 @@ def skills(args):
         pinned = None
     if pinned:
         return []
-    return [('the build at %s is missing its skills' % args.build,
-             'python3 -I %s install --assets <download folder> --target <target> --root <root>'
-             % shlex.quote(str(Path(args.openwiz) / 'tools/install/install')))]
+    installer = Path(args.openwiz) / 'tools/install/install'
+    fix = ('python3 -I %s install --assets <download folder> --target <target> --root <root>'
+           % shlex.quote(str(installer))
+           if installer.is_file() else
+           'clone the OpenWiz release tag into <openwiz> and run python3 -I <openwiz>/tools/install/install '
+           'install --assets <download folder> --target <target> --root <root>')
+    return [('the build at %s is missing its skills' % args.build, fix)]
 
 
 def main(argv):

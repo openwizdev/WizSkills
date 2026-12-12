@@ -52,6 +52,10 @@ if (method, route) == ("GET", base + "/comments"):
 if (method, route) == ("POST", base + "/comments"):
     world["next_id"] += 1
     body = next(a for a in args if a.startswith("body="))[len("body="):]
+    if world.get("return_eol") == "crlf":
+        body = body.replace("\n", "\r\n")
+    elif world.get("return_eol") == "trailing_lf":
+        body = body + "\n"
     made = {"id": world["next_id"], "body": body, "user": {"login": world["me"]}}
     world["comments"].append(made)
     end(1, "connection reset") if kind == "lost" else end(0, json.dumps(made))
@@ -114,6 +118,14 @@ class QuotaFeed(unittest.TestCase):
         self.assertEqual(w.card(SWITCH), (0, 'posted 9001'))
         self.assertEqual(w.card(RETURN), (0, 'posted 9002'))
         self.assertEqual(w.bodies(), [SWITCH_CARD, RETURN_CARD])
+
+    def test_readback_accepts_crlf_and_trailing_lf_from_github(self):
+        for eol in ('crlf', 'trailing_lf'):
+            with self.subTest(eol=eol):
+                w = World(self, return_eol=eol)
+                self.assertEqual(w.card(SWITCH), (0, 'posted 9001'))
+                self.assertEqual(w.card(SWITCH), (0, 'kept 9001'))
+                self.assertEqual(len(w.posts()), 1)
 
     def test_repeated_observations_of_one_transition_keep_one_card(self):
         w = World(self)

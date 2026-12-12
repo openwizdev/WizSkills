@@ -2791,6 +2791,19 @@ class Drops(unittest.TestCase):
         self.assertEqual(w.writes(), [])
 
 
+class SharedCheckEvaluation(unittest.TestCase):
+    def test_zero_start_time_is_rejected_by_merge_check_evaluation(self):
+        spec = importlib.util.spec_from_file_location('merge_zero_time', HERE / 'merge.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertIsNone(mod.iso_stamp('0001-01-01T00:00:00Z'))
+        success = {'__typename': 'CheckRun', 'name': 'ci', 'status': 'COMPLETED',
+                   'conclusion': 'SUCCESS', 'startedAt': '2026-01-01T00:00:00Z'}
+        queued = {'__typename': 'CheckRun', 'name': 'ci', 'status': 'QUEUED',
+                  'conclusion': None, 'startedAt': '0001-01-01T00:00:00Z'}
+        self.assertIsNone(mod.latest_check([queued, success]))
+
+
 class CommaCheckNames(unittest.TestCase):
     COMMA_CHECK = 'Build, links, resources and privacy'
 

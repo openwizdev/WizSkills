@@ -8,13 +8,8 @@
 # case sets it; for exit 2, an empty stdout and the expected reason on stderr.
 # Any mismatch, any setup step that fails and any missing case is counted, and
 # the run exits 1. FLEET_SH=<file> runs the same cases against another script;
-# TEST_BEFORE_189=1 also takes an empty stderr, as fleet.sh printed before
-# #189, for a red run against it; TEST_ONLY=<a case's name> runs just that
 # case or shell pattern (for example TEST_ONLY="contexts:*"); TEST_ONLY=loop runs the four loop cases; TEST_ONLY=fleet-loop runs the two spec-loop cases; an `again` case runs only with the case
 # before it). A pattern also sets TEST_EXPECTED to its exact case count.
-# HOUR_BEFORE=<file> runs the hour's timer (ClosedWiz#259) on
-# another fleet.sh, to measure it; one from before #259 needs the fake gh of
-# its day, before the search for issues outside specs.
 #
 # A full run (no TEST_ONLY) runs the cases in TEST_JOBS workers at once (by
 # default one per CPU the container allows; ClosedWiz#1254). Each worker runs
@@ -26,7 +21,6 @@
 # line there (`-` prints them, as on GitHub Actions).
 # TEST_SHARD=K/N (#743) runs only shard K's groups of N, for CI's parallel
 # members: TEST_SHARD_MAP=<file> gives each group its shard ("GROUP SHARD"
-# lines, from ci/shard/lanes.py); a group past the map's last goes to shard
 # ((GROUP - 1) mod N) + 1. It writes TEST_SHARD_RAN=<file>: its case count,
 # the run's total ($CASES) and group count, and each group it ran with its
 # milliseconds; the ci job checks the shards' counts add up to the total.
@@ -278,11 +272,8 @@ base_world() {
   cat "$tmp/base-$1"
 }
 
-# points_only FILE: FILE is exactly the points line (or, with
-# TEST_BEFORE_189=1, empty).
 points_only() {
-  if [ ! -s "$1" ]; then [ "${TEST_BEFORE_189:-}" = 1 ]; return; fi
-  [ "$(grep -c '' "$1")" = 1 ] && grep -qxE "$POINTS" "$1"
+  [ -s "$1" ] && [ "$(grep -c '' "$1")" = 1 ] && grep -qxE "$POINTS" "$1"
 }
 # GI7 (#2549): loop.sh without the App key's secret says so first, then the points line.
 loop_points() {
@@ -3653,7 +3644,6 @@ hour_run() {
   shift 4
   hour_world "$regime" "$k" || return 1
   fleet=$FLEET
-  [ "$regime" = timer ] && fleet=${HOUR_BEFORE:-$FLEET}
   (cd "$H" && env PATH="$tmp/bin:$PATH" GH_REPO=synthetic-owner/synthetic-repo FAKE_GH_WORLD="$H/$regime-$k.json" \
     FAKE_GH_LOG="$H/gh-$regime.log" LAUNCH_FLEET_NOW=$((NOW + 60 * ${m#0})) LAUNCH_FLEET_CACHE="$c" \
     LAUNCH_FLEET_REVISION="$FIX/revision.sh" /bin/sh "$fleet" "$@" > "$H/out-$regime" 2> "$H/err-$regime") || return 1

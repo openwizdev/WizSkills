@@ -336,6 +336,9 @@ def fleet(text, problems, raw=None):
     state, reasons = app_identity(text)
     if state == 'refused':
         problems.extend('fleet.md: GitHub identity: ' + reason for reason in reasons)
+    state, reason = run_card(text)
+    if state == 'refused':
+        problems.append('fleet.md: Presence: ' + reason)
 
 
 APP_KEYS = ('Record authors', 'App identity')
@@ -492,6 +495,53 @@ def app_identity(raw):
 
 def app_identity_on(text):
     return app_identity(text)[0] == 'on'
+
+
+RUN_CARD_ROW = re.compile(r'\| *Run card *\| *(on|off) *\|')
+RUN_CARD_HEAD = ['', '| Setting | Value |', '| --- | --- |']
+RUN_CARD_FENCE = re.compile(r'[ \t>]*(`{3,}|~{3,})')
+
+
+def run_card_hidden(lines, at):
+    fence, comment = None, False
+    for text in lines[:at]:
+        mark = RUN_CARD_FENCE.match(text)
+        if fence:
+            if mark and mark.group(1)[0] == fence[0] and len(mark.group(1)) >= len(fence):
+                fence = None
+            continue
+        if mark and not comment:
+            fence = mark.group(1)
+            continue
+        rest = text
+        while rest:
+            pos = rest.find('-->' if comment else '<!--')
+            if pos < 0:
+                break
+            comment, rest = not comment, rest[pos + (3 if comment else 4):]
+    return bool(fence) or comment
+
+
+def run_card(text):
+    lines = (text or '').replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    rows = [n for n, row in enumerate(lines)
+            if re.sub(r'[`*_~\\]', '', row.strip().lstrip('|>-+ \t')).casefold().startswith('run card')
+            and '|' in row]
+    if not rows:
+        return 'none', 'no Run card row'
+    if len(rows) > 1:
+        return 'refused', 'more than one Run card row'
+    found = RUN_CARD_ROW.fullmatch(lines[rows[0]])
+    if not found:
+        return 'refused', 'Run card must be exactly on or off: ' + lines[rows[0]].strip()
+    if found[1] == 'off':
+        return 'off', 'the Run card row is off'
+    at = [n for n, row in enumerate(lines) if row == '## Presence']
+    if len(at) != 1 or lines[at[0] + 1:at[0] + 4] != RUN_CARD_HEAD:
+        return 'refused', 'Run card on needs one ## Presence table: | Setting | Value | then | --- | --- |'
+    if not (at[0] + 4 <= rows[0] and all(lines[at[0] + 4:rows[0] + 1])) or run_card_hidden(lines, rows[0]):
+        return 'refused', 'the Run card row is not a visible row of the ## Presence table'
+    return 'on', 'one Run card on row in the ## Presence table'
 
 
 def contents(stdin):

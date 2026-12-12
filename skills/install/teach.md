@@ -83,6 +83,8 @@ Show this picture with the opening: **You → your AI tools → your project**. 
 ## Install done
 
 > OpenWiz is installed on this computer, and `<your agent>` now knows how to use it (it’s installed at `<its path, root/current/openwiz>`). Your project shows up at openwiz.dev/app once it’s connected.
+>
+> You'll know a fleet is running when you see a line starting `OpenWiz <version> ·` here and a run card on the pull request. A plain chat with your agent is not a fleet.
 
 ## Where agents run
 

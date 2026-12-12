@@ -47,6 +47,7 @@ MERGE = re.compile(
 )
 LEFT = re.compile(r'archive #([1-9][0-9]*): ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
+LANDED = re.compile(r'merged ([0-9a-f]{40})\b')
 ASSIGNED = ('launch-fleet: review started ', 'launch-fleet: re-check sent ')
 BUILT = ('launch-fleet: starting', 'launch-fleet: started', 'launch-fleet: start checked, branch ')
 STARTED = ('launch-fleet: starting', 'launch-fleet: started')
@@ -119,7 +120,7 @@ def sibling(name):
     return module
 
 
-post, status, host = sibling('post'), sibling('status'), sibling('host')
+post, status, host, card = sibling('post'), sibling('status'), sibling('host'), sibling('card')
 
 
 class Refused(Exception):
@@ -248,6 +249,37 @@ class Session:
         self.next_ci = 0
         self.reconciled = []
         self.watch = {}
+        self.build = self.host = card.UNKNOWN
+        self.shown = False
+        self.counts = {'started': 0, 'reviewed': 0}
+        self.carded, self.readied = set(), set()
+
+    def presence(self):
+        try:
+            text = self.fleet()
+            self.build, self.host = card.version(), card.driver_name(text)
+            said = card.line(self.build, self.repo, self.spec, self.host, *card.harnesses(text))
+        except Exception:
+            said = card.line(self.build, self.repo, self.spec, self.host, card.UNKNOWN, card.UNKNOWN)
+        self.shown = True
+        return said
+
+    def closing(self):
+        return card.closing(self.build, self.counts['started'], self.counts['reviewed'], len(self.landed))
+
+    def run_card(self, p, n, merged=None):
+        if merged is None and self.a.no_merge:
+            merged = 'left'
+        if merged not in (None, 'left'):
+            self.carded.add(p)
+        try:
+            said = card.post_card(self.repo, p, n, self.spec, self.build, self.host, merged)
+        except card.Stop as e:
+            said = 'not written: %s' % e
+        except Exception as e:
+            said = 'not written (%s)' % type(e).__name__
+        if not said.startswith(('none', 'unchanged')):
+            print('OpenWiz run card: #%s %s' % (p, said), flush=True)
 
     def valid_repo(self, repo):
         return not repo or (bool(REPO.fullmatch(repo)) and repo.split('/')[1] not in ('.', '..'))
@@ -810,6 +842,8 @@ class Session:
         ver = settings_version(r.stdout)
         started_rest = '\nDriver review: %s%s\n\n%s' % (family, '\n' + ver if ver else '', brief.stdout.strip())
         self.edit(claim, 'launch-fleet: review started %s%s' % (head, started_rest))
+        self.counts['reviewed'] += 1
+        self.run_card(p, n)
         return True
 
     def fleet(self):
@@ -873,6 +907,7 @@ class Session:
             started = self.start(ready[:room], starts)
             self.acted.update(starts[n] for n in started)
             if started:
+                self.counts['started'] += len(started)
                 did.append('started ' + ', '.join('#' + n for n in started))
         acted = acted or bool(did)
         if ready[room:]:
@@ -1105,6 +1140,7 @@ class Session:
                 del self.queued[p]
                 self.release(n, p)
                 self.landed.append('merged: #%s for #%s at %s' % (p, n, head))
+                self.run_card(p, n, (LANDED.match(line) or ['', 'fleet'])[1])
                 did.append('#%s merged' % p)
                 moved = True
             elif line.startswith('open'):
@@ -1140,6 +1176,9 @@ class Session:
                 continue
             if receipt_drop or self.green(p, checks):
                 ready.append((found, receipt_drop))
+                if (p, head) not in self.readied:
+                    self.readied.add((p, head))
+                    self.run_card(p, n)
             else:
                 self.held.add(p)
         if not ready:
@@ -1184,6 +1223,7 @@ class Session:
             if r.returncode == 0 and line.startswith('merged '):
                 self.release(n, p)
                 self.landed.append('merged: #%s for #%s at %s' % (p, n, head))
+                self.run_card(p, n, (LANDED.match(line) or ['', 'fleet'])[1])
                 self.acted.add(found[0])
                 did.append('#%s merged' % p)
                 moved = True
@@ -1207,6 +1247,8 @@ class Session:
             state = self.state(p)
             if state != 'OPEN':
                 self.shut.add(p)
+                if state == 'MERGED' and p in self.prs and p not in self.carded:
+                    self.run_card(p, self.prs[p], 'outside')
             now[p] = (state, sorted(json.dumps(c, sort_keys=True) for c in self.rollup))
         before, self.ci = self.ci, now
         if before is None:
@@ -1292,16 +1334,19 @@ def main(argv):
     session = Session(args, command)
     try:
         with lock(args.repo, args.spec):
+            print(session.presence(), flush=True)
             try:
                 session.loop()
             except Done as e:
                 print('session: done: %s' % e)
                 print(''.join(line + '\n' for line in session.landed), end='')
+                print(session.closing())
                 return 0
             except NeedsYou as e:
                 print('session: stopped at tick %d: needs you: %s' % (session.tick_no, e))
                 print(''.join(line + '\n' for line in session.landed), end='')
                 print('carry on: ' + command)
+                print(session.closing())
                 return 3
             except KeyboardInterrupt:
                 left = ''.join('; %s had not answered, so its record stays for launch-fleet to reconcile' % job
@@ -1310,6 +1355,7 @@ def main(argv):
                       % (session.tick_no, left))
                 print(''.join(line + '\n' for line in session.landed), end='')
                 print('carry on: ' + command)
+                print(session.closing())
                 return 130
     except Refused as e:
         print('session: refused: %s' % e)
@@ -1318,6 +1364,8 @@ def main(argv):
         print('session.py: %s' % e, file=sys.stderr)
         print(''.join(line + '\n' for line in session.landed), end='', file=sys.stderr)
         print('carry on: ' + command, file=sys.stderr)
+        if session.shown:
+            print(session.closing())
         return 2
 
 

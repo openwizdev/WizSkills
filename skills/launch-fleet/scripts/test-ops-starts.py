@@ -257,6 +257,71 @@ class Starts(unittest.TestCase):
                 self.assertEqual(entry['result']['state'], 'disabled')
         self.assertEqual(self.calls, [])
 
+    def test_hand_back_accepts_default_branch_merge_over_green_or_verdict_parent(self):
+        p0, p1 = '1' * 40, '2' * 40
+        for subject in (
+            "Merge branch 'main' into fix/9002-widget",
+            "Merge remote-tracking branch 'origin/main' into fix/9002-widget",
+            'Merge origin/main into fix/9002-widget',
+        ):
+            with self.subTest(kind='green-parent', subject=subject):
+                self.world = copy.deepcopy(self.base)
+                self.world['reviews'][0]['subject'] = subject
+                self.world['reviews'][0]['parents'] = [
+                    {'oid': p0, 'subject': '#9002: widget green'},
+                    {'oid': p1, 'subject': 'main tip'},
+                ]
+                entry = self.only(self.plan(), 'review_start')
+                self.assertEqual(entry['decision'], 'dispatch', entry['reason'])
+        with self.subTest(kind='verdict-parent'):
+            self.world = copy.deepcopy(self.base)
+            self.world['reviews'][0]['subject'] = 'Merge origin/main into fix/9002-widget'
+            self.world['reviews'][0]['verdict'] = 'VERDICT: APPROVE at ' + p0
+            self.world['reviews'][0]['parents'] = [
+                {'oid': p0, 'subject': '#9002: widget fix'},
+                {'oid': p1, 'subject': 'main tip'},
+            ]
+            entry = self.only(self.plan(), 'review_start')
+            self.assertEqual(entry['decision'], 'dispatch', entry['reason'])
+
+    def test_hand_back_refuses_non_default_single_parent_or_wip_merges(self):
+        p0, p1 = '1' * 40, '2' * 40
+        cases = {
+            'one parent fake merge': (
+                'Merge origin/main into fix/9002',
+                [{'oid': p0, 'subject': '#9002: widget green'}],
+                None,
+            ),
+            'non-default branch merge': (
+                "Merge branch 'other' into fix/9002",
+                [{'oid': p0, 'subject': '#9002: widget green'}, {'oid': p1, 'subject': 'other tip'}],
+                None,
+            ),
+            'wip unreviewed parent': (
+                'Merge origin/main into fix/9002',
+                [{'oid': p0, 'subject': '#9002: wip'}, {'oid': p1, 'subject': 'main tip'}],
+                None,
+            ),
+            'verdict on older commit not p0': (
+                'Merge origin/main into fix/9002',
+                [{'oid': p0, 'subject': '#9002: wip'}, {'oid': p1, 'subject': 'main tip'}],
+                'VERDICT: APPROVE at ' + '3' * 40,
+            ),
+            'no target branch after into': (
+                'Merge origin/main into ',
+                [{'oid': p0, 'subject': '#9002: widget green'}, {'oid': p1, 'subject': 'main tip'}],
+                None,
+            ),
+        }
+        for name, (subject, parents, verdict) in cases.items():
+            with self.subTest(name):
+                self.world = copy.deepcopy(self.base)
+                self.world['reviews'][0]['subject'] = subject
+                self.world['reviews'][0]['parents'] = parents
+                self.world['reviews'][0]['verdict'] = verdict
+                entry = self.only(self.plan(), 'review_start')
+                self.assertEqual(entry['decision'], 'refused')
+
     # A reader takes only the exact shape: a missing or extra fact refuses that start alone.
     def test_malformed_candidates_are_refused_alone(self):
         for name, edit in (('missing', lambda c: c.pop('holds')), ('extra', lambda c: c.update(enabled=True)),
@@ -1064,12 +1129,21 @@ class ModelsTable(unittest.TestCase):
         )
         for case, settings, args, expected in (
             ('Builder is primary', fleet, ('--built', 'gpt'), (0, [claude, gemini])),
-            ('independent Reviewer refused', self.one, ('--built', 'gemini', '--refused', 'gpt'), (1, [])),
+            ('independent Reviewer refused falls back to independent Builder', self.one, ('--built', 'gemini', '--refused', 'gpt'), (0, [claude])),
+            ('independent Reviewer refused skips same-family fallback to Builder', fleet, ('--built', 'gemini', '--refused', 'codex'), (0, [claude])),
             ('substitute primary refused', fleet, ('--built', 'gpt', '--refused', 'claude'), (0, [gemini])),
-            ('no eligible primary', fleet, ('--built', 'claude', '--built', 'codex'), (1, [])),
+            ('multi-family primaries excluded still offers independent fallback', fleet, ('--built', 'claude', '--built', 'codex'), (0, [gemini])),
         ):
             with self.subTest(case):
                 self.assertEqual(self.review_order(settings, *args), expected)
+        fb_claude = '--provider claude-code --model claude-sonnet-5-5 --reasoning-level medium'
+        fleet_fb = self.one.split('\n\n## Loop', 1)[0] + (
+            f'\n| Reviewer fall-back 1 | Claude Code | Sonnet 5.5 | Medium | `{fb_claude}` |\n'
+        )
+        self.assertEqual(
+            self.review_order(fleet_fb, '--built', 'gemini', '--refused', 'codex'),
+            (0, [fb_claude, claude]),
+        )
 
     def test_reviewer_order_uses_applicable_legacy_assignments(self):
         five = (MODELS / 'five-tables/fleet.md').read_text()
@@ -1102,6 +1176,50 @@ class ModelsTable(unittest.TestCase):
             f'\n| Reviewer fall-back 1 | Codex | Sol 6.2 | Medium | `{codex}` |\n'
         )
         self.assertEqual(self.review_order(fleet), (0, [codex, codex]))
+
+    def test_reviewer_order_admits_builder_and_fallbacks_including_cursor_grok(self):
+        claude = '--provider claude-code --model claude-opus-5-5 --reasoning-level medium'
+        gemini = '--provider antigravity --model gemini-4-neon --reasoning-level high'
+        grok = '--provider cursor --model grok-4.7 --reasoning-level high'
+        cursor_gemini = '--provider cursor --model gemini-4-neon --reasoning-level high'
+        cursor_unknown = '--provider cursor --model unknown-9 --reasoning-level high'
+        cursor_nomodel = '--provider cursor --reasoning-level high'
+        fleet = self.one.split('\n\n## Loop', 1)[0] + (
+            f'\n| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | `{gemini}` |'
+            f'\n| Reviewer fall-back 2 | Cursor | Grok 4.7 | High | `{grok}` |'
+            f'\n| Reviewer fall-back 3 | Cursor | Gemini 4 Neon | High | `{cursor_gemini}` |'
+            f'\n| Reviewer fall-back 4 | Cursor | Unknown 9 | High | `{cursor_unknown}` |'
+            f'\n| Reviewer fall-back 5 | Cursor | Default | High | `{cursor_nomodel}` |\n'
+        )
+        for case, args, expected in (
+            ('claude-built with codex refused admits gemini and cursor grok',
+             ('--built', 'claude', '--refused', 'codex'), (0, [gemini, grok, cursor_gemini])),
+            ('gemini-built with codex refused admits explicit fallback before independent builder',
+             ('--built', 'gemini', '--refused', 'codex'), (0, [grok, claude])),
+            ('gemini-built with codex and claude refused admits cursor grok',
+             ('--built', 'gemini', '--refused', 'codex', '--refused', 'claude'), (0, [grok])),
+            ('claude+gpt multi-family with codex refused admits gemini and cursor grok',
+             ('--built', 'claude', '--built', 'gpt', '--refused', 'codex'), (0, [gemini, grok, cursor_gemini])),
+            ('claude+gemini multi-family with codex refused admits cursor grok only',
+             ('--built', 'claude', '--built', 'gemini', '--refused', 'codex'), (0, [grok])),
+            ('gemini+gpt multi-family with codex refused admits builder and cursor grok',
+             ('--built', 'gemini', '--built', 'gpt', '--refused', 'codex'), (0, [claude, grok])),
+            ('grok-built with codex refused excludes cursor grok and admits fallbacks before builder',
+             ('--built', 'grok', '--refused', 'codex'), (0, [gemini, cursor_gemini, claude])),
+            ('xai alias excludes cursor grok',
+             ('--built', 'xai', '--refused', 'codex', '--refused', 'claude'), (0, [gemini, cursor_gemini])),
+            ('refusing xai excludes cursor grok but keeps cursor gemini',
+             ('--built', 'claude', '--refused', 'codex', '--refused', 'xai'), (0, [gemini, cursor_gemini])),
+            ('refusing cursor excludes every cursor row',
+             ('--built', 'gemini', '--refused', 'codex', '--refused', 'cursor'), (0, [claude])),
+            ('all independent families refused returns empty',
+             ('--built', 'gemini', '--refused', 'codex', '--refused', 'claude', '--refused', 'grok'), (1, [])),
+            ('host mode emits Reviewer fall-back and Builder rows for gemini-built',
+             ('--host', '--built', 'gemini', '--refused', 'codex'),
+             (0, ['cursor grok-4.7 Reviewer fall-back 2', 'claude claude-opus-5-5 Builder'])),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self.review_order(fleet, *args), expected)
 
     def test_reviewer_order_enforces_independent_family_and_multi_family_exclusion(self):
         neon_fallback = (
@@ -1142,6 +1260,7 @@ class ModelsTable(unittest.TestCase):
                 (gem.returncode, gem.stdout.splitlines()),
                 (0, [
                     '--provider codex --model gpt-6.2-sol --reasoning-level medium',
+                    '--provider claude-code --model claude-opus-5-5 --reasoning-level medium',
                 ]),
             )
             same, _ = run_cli(tmp, same_family, 'reviewer-order', '--repo', 'synthetic/ops', '--built', 'claude')
@@ -1182,6 +1301,54 @@ class ModelsTable(unittest.TestCase):
         self.assertEqual(self.api.reviewer_order(models), [])
         self.assertEqual(self.api.reviewer_order(models, built=('gemini',)), [])
         self.assertEqual(self.api.reviewer_order(models, built=('claude', 'gpt')), [])
+
+    def test_reviewer_order_host_mode_and_no_model_host_refusal(self):
+        fleet = self.one.split('\n\n## Loop', 1)[0] + (
+            '\n| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | '
+            '`--provider antigravity --model gemini-4-neon --reasoning-level high` |\n'
+            '| Reviewer fall-back 2 | Antigravity | Gemini 4 Flash | Medium | '
+            '`--provider antigravity --reasoning-level medium` |\n'
+        )
+        for case, args, expected in (
+            ('claude built includes primary and modeled fallback only',
+             ('--host', '--built', 'claude'),
+             (0, ['codex gpt-6.2-sol Reviewer', 'antigravity gemini-4-neon Reviewer fall-back 1'])),
+            ('claude built with codex refused selects fallback row',
+             ('--host', '--built', 'claude', '--refused', 'codex'),
+             (0, ['antigravity gemini-4-neon Reviewer fall-back 1'])),
+            ('gpt built includes Builder primary and fallback row',
+             ('--host', '--built', 'gpt'),
+             (0, ['claude claude-opus-5-5 Builder', 'antigravity gemini-4-neon Reviewer fall-back 1'])),
+            ('gpt built with claude refused selects fallback row',
+             ('--host', '--built', 'gpt', '--refused', 'claude'),
+             (0, ['antigravity gemini-4-neon Reviewer fall-back 1'])),
+            ('all modeled independent choices refused waits',
+             ('--host', '--built', 'claude', '--refused', 'codex', '--refused', 'antigravity'),
+             (1, [])),
+            ('duplicate --host flag is refused',
+             ('--host', '--host', '--built', 'claude'),
+             (2, [])),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self.review_order(fleet, *args), expected)
+
+        no_model_reviewer = self.one.replace(
+            '| Reviewer | Codex | Sol 6.2 | Medium | `--provider codex --model gpt-6.2-sol --reasoning-level medium` |',
+            '| Reviewer | Antigravity | Gemini 4 Neon | High | `--provider antigravity --reasoning-level high` |',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            host_run, _ = run_cli(tmp, no_model_reviewer, 'host', '--repo', 'synthetic/ops', 'review_of_claude_built')
+            self.assertEqual(
+                (host_run.returncode, host_run.stdout, host_run.stderr),
+                (1, '', 'ops-starts: review_of_claude_built waits: no other-family choice\n'),
+            )
+            order_run, _ = run_cli(tmp, no_model_reviewer, 'reviewer-order', '--repo', 'synthetic/ops',
+                                   '--host', '--built', 'claude')
+            self.assertEqual(
+                (order_run.returncode, order_run.stdout, order_run.stderr),
+                (1, '', 'ops-starts: reviewer-order waits: no independent-family reviewer available\n'),
+            )
 
 
 if __name__ == '__main__':

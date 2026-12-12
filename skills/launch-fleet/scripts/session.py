@@ -30,7 +30,10 @@ REVIEW = re.compile(r'review (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) 
                     r'([0-9a-f]{40}): (?:first review|a fresh reviewer)(?: \(retry after .*\))?')
 RECHECK = re.compile(r're-check (?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*) for #([1-9][0-9]*) at '
                      r'([0-9a-f]{40}): .+')
-MERGE = re.compile(r'merge #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): APPROVE and CI green')
+MERGE = re.compile(
+    r'merge #([1-9][0-9]*) for #([1-9][0-9]*) at ([0-9a-f]{40}): '
+    r'(APPROVE and CI green|exact-head queue receipt; run merge\.py merge to read the drop, skipping merge\.py admit)'
+)
 LEFT = re.compile(r'archive #([1-9][0-9]*): ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
 ASSIGNED = ('launch-fleet: review started ', 'launch-fleet: re-check sent ')
@@ -45,7 +48,11 @@ DRIVERS = {
 }
 OTHER = {'claude': 'codex', 'codex': 'claude'}
 PROVIDERS = {'claude-code': 'claude', 'codex': 'codex', 'antigravity': 'gemini'}
-REVIEW_HARNESSES = ('claude', 'codex')
+REVIEW_HARNESSES = ('claude', 'codex', 'gemini')
+
+
+def cli_harness(harness):
+    return 'antigravity' if harness == 'gemini' else harness
 
 
 def driver(harness):
@@ -58,12 +65,15 @@ STATE = Path.home() / '.local/state/openwiz-heartbeat'
 TIMEOUT = 1000
 VERDICT = re.compile(r'VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})')
 FAMILY = re.compile(r'Driver review: (other-family|same-family)')
+USAGE_LIMIT = re.compile(r'\busage limit\b', re.I)
 SETTINGS_VERSION = re.compile(r'settings: v([1-9][0-9]*)')
 
 
 def settings_version(text):
     found = [m[0] for line in (text or '').splitlines()[1:] for m in [SETTINGS_VERSION.fullmatch(line)] if m]
     return found[0] if len(found) == 1 else None
+
+
 GREEN = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 RUNS = ('queued', 'in_progress', 'waiting', 'pending', 'requested')
 ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
@@ -517,9 +527,16 @@ class Session:
         except post.Stop as e:
             raise NeedsYou('comment %s was not edited to "%s": %s' % (claim, body.split('\n')[0], e))
 
-    def refusal(self, claim, kind, number, r):
+    def refusal(self, claim, kind, number, r, usage_family=None):
         line = r.stdout.strip().split('\n')[0] or r.stderr.strip() or 'host.py exit %d' % r.returncode
-        if r.returncode == 1 and line.startswith('stopped (driver start failed)'):
+        refused_start = r.returncode == 1 and (
+            line.startswith('stopped (driver start failed)')
+            or line.startswith('refused:')
+            or line.startswith('Roster refused:')
+        )
+        if refused_start and usage_family and USAGE_LIMIT.search(line):
+            self.edit(claim, kind % ('%s usage limit' % usage_family))
+        elif r.returncode == 1 and line.startswith('stopped (driver start failed)'):
             self.edit(claim, kind % 'driver start failed')
         elif r.returncode == 1 and line.startswith("stopped (driver can't run)"):
             self.edit(claim, kind % "driver can't run")
@@ -618,8 +635,26 @@ class Session:
         found = FLAGS.fullmatch(r.stdout.strip())
         return (PROVIDERS.get(found[1]), found[2]) if found else None
 
+    def refused_families(self, p, head):
+        comments = [c['body'] for c in sorted(self.thread(p), key=lambda c: c['id'])]
+        return host.ops.refused_families_for_commit(comments, head)
+
+    def review_order_choice(self, built, refused):
+        argv = ['ops-starts.py', 'reviewer-order', '--repo', self.repo, '--built', built]
+        for family in refused:
+            argv.extend(['--refused', family])
+        r = script(*argv)
+        if r.returncode == 1:
+            return None
+        if r.returncode != 0:
+            raise NeedsYou('the models rule could not be read: %s'
+                           % ((r.stderr.strip().split('\n') or [''])[-1] or 'ops-starts.py exit %d' % r.returncode))
+        lines = [line.strip() for line in r.stdout.splitlines() if line.strip()]
+        found = FLAGS.fullmatch(lines[0]) if lines else None
+        return (PROVIDERS.get(found[1]), found[2]) if found else None
+
     def other_family_ok(self, built, harness):
-        return harness == OTHER[built] if built in OTHER else harness in REVIEW_HARNESSES
+        return harness in REVIEW_HARNESSES and harness != built
 
     def roster_settings(self):
         try:
@@ -670,7 +705,7 @@ class Session:
         for harness, _, model, row in self.identities(roster[0]):
             if harness is None or row not in WORKERS:
                 continue
-            cli = 'antigravity' if harness == 'gemini' else harness
+            cli = cli_harness(harness)
             entry, effort = self.roster_assignment(roster, n, 'build-ticket', cli, model, row)
             if self.roster_note_matches(note, entry, effort):
                 matches.append((harness, model, row))
@@ -686,41 +721,71 @@ class Session:
 
     def remote_review_host(self, p, row, roster, picked):
         if roster is not None:
-            entry, _ = self.roster_assignment(roster, p, 'review-ticket', *row, picked) if row else (None, None)
+            entry, _ = (self.roster_assignment(roster, p, 'review-ticket', cli_harness(row[0]), row[1], picked)
+                        if row else (None, None))
             return self.driver_has_own_sandbox(entry['driver']) if entry else False
         r = script('host.py', 'which')
         out = r.stdout.strip() if r.returncode == 0 else ''
         host_name = out[len('host: '):] if out.startswith('host: ') and out != 'host: none' else ''
         return self.driver_has_own_sandbox(host_name)
 
-    def review_row(self, built, choice):
+    def review_row(self, built, choice, fallback_text=None):
         if choice is None or not self.other_family_ok(built, choice[0]):
+            return None
+        if fallback_text is not None:
+            for harness, _, cli, row in self.identities(fallback_text):
+                if (harness, cli) == choice and row and (
+                        row.startswith('Reviewer fall-back ') or row in ('Reviewer', 'Builder')):
+                    return row
             return None
         r = script('ops-starts.py', 'host', '--repo', self.repo, REVIEWS[built])
         parts = r.stdout.strip().split(' ', 2)
-        return parts[2] if r.returncode == 0 and len(parts) == 3 and tuple(parts[:2]) == choice else None
+        return (parts[2] if r.returncode == 0 and len(parts) == 3
+                and tuple(parts[:2]) == (cli_harness(choice[0]), choice[1]) else None)
 
-    def reviewer(self, p, n):
+    def reviewer(self, p, n, head=None):
         built = self.built(n)
-        row = self.review_choice(built)
+        refused = self.refused_families(p, head) if head else ()
+        row = self.review_order_choice(built, refused) if refused else self.review_choice(built)
         roster = self.roster_settings()
+        if refused:
+            if row is None:
+                raise NeedsYou('the review of #%s waits: ops-starts: reviewer-order waits: '
+                               'no independent-family reviewer available' % p)
+            if not self.other_family_ok(built, row[0]):
+                raise NeedsYou('the review of #%s waits: the models rule names no other-family reviewer' % p)
+            picked = self.review_row(built, row, roster[0]) if roster is not None else None
+            remote = self.remote_review_host(p, row, roster, picked)
+            cli = cli_harness(row[0])
+            local_other = bool(row[0] in REVIEW_HARNESSES and shutil.which(cli))
+            if remote or local_other:
+                if roster is None:
+                    return cli, row[1], 'other-family', []
+                if picked is None:
+                    raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
+                                   % (p, row[0]))
+                return cli, row[1], 'other-family', ['--row', picked]
+            raise NeedsYou("#%s's reviewer harness %s is not installed, so its review waits"
+                           % (n, row[0] or 'other-family'))
         picked = self.review_row(built, row) if roster is not None else None
         remote = self.remote_review_host(p, row, roster, picked)
-        local_other = (bool(shutil.which('claude') and shutil.which('codex')) if built in OTHER
-                       else bool(row is not None and row[0] in REVIEW_HARNESSES and shutil.which(row[0])))
+        local_other = bool(
+            (row is not None and self.other_family_ok(built, row[0]) and shutil.which(cli_harness(row[0])))
+            or (built in OTHER and shutil.which('claude') and shutil.which('codex'))
+        )
         if remote or local_other:
             if row is None:
                 raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
                                % (p, REVIEWS[built]))
             if not self.other_family_ok(built, row[0]):
-                want = OTHER[built] if built in OTHER else 'other-family'
-                raise NeedsYou('the review of #%s waits: the models rule names no %s reviewer' % (p, want))
+                raise NeedsYou('the review of #%s waits: the models rule names no other-family reviewer' % p)
+            cli = cli_harness(row[0])
             if roster is None:
-                return row[0], row[1], 'other-family', []
+                return cli, row[1], 'other-family', []
             if picked is None:
                 raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
                                % (p, row[0]))
-            return row[0], row[1], 'other-family', ['--row', picked]
+            return cli, row[1], 'other-family', ['--row', picked]
         if built not in OTHER:
             if row is None:
                 raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
@@ -754,7 +819,7 @@ class Session:
                            "reviewer row of the Models table" % (p, recorded))
         return models.pop(), rows[0]
 
-    def reviewer_note_matches(self, p, n, note, built, selected, same):
+    def reviewer_note_matches(self, p, n, note, built, selected, same, refused=()):
         if driver(note['harness']) is not None:
             return driver(note['harness']) == selected
         roster = self.roster_settings()
@@ -763,11 +828,11 @@ class Session:
         if same:
             model, row = self.builder_model(p, n, built, roster)
         else:
-            choice = self.review_choice(built)
+            choice = self.review_order_choice(built, refused) if refused else self.review_choice(built)
             if not choice or choice[0] != selected:
                 return False
-            model, row = choice[1], self.review_row(built, choice)
-        entry, effort = self.roster_assignment(roster, p, 'review-ticket', selected, model, row)
+            model, row = choice[1], self.review_row(built, choice, roster[0] if refused else None)
+        entry, effort = self.roster_assignment(roster, p, 'review-ticket', cli_harness(selected), model, row)
         return self.roster_note_matches(note, entry, effort)
 
     def identities(self, text=None):
@@ -792,7 +857,7 @@ class Session:
         return found
 
     def review(self, p, n, head, line=None):
-        harness, model, family, row = self.reviewer(p, n)
+        harness, model, family, row = self.reviewer(p, n, head)
         claim = self.claim(p, 'launch-fleet: review starting %s' % head, 'launch-fleet: review withdrawn %s' % head,
                            line=line)
         if not claim:
@@ -808,7 +873,7 @@ class Session:
                                          'review-ticket', *row)])
         if r.returncode:
             raise NeedsYou(self.refusal(claim, 'launch-fleet: review refused %s: %%s%s' % (head, rest.replace('%', '%%')),
-                                        p, r))
+                                        p, r, usage_family=harness))
         self.live[('reviewer', p)] = (since, n)
         self.prs[p] = n
         ver = settings_version(r.stdout)
@@ -969,15 +1034,14 @@ class Session:
         else:
             same = False
         built = self.built(n)
+        refused = host.ops.refused_families_for_commit([c['body'] for c in comments], head)
         if same:
             if built not in OTHER:
                 return 'block', 'same-family review is not supported for %s-built pull requests' % built
             selected = built
-        elif built in OTHER:
-            selected = OTHER[built]
         else:
-            row = self.review_choice(built)
-            if not (row and row[0] in REVIEW_HARNESSES):
+            row = self.review_order_choice(built, refused) if refused else self.review_choice(built)
+            if not (row and self.other_family_ok(built, row[0])):
                 return 'block', 'the models rule names no other-family reviewer for %s-built pull requests' % built
             selected = row[0]
         url = 'https://github.com/%s/pull/%s' % (self.repo, p)
@@ -994,7 +1058,7 @@ class Session:
             return 'block', ("%d reviewer notes were posted on #%s since its reviewer started, so its selected "
                              "reviewer can't be told apart" % (len(notes), n))
         pr_url = notes[0][1].get('pr', '').lower() if notes else ''
-        harness_ok = bool(notes) and self.reviewer_note_matches(p, n, notes[0][1], built, selected, same)
+        harness_ok = bool(notes) and self.reviewer_note_matches(p, n, notes[0][1], built, selected, same, refused)
         if harness_ok and (not pr_url or pr_url == url.lower()):
             if notes[0][1]['state'] == 'working':
                 return 'wait', stamp(started[-1].get('created_at')), notes[0][0]['id']
@@ -1126,9 +1190,10 @@ class Session:
         if not merges:
             return moved
         checks = self.checks()
-        ready = []
+        ready, stops = [], []
         for found in merges:
-            p, n, head = found.groups()
+            p, n, head, mode = found.groups()
+            receipt_drop = mode != 'APPROVE and CI green'
             found_why = self.approval(p, n, head)
             if found_why and found_why[0] == 'wait':
                 self.live[('reviewer', p)] = (found_why[1], n)
@@ -1137,34 +1202,53 @@ class Session:
                 did.append('#%s waits for its reviewer to finish' % p)
                 continue
             if found_why and found_why[0] == 'stop':
-                raise NeedsYou('#%s was not merged: %s' % (p, found_why[1]))
+                stops.append('#%s was not merged: %s' % (p, found_why[1]))
+                continue
             if found_why:
-                raise NeedsYou('#%s was not merged: %s; %s' % (p, found_why[1], self.block(p, head, found_why[1])))
-            if self.green(p, checks):
-                ready.append(found)
+                stops.append('#%s was not merged: %s; %s' % (p, found_why[1], self.block(p, head, found_why[1])))
+                continue
+            if receipt_drop or self.green(p, checks):
+                ready.append((found, receipt_drop))
             else:
                 self.held.add(p)
         if not ready:
+            if stops:
+                raise NeedsYou('; '.join(stops))
             return moved
-        self.batch(checks)
-        for found in ready:
-            p, n, head = found.groups()
-            admit = script('merge.py', 'admit', self.repo, p, head, ','.join(checks)).stdout.strip().split('\n')[0]
+        if self.a.no_merge:
+            items = ', '.join('#%s for #%s at %s' % found.groups()[:3] for found, _ in ready)
+            label = 'pull requests' if len(ready) > 1 else 'pull request'
+            stops.append('build-and-review-only (--no-merge): merge-ready %s %s; merge %s yourself, then carry on'
+                         % (label, items, 'them' if len(ready) > 1 else 'it'))
+            raise NeedsYou('; '.join(stops))
+        try:
+            self.batch(checks)
+        except NeedsYou as e:
+            stops.append(str(e))
+            raise NeedsYou('; '.join(stops))
+        encoded_checks = json.dumps(checks) if any(',' in c or c.startswith('[') for c in checks) else ','.join(checks)
+        for found, receipt_drop in ready:
+            p, n, head = found.groups()[:3]
             extra = []
-            if admit.startswith('base rule: '):
-                every = run(['sh', str(HERE / 'fleet.sh'), 'every'])
-                reason = backoff_reason(every.stderr)
-                if reason is not None:
-                    raise NeedsYou('#%s was not merged: fleet.sh every backed off%s'
-                                   % (p, ': ' + reason if reason else ''))
-                if every.returncode or found[0] not in every.stdout.splitlines():
-                    raise NeedsYou('#%s was not merged: fleet.sh every no longer prints its merge line' % p)
-                extra = ['--base-rule-checked']
-            elif not admit.startswith('admit: '):
-                raise NeedsYou('#%s was not merged: %s' % (p, admit or 'merge.py admit gave no answer'))
+            if not receipt_drop:
+                admit = script('merge.py', 'admit', self.repo, p, head, encoded_checks).stdout.strip().split('\n')[0]
+                if admit.startswith('base rule: '):
+                    every = run(['sh', str(HERE / 'fleet.sh'), 'every'])
+                    reason = backoff_reason(every.stderr)
+                    if reason is not None:
+                        stops.append('#%s was not merged: fleet.sh every backed off%s'
+                                     % (p, ': ' + reason if reason else ''))
+                        raise NeedsYou('; '.join(stops))
+                    if every.returncode or found[0] not in every.stdout.splitlines():
+                        stops.append('#%s was not merged: fleet.sh every no longer prints its merge line' % p)
+                        continue
+                    extra = ['--base-rule-checked']
+                elif not admit.startswith('admit: '):
+                    stops.append('#%s was not merged: %s' % (p, admit or 'merge.py admit gave no answer'))
+                    continue
             body = 'VERDICT: APPROVE at %s from the selected reviewer, after the plan approval of spec #%s' % (
                 head, self.spec)
-            r = script('merge.py', 'merge', self.repo, p, head, ','.join(checks), body, '--ticket', n, *extra)
+            r = script('merge.py', 'merge', self.repo, p, head, encoded_checks, body, '--ticket', n, *extra)
             line = r.stdout.strip().split('\n')[0]
             if r.returncode == 0 and line.startswith('merged '):
                 self.release(n, p)
@@ -1179,7 +1263,9 @@ class Session:
                 self.again = True
                 did.append('#%s merge %s' % (p, line.split(':')[0].split(';')[0]))
             else:
-                raise NeedsYou('#%s did not merge: %s' % (p, line or 'merge.py exit %d' % r.returncode))
+                stops.append('#%s did not merge: %s' % (p, line or 'merge.py exit %d' % r.returncode))
+        if stops:
+            raise NeedsYou('; '.join(stops))
         return moved
 
     def ci_moved(self):
@@ -1253,6 +1339,7 @@ def arguments(argv):
     entry.add_argument('--poll', type=float, default=10)
     entry.add_argument('--ci-poll', type=float, default=30)
     entry.add_argument('--idle', type=float, default=1800)
+    entry.add_argument('--no-merge', action='store_true')
     args = parser.parse_args(argv)
     if not REPO.fullmatch(args.repo) or args.repo.split('/')[1] in ('.', '..') or not NUMBER.fullmatch(args.spec):
         parser.error('expected OWNER/NAME and a positive spec number')

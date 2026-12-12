@@ -53,6 +53,7 @@ BUILDER_FIELDS = {'ticket', 'open', 'labels', 'approval', 'approved_ready', 'fin
 REVIEW_FIELDS = {'pr', 'ticket', 'open', 'draft', 'labels', 'approval', 'fingerprint_now', 'table_complete', 'head',
                  'head_now', 'branch', 'ci', 'builder', 'spans', 'closes', 'base', 'default_branch', 'subject',
                  'verdict', 'holds', 'gates', 'reviewer_available', 'admission', 'complete', 'evidence'}
+OPTIONAL_REVIEW_FIELDS = {'parents'}
 NESTED = {'ci': {'head', 'state', 'required_complete'}, 'builder': {'record_branch', 'providers'},
           'evidence': {'evidence_class', 'source'}}
 
@@ -67,11 +68,23 @@ def digest(value):
 
 
 FAMILY = {'claude-code': 'claude', 'codex': 'gpt', 'antigravity': 'gemini'}
+FAMILY_ALIASES = {
+    'claude': ('claude', 'claude-code'),
+    'gemini': ('gemini', 'antigravity'),
+    'gpt': ('codex', 'gpt', 'openai'),
+    'xai': ('grok', 'xai'),
+}
 REFUSAL_ALIASES = {
     'claude-code': ('claude', 'claude-code'),
     'antigravity': ('gemini', 'antigravity'),
     'codex': ('codex', 'gpt'),
 }
+MODEL_FAMILY_PATTERNS = (
+    ('claude', re.compile(r'(?:^|[-_.])(?:claude|opus|sonnet|haiku|fable)(?:$|[-_.0-9])')),
+    ('gpt', re.compile(r'(?:^|[-_.])(?:gpt|codex|sol|o1|o3|o4)(?:$|[-_.0-9])')),
+    ('gemini', re.compile(r'(?:^|[-_.])(?:gemini|neon)(?:$|[-_.0-9])')),
+    ('xai', re.compile(r'(?:^|[-_.])(?:grok|xai)(?:$|[-_.0-9])')),
+)
 REFUSED_USAGE = re.compile(r'^launch-fleet: review refused ([0-9a-f]{40}): ([A-Za-z0-9._-]+) usage limit\s*$', re.I)
 OLDER = ('Builder', 'Builder for small tickets', 'Reviewer for Claude-built', 'Reviewer for GPT-built', 'Fixer')
 MODELS_HEADER = ['Role', 'Harness', 'Model', 'Effort', '`room-cli thread spawn` flags']
@@ -317,47 +330,79 @@ def refused_families_for_commit(comments, commit):
     return tuple(out)
 
 
+def _choice_family(choice):
+    if not isinstance(choice, dict):
+        return None
+    provider = choice.get('provider')
+    direct = FAMILY.get(provider)
+    if direct is not None:
+        return direct
+    if provider != 'cursor':
+        return None
+    model = choice.get('model')
+    if not isinstance(model, str) or not model.strip():
+        return None
+    token = model.strip().lower()
+    for family, pattern in MODEL_FAMILY_PATTERNS:
+        if pattern.search(token):
+            return family
+    return None
+
+
 def _canonical_family(value):
     if not isinstance(value, str):
         raise ValueError(f'unknown builder family {value!r}')
     token = value.strip().lower()
-    for provider, aliases in REFUSAL_ALIASES.items():
+    for family, aliases in FAMILY_ALIASES.items():
         if token in aliases:
-            return FAMILY[provider]
+            return family
     raise ValueError(f'unknown builder family {value!r}')
 
 
-def _review_candidates(models, excluded):
+def _review_candidates_with_rows(models, excluded):
     reviewer = models['roles']['reviewer']['choice']
-    fallbacks = models.get('reviewer_fallbacks', ())
+    fallbacks = [(c, f'Reviewer fall-back {i}') for i, c in enumerate(models.get('reviewer_fallbacks', ()), 1)]
     if not excluded:
-        return [reviewer, *fallbacks]
+        return [(reviewer, 'Reviewer'), *fallbacks]
     if models['read'] == 'older_tables':
-        assignments = [models['reviews'][family]['choice'] for family in excluded]
+        assignments = [models['reviews'].get(family, {}).get('choice') for family in excluded]
         primary = assignments[0]
-        return [primary] if all(choice == primary for choice in assignments) else []
-
-    for primary in (reviewer, models['roles']['builder']['choice']):
-        family = FAMILY.get(primary['provider'])
+        return [(primary, 'Reviewer')] if primary is not None and all(choice == primary for choice in assignments) else []
+    primaries = []
+    for primary, row in ((reviewer, 'Reviewer'), (models['roles']['builder']['choice'], 'Builder')):
+        family = _choice_family(primary)
         if family is not None and family not in excluded:
-            return [primary, *fallbacks]
-    return []
+            primaries.append((primary, row))
+    return [primaries[0], *fallbacks, *primaries[1:]] if primaries else list(fallbacks)
 
 
-def reviewer_order(models, refused=(), built=()):
+def reviewer_order_rows(models, refused=(), built=()):
     blocked = {f.lower() for f in refused}
     excluded = {_canonical_family(f) for f in built}
-    out = []
-    for c in _review_candidates(models, excluded):
+    out, seen = [], []
+    for c, row in _review_candidates_with_rows(models, excluded):
         if c is None:
             continue
-        family = FAMILY.get(c['provider'])
+        family = _choice_family(c)
         if excluded and (family is None or family in excluded):
             continue
         aliases = set(REFUSAL_ALIASES.get(c['provider'], (c['provider'],)))
-        if not (aliases & blocked) and (not excluded or c not in out):
-            out.append(c)
+        if family in FAMILY_ALIASES:
+            aliases.update(FAMILY_ALIASES[family])
+        if not (aliases & blocked) and (not excluded or c not in seen):
+            out.append((c, row))
+            seen.append(c)
     return out
+
+
+def reviewer_order(models, refused=(), built=()):
+    return [c for c, _ in reviewer_order_rows(models, refused, built)]
+
+
+def _host_line(c, row):
+    if c is None or c['model'] is None:
+        return None
+    return '%s %s %s' % ('claude' if c['provider'] == 'claude-code' else c['provider'], c['model'], row)
 
 
 def host_args(models, table=NAMED_STARTS):
@@ -365,8 +410,7 @@ def host_args(models, table=NAMED_STARTS):
     for start, (kind, key) in table.items():
         c = models[kind][key]['choice']
         row = dict((k, name) for name, k in ROLES)[key] if kind == 'roles' else models[kind][key]['row']
-        out[start] = None if c is None else '%s %s %s' % (
-            'claude' if c['provider'] == 'claude-code' else c['provider'], c['model'], row)
+        out[start] = _host_line(c, row)
     return out
 
 
@@ -399,6 +443,31 @@ def check_builder(c, models):
     return dict(models['roles']['small_builder' if SMALL & set(labels) else 'builder']['choice'])
 
 
+def _is_default_branch_merge_handback(c):
+    parents = c.get('parents')
+    if type(parents) is not list or len(parents) != 2:
+        return False
+    if not all(type(p) is dict and set(p) == {'oid', 'subject'}
+               and type(p['oid']) is str and re.fullmatch('[0-9a-f]{40}', p['oid']) is not None
+               and type(p['subject']) is str and '\n' not in p['subject']
+               for p in parents):
+        return False
+    default_branch, subject = c['default_branch'], c['subject']
+    prefixes = (
+        f"Merge branch '{default_branch}' into ",
+        f"Merge remote-tracking branch 'origin/{default_branch}' into ",
+        f"Merge origin/{default_branch} into ",
+    )
+    if not any(subject.startswith(prefix) and len(subject) > len(prefix) for prefix in prefixes):
+        return False
+    p0 = parents[0]
+    if re.search(r'\bgreen\b', p0['subject'], re.IGNORECASE) is not None:
+        return True
+    verdict = c['verdict']
+    match = VERDICT.fullmatch(verdict) if type(verdict) is str else None
+    return match is not None and match[1] == p0['oid']
+
+
 def check_review(c, models):
     """Initial review of the exact current green head; returns the other-family reviewer settings."""
     require(c['complete'], 'incomplete read')
@@ -414,7 +483,8 @@ def check_review(c, models):
     require(c['closes'] == [c['ticket']], 'the pull request does not close exactly its ticket')
     require(type(c['default_branch']) is str and c['default_branch'] != '' and c['base'] == c['default_branch'],
             'the pull request does not target the default branch')
-    require(type(c['subject']) is str and re.search(r'\bgreen\b', c['subject'], re.IGNORECASE) is not None,
+    require(type(c['subject']) is str and (re.search(r'\bgreen\b', c['subject'], re.IGNORECASE) is not None
+                                           or _is_default_branch_merge_handback(c)),
             'the head is not a hand-back (no "green" in its subject)')
     verdict = c['verdict']
     if verdict is not None:
@@ -547,7 +617,9 @@ def plan(world, fleet_text, effect_boundary, bench=None, limits=None):
     for action, candidates in (('builder_start', world['builders']), ('review_start', world['reviews'])):
         review = action == 'review_start'
         for c in candidates:
-            shaped = (type(c) is dict and set(c) == (REVIEW_FIELDS if review else BUILDER_FIELDS)
+            shaped = (type(c) is dict
+                      and ((REVIEW_FIELDS <= set(c) <= (REVIEW_FIELDS | OPTIONAL_REVIEW_FIELDS))
+                           if review else set(c) == BUILDER_FIELDS)
                       and all(type(c[k]) is dict and set(c[k]) == v for k, v in NESTED.items() if k in c)
                       and type(c['ticket']) is int and (not review or type(c['pr']) is int))
             ticket = c['ticket'] if shaped else None
@@ -637,24 +709,26 @@ def main():
                 return 0
         elif len(args) >= 3 and args[:2] == ['reviewer-order', '--repo']:
             rest = args[3:]
-            refused, built = [], []
-            if len(rest) % 2 != 0:
-                raise ValueError('expected --built <family> or --refused <family> pairs')
-            for i in range(0, len(rest), 2):
-                flag, value = rest[i], rest[i + 1]
-                if flag == '--refused' and ID.fullmatch(value):
-                    refused.append(value)
-                elif flag == '--built' and ID.fullmatch(value):
-                    built.append(value)
+            refused, built, host_mode, i = [], [], False, 0
+            while i < len(rest):
+                flag = rest[i]
+                if flag == '--host' and not host_mode:
+                    host_mode = True
+                    i += 1
+                elif flag in ('--refused', '--built') and i + 1 < len(rest) and ID.fullmatch(rest[i + 1]):
+                    (refused if flag == '--refused' else built).append(rest[i + 1])
+                    i += 2
                 else:
                     raise ValueError(f'bad reviewer-order argument {flag!r}')
-            choices = reviewer_order(read_models(read_fleet(args[2])), refused, built)
-            if not choices:
+            rows = reviewer_order_rows(read_models(read_fleet(args[2])), refused, built)
+            lines = [_host_line(c, row) if host_mode else _format_flags(c) for c, row in rows]
+            lines = [line for line in lines if line is not None]
+            if not lines:
                 why = 'no independent-family reviewer available' if built else 'all configured reviewers refused'
                 print(f'ops-starts: reviewer-order waits: {why}', file=sys.stderr)
                 return 1
-            for c in choices:
-                print(_format_flags(c))
+            for line in lines:
+                print(line)
             return 0
         elif len(args) == 5 and args[:2] == ['loop-agent', '--repo']:
             if not REPO.fullmatch(args[2]) or not LOOP.fullmatch(args[3]):
@@ -669,7 +743,7 @@ def main():
         else:
             print('usage: ops-starts.py pass WORLD.json [--bench BENCH.json] | flags --repo OWNER/REPO [START] | '
                   'host --repo OWNER/REPO START | '
-                  'reviewer-order --repo OWNER/REPO [--built FAMILY]... [--refused FAMILY]... | '
+                  'reviewer-order --repo OWNER/REPO [--host] [--built FAMILY]... [--refused FAMILY]... | '
                   'loop-agent --repo OWNER/REPO LOOP_ID LIST.json|- | report BENCH.json', file=sys.stderr)
             return 2
     except (OSError, ValueError, KeyError, TypeError) as error:

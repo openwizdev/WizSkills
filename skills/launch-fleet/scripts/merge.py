@@ -88,7 +88,7 @@ _spec.loader.exec_module(decider)
 QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { defaultBranchRef { name } pullRequest(number: $number) {
     id state baseRefName headRefOid isMergeQueueEnabled isInMergeQueue mergeable mergeCommit { oid }
-    mergedBy { login } mergeQueueEntry { headCommit { oid } } repository { nameWithOwner }
+    mergedBy { login } mergeQueueEntry { headCommit { oid parents(first: 2) { nodes { oid } } } } repository { nameWithOwner }
     closingIssuesReferences(first: 50) { pageInfo { hasNextPage } nodes { number body repository { nameWithOwner } } }
     timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], last: 100) {
       nodes { ... on RemovedFromMergeQueueEvent { createdAt reason beforeCommit { oid } } } }
@@ -313,6 +313,30 @@ def snapshot(repo, number):
     return main, p
 
 
+def queued_commit(entry):
+    if not isinstance(entry, dict):
+        return None
+    commit = entry.get('headCommit')
+    if not isinstance(commit, dict):
+        return None
+    oid = commit.get('oid')
+    if not (isinstance(oid, str) and SHA.fullmatch(oid)):
+        return None
+    if 'parents' not in commit:
+        return (oid, None)
+    parents = commit['parents']
+    nodes = parents.get('nodes') if isinstance(parents, dict) else None
+    if not isinstance(nodes, list) or len(nodes) > 2:
+        return None
+    parent_oids = []
+    for item in nodes:
+        poid = item.get('oid') if isinstance(item, dict) else None
+        if not (isinstance(poid, str) and SHA.fullmatch(poid)):
+            return None
+        parent_oids.append(poid)
+    return (oid, parent_oids[1] if len(parent_oids) == 2 else None)
+
+
 def where(main, p, head):
     if not isinstance(p, dict):
         return 'stop: no such pull request'
@@ -322,11 +346,14 @@ def where(main, p, head):
         return f"stop: its base is {p['baseRefName']}, not the default branch {main}"
     if p['state'] == 'MERGED' and isinstance((p.get('mergeCommit') or {}).get('oid'), str):
         return 'merged ' + p['mergeCommit']['oid']
-    entry = ((p.get('mergeQueueEntry') or {}).get('headCommit') or {}).get('oid')
+    raw_entry = p.get('mergeQueueEntry')
+    entry_info = queued_commit(raw_entry)
+    entry_commit = raw_entry.get('headCommit') if isinstance(raw_entry, dict) else None
+    entry = entry_commit.get('oid') if isinstance(entry_commit, dict) else None
     inside, on = p.get('isInMergeQueue'), p.get('isMergeQueueEnabled')
-    if p['state'] == 'OPEN' and inside is True and on is True and entry == head:
+    if p['state'] == 'OPEN' and inside is True and on is True and entry_info is not None and head in entry_info:
         return 'queued'
-    if p['state'] == 'OPEN' and inside is False and type(on) is bool and p.get('mergeQueueEntry') is None:
+    if p['state'] == 'OPEN' and inside is False and type(on) is bool and raw_entry is None:
         nodes = (p.get('timelineItems') or {}).get('nodes') or []
         left = nodes[-1] if nodes else None
         return ('open, the merge queue is ' + ('on' if on else 'off')
@@ -1074,7 +1101,7 @@ def reason_of(pending):
 def retried(repo, p, line, claimed, before=None):
     added = ((p.get('enqueued') or {}).get('nodes') or [None])[-1]
     added = added if isinstance(added, dict) else {}
-    at, login, left = added.get('createdAt'), (added.get('enqueuer') or {}).get('login'), line.rsplit(' at ', 1)[-1]
+    at, login, left = added.get('createdAt'), enqueued_login(added), line.rsplit(' at ', 1)[-1]
     return (isinstance(at, str) and isinstance(claimed, str) and bool(TIME.fullmatch(claimed))
             and claimed <= at <= left and isinstance(added.get('id'), str) and added['id'] != before
             and isinstance(login, str) and post.ours({'user': {'login': login}}, post.authors(repo)))
@@ -1119,7 +1146,7 @@ def tied(repo, p, head, number=None):
     left = exact[-1].get('createdAt')
     added = ((p.get('enqueued') or {}).get('nodes') or [None])[-1]
     added = added if isinstance(added, dict) else {}
-    at, login = added.get('createdAt'), (added.get('enqueuer') or {}).get('login')
+    at, login = added.get('createdAt'), enqueued_login(added)
     if not (isinstance(at, str) and isinstance(left, str) and isinstance(login, str)) or at > left:
         return (f'pending: {head} left the merge queue at {left}, and the enqueue it left does not read yet; '
                 'nothing was written, so read it again next wake')
@@ -1364,8 +1391,12 @@ def main(argv):
         head = None if verb == 'settle' else rest.pop(0)  # settle reads its commit from the queue receipt
         ref = TICKET.fullmatch(number)
         ok = post.REPO.fullmatch(repo) and ref and (head is None or SHA.fullmatch(head))
+        checks = None
+        if ok and verb in ('admit', 'ask', 'merge'):
+            checks, rest = decider.take_checks(rest)
+            ok = checks is not None
         if ok and ref[1]:
-            at = {'cost': 0, 'settle': 0, 'look': 1, 'ask': 2, 'merge': 3}.get(verb)
+            at = {'cost': 0, 'settle': 0, 'look': 1, 'ask': 1, 'merge': 2}.get(verb)
             if at is not None and at < len(rest) and re.fullmatch(r'[1-9][0-9]{0,11}', rest[at]):
                 rest[at] = f'{repo}#{rest[at]}'
             repo = ref[1]
@@ -1378,21 +1409,21 @@ def main(argv):
     try:
         if verb == 'read' and not rest:
             print(where(*snapshot(repo, number), head))
-        elif verb == 'admit' and len(rest) == 1:
-            print(admission(*snapshot(repo, number), head, rest[0].split(',')))
+        elif verb == 'admit' and not rest:
+            print(admission(*snapshot(repo, number), head, checks))
         elif verb == 'cost' and len(rest) == 1 and TICKET.fullmatch(rest[0]):
             print(cost(repo, number, head, rest[0], extra))
         elif verb == 'settle' and len(rest) == 1 and TICKET.fullmatch(rest[0]):
             print(settle(repo, number, rest[0], extra))
         elif verb == 'look' and len(rest) == 2 and rest[0] == '--ticket' and TICKET.fullmatch(rest[1]):
             print(look_line(repo, number, head, rest[1]))
-        elif verb == 'ask' and len(rest) == 4 and rest[1] == '--ticket' and TICKET.fullmatch(rest[2]):
-            print(ask(repo, number, head, rest[0].split(','), rest[2], rest[3]))
-        elif verb == 'merge' and len(rest) >= 4 and rest[2] == '--ticket' and TICKET.fullmatch(rest[3]) \
-                and set(rest[4:]) <= {'--base-rule-checked'}:
+        elif verb == 'ask' and len(rest) == 3 and rest[0] == '--ticket' and TICKET.fullmatch(rest[1]):
+            print(ask(repo, number, head, checks, rest[1], rest[2]))
+        elif verb == 'merge' and len(rest) >= 3 and rest[1] == '--ticket' and TICKET.fullmatch(rest[2]) \
+                and set(rest[3:]) <= {'--base-rule-checked'}:
             with serial(repo, number):
-                print(merge(repo, number, head, rest[0].split(','), rest[1], rest[3],
-                            '--base-rule-checked' in rest[4:], extra))
+                print(merge(repo, number, head, checks, rest[0], rest[2],
+                            '--base-rule-checked' in rest[3:], extra))
         else:
             print(usage, file=sys.stderr)
             return 2

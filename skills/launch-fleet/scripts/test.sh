@@ -35,7 +35,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1145
+CASES=1186
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -823,6 +823,36 @@ EOF
 expect 'review subject: older open claim still withdraws' 0 check.json "$LONG31 | pr_say(31; 3104; \"11:58\"; \"launch-fleet: review starting \(sha(31))\") | $LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: an older review claim: "review starting $S31"
 EOF
+MERGE_GREEN31='pr31
+  | .files["docs/agents/fleet.md"] = "## CI checks\n| `ci` | selected suites | `main` |\n\n## GitHub identity\n\n| Record authors | `synthetic-factory[bot]` |\n"
+  | pull(31; .headline = "Merge origin/main into fix/12-widget"
+      | .message = "Merge origin/main into fix/12-widget"
+      | .parents = [{oid: sha(99), message: "#12: widget proof green"}, {oid: sha(90), message: "main tip"}]
+      | .checks = [{name: "ci", status: "COMPLETED", conclusion: "SUCCESS"}])'
+expect 'review subject: merge of default branch over green parent emits review' 0 check.json "$MERGE_GREEN31" -- check <<EOF
+review #31 for #12 at $S31: first review
+EOF
+expect 'review subject: merge of default branch over green parent allows claim' 0 check.json "$MERGE_GREEN31 | $LONG_CLAIM" -- claim 31 3105 <<EOF
+go #31
+EOF
+MERGE_BRANCH31="$MERGE_GREEN31"' | pull(31; .headline = "Merge branch '\''main'\'' into fix/12-widget" | .message = "Merge branch '\''main'\'' into fix/12-widget")'
+expect 'review subject: Merge branch default over green parent emits review' 0 check.json "$MERGE_BRANCH31" -- wake 31 <<EOF
+review #31 for #12 at $S31: first review
+EOF
+MERGE_REMOTE31="$MERGE_GREEN31"' | pull(31; .headline = "Merge remote-tracking branch '\''origin/main'\'' into fix/12-widget" | .message = "Merge remote-tracking branch '\''origin/main'\'' into fix/12-widget")'
+expect 'review subject: Merge remote-tracking default over green parent emits review' 0 check.json "$MERGE_REMOTE31" -- check <<EOF
+review #31 for #12 at $S31: first review
+EOF
+MERGE_VERDICT31="$MERGE_GREEN31"' | pull(31; .parents = [{oid: sha(99), message: "#12: widget fix"}, {oid: sha(90), message: "main tip"}]) | pr_say(31; 3101; "10:30"; "launch-fleet: review started \(sha(99)), thread thr_synrev31") | pr_say(31; 3102; "11:20"; "VERDICT: APPROVE at \(sha(99))")'
+expect 'review subject: merge of default branch over exact-verdict parent emits re-check' 0 check.json "$MERGE_VERDICT31" -- check <<EOF
+re-check #31 for #12 at $S31: tell its reviewer, thread thr_synrev31
+EOF
+MERGE_WIP31="$MERGE_GREEN31"' | pull(31; .parents = [{oid: sha(99), message: "#12: wip\n\ngreen only in body"}, {oid: sha(90), message: "main tip"}])'
+expect 'review subject: merge of default branch over non-green unreviewed parent stays quiet' 0 check.json "$MERGE_WIP31" -- check < /dev/null
+MERGE_ONE_PARENT31="$MERGE_GREEN31"' | pull(31; .parents = [{oid: sha(99), message: "#12: widget green"}])'
+expect 'review subject: single-parent commit with fake merge subject stays quiet' 0 check.json "$MERGE_ONE_PARENT31" -- check < /dev/null
+MERGE_OTHER31="$MERGE_GREEN31"' | pull(31; .headline = "Merge branch '\''other'\'' into fix/12-widget" | .message = "Merge branch '\''other'\'' into fix/12-widget")'
+expect 'review subject: merge of non-default branch stays quiet' 0 check.json "$MERGE_OTHER31" -- check < /dev/null
 expect 'duplicate verdict: bottom-line short approval withdraws claim' 0 check.json "$LONG31"' | pr_say(31; 3102; "11:30"; "Review complete.\n\nVERDICT: APPROVE at \(sha(31)[:7])") | '"$LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: it is not due a review at $S31
 EOF
@@ -1212,6 +1242,11 @@ EOF
 expect 'CHANGES on this head: findings to the builder' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))\n\nFull review by a synthetic reviewer.\n\n- **R1 [medium]** a finding")' -- check <<EOF
 findings #31 for #12 at $S31: tell its builder, thread thr_syn12
 EOF
+expect 'CHANGES on this head without green subject: findings to the builder' 0 check.json 'reviewing31 | pull(31; .headline = "#12: align install docs") | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))\n\nFull review by a synthetic reviewer.\n\n- **R1 [medium]** a finding")' -- check <<EOF
+findings #31 for #12 at $S31: tell its builder, thread thr_syn12
+EOF
+expect 'CHANGES on this head without green subject: findings already sent stays quiet' 0 check.json 'reviewing31 | pull(31; .headline = "#12: align install docs") | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))") | pr_say(31; 3103; "11:35"; "launch-fleet: findings sent \(sha(31))")' -- check < /dev/null
+expect 'CHANGES on an older head without green subject: WIP head stays quiet' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))") | pr_say(31; 3103; "11:35"; "launch-fleet: findings sent \(sha(31))") | pull(31; .head = ("31f" * 40)[:40] | .headline = "#12: wip fix")' -- check < /dev/null
 PARKED31='reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))\n\nFinal check of R2, by a synthetic reviewer.\n\nNext: park R2 as a decision for Jake.") | pr_say(31; 3103; "11:35"; "launch-fleet: parked \(sha(31)): R2 for Jake")'
 expect 'decision: a decision on a parked head wakes the fleet' 0 check.json "$PARKED31"' | pr_say(31; 3104; "11:40"; "**Orchestrator decision:** fix once more: R2 at \(sha(31)). Why: synthetic.")' -- check <<EOF
 decision #31 for #12 at $S31: Jake's answer in comment 3104; act on it as references/reviews.md says
@@ -1991,12 +2026,12 @@ EOF
 expect 'an open issue approved on its own, past the first page of the search, starts (#259)' 0 check.json 'own_approval(70; 7002; "09:00") | reduce range(71; 91) as $n (.; closed_single($n; "11:00"))' FAKE_GH_PAGE=5 -- check <<EOF
 start #70: Fix the broken link in the widget docs (approved on its own)
 EOF
-log_has 'an open issue approved on its own, past the first page of the search, starts (#259)' 6 '^graphql Search cursor='
+log_has 'an open issue approved on its own, past the first page of the search, starts (#259)' 7 '^graphql Search cursor='
 
 expect 'a closed issue approved on its own is archived, even past the first page of closed issues (Sol R2)' 0 check.json 'own_approval(70; 7002; "09:00") | say(70; 7003; "09:10"; "launch-fleet: start checked, thread thr_syn70, branch room/70-fix-eeee") | issue(70; .state = "CLOSED" | .updatedAt = at("09:30")) | reduce range(71; 91) as $n (.; closed_single($n; "11:00"))' FAKE_GH_PAGE=5 -- check <<EOF
 archive #70: closed; archive thr_syn70
 EOF
-log_has 'a closed issue approved on its own is archived, even past the first page of closed issues (Sol R2)' 6 '^graphql Search cursor='
+log_has 'a closed issue approved on its own is archived, even past the first page of closed issues (Sol R2)' 7 '^graphql Search cursor='
 expect 'a search that lists fewer issues outside specs than it counts fails loudly' 2 check.json 'own_approval(70; 7002; "09:00") | issue(70; .state = "CLOSED" | .updatedAt = at("09:30")) | reduce range(71; 91) as $n (.; closed_single($n; "11:00"))' FAKE_GH_SEARCH_CAP=10 -- check <<EOF
 the search listed 10 of 21 issues outside specs
 EOF
@@ -2243,6 +2278,51 @@ go #31
 EOF
 log_has 'PR review claim merges: same-repo review claim skips merges and file-list scan (#633)' 0 '^graphql Merged '
 log_has 'PR review claim merges: same-repo review claim skips merges and file-list scan (#633)' 0 '^files '
+
+expect "multi-repo PR: one open PR per repository routes both without duplicate look (#5559)" 0 check.json "pr31 | open_pr(32; 12; \"#12: tools companion, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\" | .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}]) | $TOOLS_FLEET" -- check <<EOF
+review #31 for #12 at $S31: first review
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
+expect "multi-repo PR: sibling-repo review claim goes through when primary PR is also open (#5559)" 0 check.json "pr31 | open_pr(32; 12; \"#12: tools companion, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\" | .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}]) | pr_say(32; 3205; \"11:59\"; \"launch-fleet: review starting \(sha(32))\") | $TOOLS_FLEET" -- claim synthetic-owner/synthetic-tools#32 3205 <<EOF
+go synthetic-owner/synthetic-tools#32
+EOF
+expect "multi-repo PR: closed sibling re-test PR still reopens while primary PR stays open (#5559)" 0 check.json "pr31 | open_pr(32; 12; \"#12: tools companion, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\" | .state = \"CLOSED\" | .closedAt = at(\"11:20\")) | pr_say(32; 3203; \"11:20\"; \"launch-fleet: re-test starting \(sha(32))\") | $TOOLS_FLEET" -- check <<EOF
+review #31 for #12 at $S31: first review
+reopen synthetic-owner/synthetic-tools#32 for #12 at $S32: closed by its re-test (comment 3203) and not reopened; reopen it
+EOF
+expect "multi-repo PR: two open PRs in the same sibling repository still emit a duplicate look (#5559)" 0 check.json "pr31 | $TOOLS | open_pr(32; 12; \"#12: duplicate tools PR, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\")" -- check <<EOF
+look #12: more than one open pull request: synthetic-owner/synthetic-tools#31, synthetic-owner/synthetic-tools#32
+EOF
+TOOLS32='open_pr(32; 12; "#12: tools companion, green") | pull(32; .repo = "synthetic-owner/synthetic-tools" | .files = [changed("skills/tools.md"; "modified")] | .checks = [{name: "site-check", status: "COMPLETED", conclusion: "SUCCESS", run: at("11:00")}]) | '"$TOOLS_FLEET"
+TOOLS32_OK="$TOOLS32 | pr_say(32; 3201; \"11:10\"; \"launch-fleet: review started \(sha(32)), thread room-rev32\") | pr_say(32; 3202; \"11:30\"; \"VERDICT: APPROVE at \(sha(32))\")"
+MERGED31='store31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub("thread thr_" + "syn12"; "thread room-12") | (.pulls[] | select(.number == 31) | .comments[].body) |= gsub("thread thr_" + "synrev31"; "thread room-rev31") | pull(31; .state = "MERGED" | .mergedAt = at("11:55") | .updatedAt = at("11:55") | .mergeCommit = sha("31ec")) | issue(12; .state = "CLOSED")'
+expect "multi-repo PR: approved sibling holds its merge while another open sibling is unreviewed (#5559 R1)" 0 check.json "store31 | $TOOLS32" -- check <<EOF
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
+expect "multi-repo PR: approved sibling holds its merge while another open sibling is a draft (#5559 R1)" 0 check.json "store31 | $TOOLS32 | pull(32; .draft = true)" -- check < /dev/null
+expect "multi-repo PR: both siblings approved and green merge together in one pass (#5559 R1)" 0 check.json "store31 | $TOOLS32_OK" -- check <<EOF
+merge #31 for #12 at $S31: APPROVE and CI green
+merge synthetic-owner/synthetic-tools#32 for #12 at $S32: APPROVE and CI green
+EOF
+expect "multi-repo PR: approved sibling holds its merge when the other sibling needs re-test (#5559 R1)" 0 check.json "store31 | $TOOLS32_OK | main24(\"11:15\"; [changed(\"src/store/store.rs\"; \"modified\")])" -- check <<EOF
+re-test #31 for #12 at $S31: main changed src/store/store.rs in #24 after 2026-11-01T10:30:00Z, which its CI may not have tested; run its CI again on the latest main
+EOF
+expect "multi-repo PR: closed ticket after first sibling merges still routes open sibling without archiving or unblocking (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32" -- check <<EOF
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
+expect "multi-repo PR: sibling review claim succeeds after first sibling merged and closed the ticket (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32 | pr_say(32; 3205; \"11:59\"; \"launch-fleet: review starting \(sha(32))\")" -- claim synthetic-owner/synthetic-tools#32 3205 <<EOF
+go synthetic-owner/synthetic-tools#32
+EOF
+expect "multi-repo PR: closed ticket archives and unblocks once its last companion PR also merges (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32_OK | pull(32; .state = \"MERGED\" | .mergedAt = at(\"11:58\") | .updatedAt = at(\"11:58\") | .mergeCommit = sha(\"32ec\"))" -- check <<EOF
+archive #12: closed; archive room-12, room-rev31, room-rev32
+start #13: W3: widget page (spec #10)
+EOF
+expect "multi-repo PR: closed ticket after first sibling merges still reopens sibling closed by re-test (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32 | pull(32; .state = \"CLOSED\" | .closedAt = at(\"11:20\")) | pr_say(32; 3203; \"11:20\"; \"launch-fleet: re-test starting \(sha(32))\")" -- check <<EOF
+reopen synthetic-owner/synthetic-tools#32 for #12 at $S32: closed by its re-test (comment 3203) and not reopened; reopen it
+EOF
+expect "multi-repo PR: spec does not mark planned done while a closed ticket still has an open companion PR (#5559 R1)" 0 check.json "all_closed | issue(12; .comments |= map(select(.id != 1202))) | $TOOLS32" -- check <<EOF
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
 expect 'PR review claim merges: cross-repo review claim skips merges and file-list scan (#633)' 0 check.json "$TOOLS_CLAIM | $CLAIM633_RELIES" FAKE_GH_FAIL=graphql_Merged -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
 go synthetic-owner/synthetic-tools#31
 EOF
@@ -3064,12 +3144,12 @@ EOF
 
 ### Budget: GitHub's allowance (ClosedWiz#189)
 
-ERR='fleet.sh: used 9 GitHub points in 15 questions, 0 unchanged; 5000 of 5000 left'
+ERR='fleet.sh: used 10 GitHub points in 16 questions, 0 unchanged; 5000 of 5000 left'
 expect 'budget: the check reports the points and questions it used, on stderr' 0 check.json . -- check < /dev/null
 log_has 'budget: the check reports the points and questions it used, on stderr' 0 '^graphql Singles cursor=none$'
-log_has 'budget: the check reports the points and questions it used, on stderr' 2 '^graphql Search cursor=none$'
+log_has 'budget: the check reports the points and questions it used, on stderr' 3 '^graphql Search cursor=none$'
 log_has 'budget: the check reports the points and questions it used, on stderr' 1 '^graphql Nodes count=1$'
-ERR='fleet.sh: used 19 GitHub points in 26 questions, 0 unchanged; 5000 of 5000 left'
+ERR='fleet.sh: used 20 GitHub points in 27 questions, 0 unchanged; 5000 of 5000 left'
 expect 'budget: revision.sh'"'"'s questions are counted, a point each' 0 check.json 'merge12' -- check <<EOF
 start #13: W3: widget page (spec #10)
 EOF
@@ -3079,7 +3159,7 @@ EOF
 ERR='fleet.sh: backing off: 1249 of 5000 GitHub points left, under the 1250 kept for builders and reviewers, until 2026-11-01T13:00:00Z'
 expect 'budget: a low allowance backs off: one line, exit 0, nothing more asked' 0 check.json 'merge12' FAKE_GH_REMAINING=1249 -- check < /dev/null
 log_has 'budget: a low allowance backs off: one line, exit 0, nothing more asked' 1 '.'
-ERR='fleet.sh: used 19 GitHub points in 26 questions, 0 unchanged; 1250 of 5000 left'
+ERR='fleet.sh: used 20 GitHub points in 27 questions, 0 unchanged; 1250 of 5000 left'
 expect 'budget: a quarter of the allowance left still checks' 0 check.json 'merge12' FAKE_GH_REMAINING=1250 -- check <<EOF
 start #13: W3: widget page (spec #10)
 EOF
@@ -3096,7 +3176,7 @@ expect 'budget: an allowance GitHub does not give as a number fails loudly' 2 ch
 the GitHub query Specs did not say what it cost and what is left
 EOF
 
-ERR='fleet.sh: used 47 GitHub points in 52 questions, 0 unchanged; 5000 of 5000 left'
+ERR='fleet.sh: used 48 GitHub points in 53 questions, 0 unchanged; 5000 of 5000 left'
 expect 'budget: several fleets, the first check' 0 frontier.json . -- check <<EOF
 start #41: G1: gadget reader (spec #40)
 start #45: G5: gadget import (spec #40)
@@ -3109,7 +3189,7 @@ re-approve #50: changed since revision 1 (fingerprint now $(fp12 frontier.json .
 look #50: open sub-issue #53 is not in the approved plan
 look #60: planned #62 is closed without a verified merge
 EOF
-ERR='fleet.sh: used 10 GitHub points in 15 questions, 4 unchanged; 5000 of 5000 left'
+ERR='fleet.sh: used 11 GitHub points in 16 questions, 4 unchanged; 5000 of 5000 left'
 again 'budget: several fleets, the next check: the same lines, about a quarter of the points' . -- check <<EOF
 start #41: G1: gadget reader (spec #40)
 start #45: G5: gadget import (spec #40)
@@ -3122,7 +3202,7 @@ re-approve #50: changed since revision 1 (fingerprint now $(fp12 frontier.json .
 look #50: open sub-issue #53 is not in the approved plan
 look #60: planned #62 is closed without a verified merge
 EOF
-log_has 'budget: several fleets, the next check: the same lines, about a quarter of the points' 14 '.'
+log_has 'budget: several fleets, the next check: the same lines, about a quarter of the points' 15 '.'
 log_has 'budget: several fleets, the next check: the same lines, about a quarter of the points' 0 '^issue view'
 log_has 'budget: several fleets, the next check: the same lines, about a quarter of the points' 0 '^graphql Spec number=80'
 
@@ -3457,6 +3537,23 @@ EOF
 EDITED31='pr31 | pr_say(31; 3101; "11:40"; "launch-fleet: review starting \(sha(31))") | pr_edit(31; 3101; "11:59"; "launch-fleet: review refused \(sha(31)): no reviewer free")'
 expect 'a review claimed 20 minutes ago and refused 1 minute ago waits: a wake (Sol R1)' 0 check.json "$EDITED31" -- wake 31 < /dev/null
 again 'a review claimed 20 minutes ago and refused 1 minute ago waits: the check (Sol R1)' . -- check < /dev/null
+USAGE_FALLBACK_ONE='pr31 | pr_say(31; 3101; "11:59"; "launch-fleet: review refused \(sha(31)): codex usage limit")'
+expect 'usage-limit fallback: first single-family usage-limit refusal retries at once (check)' 0 check.json "$USAGE_FALLBACK_ONE" -- check <<EOF
+review #31 for #12 at $S31: first review (retry after "review refused $S31: codex usage limit")
+EOF
+again 'usage-limit fallback: first single-family usage-limit refusal retries at once (wake)' . -- wake 31 <<EOF
+review #31 for #12 at $S31: first review (retry after "review refused $S31: codex usage limit")
+EOF
+USAGE_FALLBACK_TWO='pr31 | pr_say(31; 3101; "11:58"; "launch-fleet: review refused \(sha(31)): codex usage limit") | pr_say(31; 3102; "11:59"; "launch-fleet: review refused \(sha(31)): antigravity usage limit")'
+expect 'usage-limit fallback: second distinct family usage-limit refusal retries at once' 0 check.json "$USAGE_FALLBACK_TWO" -- check <<EOF
+review #31 for #12 at $S31: first review (retry after "review refused $S31: antigravity usage limit")
+EOF
+USAGE_FALLBACK_DUP='pr31 | pr_say(31; 3101; "11:58"; "launch-fleet: review refused \(sha(31)): codex usage limit") | pr_say(31; 3102; "11:59"; "launch-fleet: review refused \(sha(31)): gpt usage limit")'
+expect 'usage-limit fallback: repeated same canonical family usage-limit refusal waits' 0 check.json "$USAGE_FALLBACK_DUP" -- check < /dev/null
+USAGE_FALLBACK_TERM='pr31 | pr_say(31; 3101; "11:58"; "launch-fleet: review refused \(sha(31)): codex usage limit") | pr_say(31; 3102; "11:59"; "launch-fleet: review refused \(sha(31)): no reviewer free")'
+expect 'usage-limit fallback: non-usage-limit refusal after usage-limit refusal waits' 0 check.json "$USAGE_FALLBACK_TERM" -- check < /dev/null
+USAGE_FALLBACK_RECHECK='reviewing31 | pr_say(31; 3102; "11:20"; "VERDICT: CHANGES at \(sha(31))") | pr_say(31; 3103; "11:21"; "launch-fleet: findings sent \(sha(31))") | pull(31; .head = sha("31e")) | pr_say(31; 3104; "11:59"; "launch-fleet: review refused \(sha("31e")): codex usage limit")'
+expect 'usage-limit fallback: re-check usage-limit refusal still waits' 0 check.json "$USAGE_FALLBACK_RECHECK" -- check < /dev/null
 expect 'wake: a reviewer given up on gets a fresh one at once' 0 check.json 'quiet31' -- wake 31 <<EOF
 review #31 for #12 at $S31: a fresh reviewer (retry after "review failed $S31, thread thr_synrev31: no verdict 30 minutes after it was told again")
 EOF
@@ -3631,8 +3728,8 @@ elif hour; then
   today=762
   cases=$((cases + 1))
   search_points=$(grep -c '^graphql Search ' "$H/gh-wakes.log")
-  budget="an hour of the fake fleet: the wakes use at most 45% of the old timer's $today points plus 24 search points, in at most 600 questions"
-  if [ $(((wp - search_points) * 100)) -le $((today * 45)) ] && [ "$search_points" -le 24 ] && [ "$wq" -le 600 ]; then
+  budget="an hour of the fake fleet: the wakes use at most 45% of the old timer's $today points plus 27 search points, in at most 600 questions"
+  if [ $(((wp - search_points) * 100)) -le $((today * 45)) ] && [ "$search_points" -le 27 ] && [ "$wq" -le 600 ]; then
     echo "ok   $budget: $summary, $search_points search points"
   else
     bad "$budget" "$summary, $search_points search points"
@@ -3709,7 +3806,7 @@ cache_case() {
     if grep -q '^graphql Singles' "$d/gh.log" || [ "$(wc -l < "$d/http.log")" -ne 4 ] \
       || [ "$(grep -c '^search/issues?' "$d/http.log")" -ne 0 ] \
       || [ "$(grep -c '/issues?state=open' "$d/http.log")" -ne 0 ] \
-      || [ "$(grep -c '^graphql Search cursor=none$' "$d/gh.log")" -ne 2 ] \
+      || [ "$(grep -c '^graphql Search cursor=none$' "$d/gh.log")" -ne 3 ] \
       || [ "$(grep -c '/issues/[0-9]*/comments?' "$d/http.log")" -ne 0 ] \
       || [ "$(grep -c '/dependencies/blocked_by?' "$d/http.log")" -ne 0 ] \
       || [ "$(grep -c '^graphql Facts count=' "$d/gh.log")" -ne 2 ]; then
@@ -4816,7 +4913,7 @@ FR9_HELD="${OWN13-}"' claim13 | other_spec | '"${HELD81-}"
 expect 'FR9: the check reads the open issues and the issues outside specs with no REST call' 0 check.json "$FR9_SINGLES" FAKE_GH_PAGE=5 FAKE_GH_FAIL=issues_page= -- check <<EOF
 start #70: Fix the broken link in the widget docs (approved on its own)
 EOF
-log_has 'FR9: the check reads the open issues and the issues outside specs with no REST call' 6 '^graphql Search cursor='
+log_has 'FR9: the check reads the open issues and the issues outside specs with no REST call' 7 '^graphql Search cursor='
 expect 'FR9: every reads the open issues and the issues outside specs with no REST call' 0 check.json "$FR9_SINGLES" FAKE_GH_FAIL=issues_page= -- every <<EOF
 start #70: Fix the broken link in the widget docs (approved on its own)
 EOF
@@ -4860,6 +4957,33 @@ if selected 'FR9: a saved full read never replays a spec done line, so a new fol
   else bad "$name" "${gi1_why:-setup}"; fi
 fi
 
+S71=$(sha 71)
+expect 'merge admission: standalone own-approved PR without ready-for-agent merges on check' 0 check.json 'issue(70; .labels = ["needs-triage"]) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "#70: fix wording, green") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: standalone own-approved PR without ready-for-agent merges on wake' 0 check.json 'issue(70; .labels = ["needs-triage"]) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "#70: fix wording, green") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- wake 71 <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: exact-head APPROVE without green in subject merges on planned ticket' 0 check.json 'open_pr(31; 12; "Fix #12: update widget docs") | pr_say(31; 3101; "11:10"; "VERDICT: APPROVE at \(sha(31))")' -- check <<EOF
+merge #31 for #12 at $S31: APPROVE and CI green
+EOF
+expect 'merge admission: exact-head APPROVE without green in subject merges on standalone ticket' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: refer to OpenWiz in help text") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: standalone own-approved PR without ready-for-agent or green in subject merges on check' 0 check.json 'issue(70; .labels = []) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: update egress hash") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: standalone own-approved PR without ready-for-agent or green in subject merges on wake' 0 check.json 'issue(70; .labels = []) | own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: update egress hash") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- wake 71 <<EOF
+merge #71 for #70 at $S71: APPROVE and CI green
+EOF
+expect 'merge admission: unapproved standalone PR without ready-for-agent stays refused' 0 check.json 'issue(70; .labels = []) | open_pr(71; 70; "#70: unapproved, green") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71))")' -- check < /dev/null
+expect 'merge admission: standalone own-approved issue without ready-for-agent and no PR starts no builder' 0 check.json 'issue(70; .labels = []) | own_approval(70; 7001; "10:00")' -- check < /dev/null
+expect 'merge admission: short-SHA APPROVE without green in subject stays refused' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: short sha") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71)[:7])")' -- check < /dev/null
+expect 'merge admission: stale-head APPROVE without green in subject stays refused' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: stale sha") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(99))")' -- check < /dev/null
+expect 'merge admission: CHANGES verdict without green in subject routes to findings instead of merging' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: changes pending") | pr_say(71; 7101; "11:10"; "VERDICT: CHANGES at \(sha(71))")' -- check <<EOF
+findings #71 for #70 at $S71: tell its builder
+EOF
+
 ### Every case ran, and every call was a read
 
 if [ -n "$WORKER" ]; then
@@ -4885,6 +5009,8 @@ case ${TEST_ONLY:-} in
   'cross-repository PR:*') expected=12 ;;
   'base red:*') expected=29 ;;
   'FR9:*') expected=11 ;;
+  'merge admission:*') expected=11 ;;
+  'usage-limit fallback:*') expected=6 ;;
 esac
 cases=$((cases - support))
 [ "$cases" = "$expected" ] || bad 'the selected cases ran' "$cases cases ran, not $expected: is \"$TEST_ONLY\" a case's name?"

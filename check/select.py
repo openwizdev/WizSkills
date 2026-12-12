@@ -101,11 +101,7 @@ def select(root, shards, changed, event, added=frozenset()):
             picked.add(skill)
     if picked:
         found = reads(root, shards)
-        readers = sorted(row for row, read in found.items() if row != CHECK and read & picked)
-        if readers:
-            return list(shards), f"{', '.join(sorted(picked))} read by {', '.join(readers)}'s suites"
-        if found.get(CHECK, set()) & picked:
-            picked.add(CHECK)
+        picked.update(row for row, read in found.items() if read & picked)
     return [s for s in shards if s['name'] in ALWAYS or s['skill'] in picked], None
 
 

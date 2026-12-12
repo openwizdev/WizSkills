@@ -232,6 +232,12 @@ PUBLIC_OPENWIZDEV_REPOS = {
     '.github', 'driver-template', 'lakers', 'marketplace', 'openwiz',
     'todo-demo', 'wizloops', 'wizmarket', 'wizplugins', 'wizsite', 'wizskills',
 }
+BARE_WIZ_NAME = re.compile(r'(?<![A-Za-z0-9._/-])(Wiz[A-Z][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])')
+PUBLIC_WIZ_NAMES = {
+    'wizskills', 'wizsite', 'wizmarket', 'wizplugins', 'wizloops',
+    'wizbar', 'wizpro', 'wizchat', 'wizmemory', 'wizhome', 'wizdev', 'wizfleet',
+    'wizskillsintegrity', 'wizskillsroute',
+}
 GRILL_PATH = re.compile(r'''(?<![A-Za-z0-9._-])docs/grills/[^\s"'\x60<>()\[\]{}]*''')
 PRIVATE_PATH = re.compile(r'''(?<![A-Za-z0-9._-])private/[^\s"'\x60<>()\[\]{}]*''')
 URL_SPAN = re.compile(r'''https?://[^\s"'\x60<>)\]]+''', re.I)
@@ -270,13 +276,14 @@ def private_kinds(line):
         yield 'email address'
     if any(not CLOSEDWIZ_POINTER.fullmatch(url.rstrip(PROSE_PUNCTUATION)) for url in CLOSEDWIZ_URL.findall(line)):
         yield 'non-pointer ClosedWiz URL'
-    if any(not is_allowed_openwizdev_repo(repo) for repo in OPENWIZDEV_REPO.findall(line)):
+    non_url = URL_SPAN.sub(' ', line)
+    if (any(not is_allowed_openwizdev_repo(repo) for repo in OPENWIZDEV_REPO.findall(line))
+            or any(name.lower() not in PUBLIC_WIZ_NAMES for name in BARE_WIZ_NAME.findall(non_url))):
         yield 'unlisted openwizdev repository'
     grill_paths = (path.rstrip(PROSE_PUNCTUATION) for path in GRILL_PATH.findall(line))
     if any(path != 'docs/grills/' and path.partition('#')[0] != 'docs/grills/README.md'
            for path in grill_paths):
         yield 'private grill path'
-    non_url = URL_SPAN.sub(' ', line)
     if any(path != 'private/' and not is_macos_system_private(non_url, match, path)
            for match in PRIVATE_PATH.finditer(non_url)
            for path in (match.group(0).rstrip(PROSE_PUNCTUATION),)):

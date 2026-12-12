@@ -202,12 +202,15 @@ if args[:2] == ['api', 'graphql'] and r.returncode == 0:
                 node['mergeQueueEntry'] = dict(node['mergeQueueEntry'], headCommit={k: v for k, v in hc.items() if k != 'parents'})
         with open(path) as f:
             world = json.load(f)
-        node['closingIssuesReferences'] = {'pageInfo': {'hasNextPage': False}, 'nodes': world['pr'].get('closes', [])}
+        more_closes = bool(world['pr'].get('more_closes', False))
+        node['closingIssuesReferences'] = {'pageInfo': {'hasNextPage': more_closes}, 'nodes': world['pr'].get('closes', [])}
+        query = next((a.split('=', 1)[1] for a in args if a.startswith('query=')), '')
+        if re.search(r'pullRequest\([^)]*\)\s*\{[^{}]*\bbody\b', query):
+            node['body'] = world['pr'].get('body', '')
         node['repository'] = {'nameWithOwner': world['repo']}
         node['id'] = 'PR_synthetic' + str(world['pr']['number'])
         ev = world['pr'].get('enqueued')
         if isinstance(ev, dict):
-            query = next((a.split('=', 1)[1] for a in args if a.startswith('query=')), '')
             ev = dict(ev)
             m = re.search(r'AddedToMergeQueueEvent\s*\{(?:[^{}]|\{[^{}]*\})*\bactor\s*\{([^}]*)\}', query)
             if 'actor' in ev:
@@ -2843,6 +2846,98 @@ class CommaCheckNames(unittest.TestCase):
                 code, out = w.run('merge.py', *bad)
                 self.assertEqual(code, 2, (bad, out))
                 self.assertEqual(w.writes(), [])
+
+
+class PartOfTicketLinks(unittest.TestCase):
+    def world(self, body, *, closing=(), queue=True, **pr_changes):
+        decoy = pr(headRefOid=OTHER, isMergeQueueEnabled=True, closes=closes((TICKETS, 12)))
+        w = World(self, pr=pr(isMergeQueueEnabled=queue, closes=closes(*closing), body=body, **pr_changes),
+                  comments={'7': [], '12': []}, others={TICKETS: {'pr': decoy, 'comments': {'7': [], '12': []}}})
+        project(w, PRINTS)
+        return w
+
+    def test_part_of_and_refs_admit_merge_queue_direct_merge_look_and_cost(self):
+        for label, body in (
+            ('part_of', f'Part of {TICKETS}#12\n\n## Summary\n'),
+            ('refs_crlf_padded', f'  Refs\t{TICKETS}#12 \r\n\r\n## Summary\r\n'),
+            ('part_of_case_variant', f'Part of {TICKETS.upper()}#12\n'),
+        ):
+            with self.subTest(queued=label):
+                w = self.world(body, queue=True)
+                receipt = f'launch-fleet: merge queued {HEAD}: APPROVE 1 and plan approval 2'
+                self.assertEqual(
+                    w.run('merge.py', 'merge', TICKETS, f'{REPO}#7', HEAD, 'check',
+                          'APPROVE 1 and plan approval 2', '--ticket', '12', cwd=w.dir / 'project'),
+                    (0, 'queued; recorded 5001'),
+                )
+                self.assertEqual(w.writes(), [{'enqueue': 'PR_synthetic7', 'head': HEAD}, {'post': 7, 'body': receipt}])
+            with self.subTest(direct_and_look=label):
+                w = self.world(body, queue=False)
+                self.assertEqual(
+                    w.run('merge.py', 'look', TICKETS, f'{REPO}#7', HEAD, '--ticket', '12'),
+                    (0, f'flows: {TICKETS}#12 has no spec'),
+                )
+                code, out = w.run('merge.py', 'merge', TICKETS, f'{REPO}#7', HEAD, 'check',
+                                  'APPROVE 1 and plan approval 2', '--ticket', '12', '--base-rule-checked',
+                                  cwd=w.dir / 'project')
+                self.assertEqual((code, out), (0, f'merged {"f" * 40}; cost posted 5001'))
+                self.assertEqual(len(w.others[TICKETS].bodies(12)), 1)
+
+    def test_closing_and_explicit_same_ticket_with_different_case_deduplicates(self):
+        w = self.world(f'Part of {TICKETS.upper()}#12\nRefs {TICKETS}#12\n', closing=((TICKETS, 12),), queue=True)
+        self.assertEqual(
+            w.run('merge.py', 'look', REPO, 7, HEAD, '--ticket', '12'),
+            (0, f'flows: {TICKETS}#12 has no spec'),
+        )
+
+    def test_part_of_does_not_post_landed_report_notice(self):
+        dest = 'openwizdev/OpenWiz'
+        w = World(self, repo=REPO,
+                  pr=pr(state='MERGED', mergeCommit={'oid': 'c' * 40}, closes=[], body=f'Part of {dest}#9106\n'),
+                  comments={'7': []},
+                  others={dest: {'issues': {'9106': brief(9106), '9101': REPORT}, 'comments': {'9106': [], '9101': []}}})
+        project(w, PRINTS)
+        code, out = w.run('merge.py', 'cost', dest, f'{REPO}#7', HEAD, '9106', cwd=w.dir / 'project')
+        self.assertEqual((code, out), (0, 'cost posted 5001'))
+        self.assertEqual(len(w.others[dest].bodies(9106)), 1)
+        self.assertEqual(w.others[dest].bodies(9101), [])
+
+    def test_malformed_fenced_unqualified_and_ambiguous_explicit_links_fail_closed(self):
+        bad_bodies = {
+            'unqualified_part_of': 'Part of #12\n',
+            'unqualified_refs': 'Refs #12\n',
+            'trailing_period': f'Part of {TICKETS}#12.\n',
+            'trailing_tokens': f'Part of {TICKETS}#12 and #13\n',
+            'inline_prose': f'See Part of {TICKETS}#12\n',
+            'negated': f'Not Part of {TICKETS}#12\n',
+            'backtick_fence': f'## Notes\n\n```markdown\nPart of {TICKETS}#12\n```\n',
+            'tilde_fence': f'## Notes\n\n~~~\nRefs {TICKETS}#12\n~~~\n',
+            'wrong_repo': f'Part of {REPO}#12\n',
+            'wrong_number': f'Part of {TICKETS}#13\n',
+        }
+        for name, body in bad_bodies.items():
+            with self.subTest(bad=name):
+                w = self.world(body, queue=True)
+                self.assertEqual(
+                    w.run('merge.py', 'merge', TICKETS, f'{REPO}#7', HEAD, 'check',
+                          'APPROVE 1 and plan approval 2', '--ticket', '12', cwd=w.dir / 'project'),
+                    (1, f'refused: PR #7 does not close {TICKETS}#12'),
+                )
+                self.assertEqual((w.writes(), w.others[TICKETS].writes()), ([], []))
+
+        with self.subTest('ambiguous_bare_ticket_across_repos'):
+            w = self.world(f'Part of {TICKETS}#12\nPart of {REPO}#12\n', queue=True)
+            self.assertEqual(
+                w.run('merge.py', 'look', REPO, 7, HEAD, '--ticket', '12'),
+                (1, 'refused: PR #7 closes two issues numbered 12; name it as OWNER/NAME#12'),
+            )
+
+        with self.subTest('truncated_closing_refs_still_fails_closed'):
+            w = self.world(f'Part of {TICKETS}#12\n', queue=True, more_closes=True)
+            self.assertEqual(
+                w.run('merge.py', 'look', TICKETS, f'{REPO}#7', HEAD, '--ticket', '12'),
+                (1, 'refused: the issues PR #7 closes could not be read whole'),
+            )
 
 
 if __name__ == '__main__':

@@ -1653,8 +1653,6 @@ EOF
 expect 'F6 claim: dot-prefixed repository still collides inside that same repository (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`profile/README.md` in `synthetic-owner/.github`") | ownb(70; "`profile/README.md` in `synthetic-owner/.github`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 withdraw #13: its owned paths collide with #70, which is running or claimed first
 EOF
-# #5832: an OpenWiz-repository bullet whose only path is a bare `changes/`
-# reads as that ticket's own `changes/<number>.md`, keeping its `(shared`.
 expect 'F6 claim: a running bare changes/ bullet does not withdraw a claim on changes/notes/ (#5832)' 0 check.json "$OWN13"' claim13 | own(13; "changes/notes/0.1.2.md") | own(70; "changes/") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 go #13
 EOF

@@ -1776,9 +1776,14 @@ def release_due($s): release_candidate($s)
 # blocker is read here with owned paths, neither the blocker'"'"'s owned paths
 # nor the line'"'"'s files hold an input the ticket relies on, and the two
 # tickets'"'"' owned paths don'"'"'t clash. Anything else is hard.
+# #5832: a bullet in this repository whose only path is a bare `changes/` (or
+# `changes`) is that ticket'"'"'s own changelog line, so it reads as
+# `changes/<its number>.md` and keeps its `(shared` flag; every other bullet,
+# and one in another repository, reads as written.
 def owned_read:
   def drop_notes: gsub("(?<code>`[^`]*`)|\\((?:`[^`]*`|[^()`])*\\)"; .code // "");
-  ((.body // "") | split("\n")) as $l
+  .number as $num
+  | ((.body // "") | split("\n")) as $l
   | ([range(0; $l | length) | select($l[.] | rtrimstr("\r") | test("^## Owned paths\\s*$"))] | first) as $h
   | if $h == null then [] else
       ([$l[$h + 1:][] | rtrimstr("\r")] | (([to_entries[] | select(.value | startswith("## ")) | .key] | first) // length) as $e | .[:$e]
@@ -1794,8 +1799,11 @@ def owned_read:
                | if ($ps | length) == 0 then {bad: $b}
                  else $ps[] | (rtrimstr("/") | split("/")) as $parts
                    | if startswith("/") or any($parts[]; . == "" or . == "." or . == "..") or contains(" ") then {bad: $b}
-                     else {repo: (if $repo != null then $repo | ascii_downcase else $W.repo end),
-                           path: ., shared: ($b | contains("(shared"))} end end end] end end;
+                     else (if $repo != null then $repo | ascii_downcase else $W.repo end) as $r
+                       | {repo: $r,
+                          path: (if $r == $W.repo and ($ps | length) == 1 and (. == "changes/" or . == "changes")
+                                   and ($num | type) == "number" then "changes/\($num).md" else . end),
+                          shared: ($b | contains("(shared"))} end end end] end end;
 def owned_paths: owned_read | if any(.[]; has("bad")) then null else . end;
 def owned_unread: [owned_read[] | .bad // empty] | first;
 # fnmatch.fnmatchcase, as approve.py matches a path segment: * ? [seq] [!seq].

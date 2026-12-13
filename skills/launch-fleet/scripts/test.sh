@@ -1691,6 +1691,15 @@ EOF
 expect 'F6 claim: a changes/notes/ bullet is read as today (#5832)' 0 check.json "$OWN13"' claim13 | own(13; "changes/notes/0.1.2.md") | own(70; "changes/notes/") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 withdraw #13: its owned paths collide with #70, which is running or claimed first
 EOF
+expect 'F6 claim: duplicate bare changes bullets hold only that ticket'"'"'s own changes file (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | own(13; "changes/notes/0.1.2.md") | ownb(70; "`changes/`\n- `changes` (shared: its line)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: duplicate bare changes bullets still withdraw a claim on that ticket'"'"'s own changes file (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | own(13; "changes/70.md") | ownb(70; "`changes/`\n- `changes` (shared: its line)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a bare changes/ bullet whose history can'"'"'t be read stops the claim check (#5832)' 2 check.json "$OWN13"' claim13 | own(13; "changes/notes/0.1.2.md") | own(70; "changes/") | say(70; 7005; "11:00"; "launch-fleet: started")' FAKE_GH_FAIL=graphql_Facts -- claim 13 1301 <<EOF
+fleet.sh: the GitHub query Facts failed
+EOF
 expect 'needs-info: a new question after the last one was asked' 0 check.json 'issue(12; .labels += ["needs-answer"]) | say(12; 1202; "11:00"; "Which store?") | say(12; 1203; "11:05"; "launch-fleet: asked the orchestrator") | say(12; 1204; "11:30"; "And one more thing?")' -- check <<EOF
 needs-info #12: a question for the orchestrator
 EOF

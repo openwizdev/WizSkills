@@ -189,19 +189,6 @@ def absent(directory, name):
     raise ValueError("App already configured")
 
 
-def save_file(directory, name, content):
-    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                 0o600, dir_fd=directory)
-    try:
-        with os.fdopen(fd, "wb") as file:
-            file.write(content)
-            file.flush()
-            os.fsync(file.fileno())
-    except Exception:
-        os.unlink(name, dir_fd=directory)
-        raise
-
-
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *_args, **_kwargs):
         return None

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2 - 2026-12-13
+
+- `launch-fleet` 1.0.2: A bare `changes/` owned-path bullet now holds only that ticket's own `changes/<number>.md`, so it no longer blocks starts that own other files under `changes/` (#740).
+
 ## 0.5.1 - 2026-12-10
 
 - `launch-fleet` 1.0.1: Refuse non-public cross-repository pull request links when writing a status note on a public or internal ticket, and refuse the write if either repository's visibility cannot be verified (#638).

@@ -29,7 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1201
+CASES=1211
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -71,8 +71,12 @@ else
 fi
 mkdir "$tmp/bin" "$tmp/nojq" || { echo "FAIL setup"; exit 1; }
 PYTHON=$(command -v python3) || { echo "FAIL setup: python3 is missing"; exit 1; }
-printf '#!/bin/sh\nexec "%s" -I -S "%s" "$@"\n' "$PYTHON" "$FIX/gh.py" > "$tmp/bin/gh" && chmod +x "$tmp/bin/gh" \
-  && cp "$tmp/bin/gh" "$tmp/nojq/gh" || { echo "FAIL setup: the fake gh"; exit 1; }
+# #5823: with OWN_GH=<scenario>, reads of the synthetic private repository are
+# answered from test-ownership.py's scenario file; every other read is gh.py's.
+printf '#!/bin/sh\ncase "${OWN_GH:-}:$*" in ?*:"api -H Accept: application/vnd.github+json -- repos/synthetic-owner/private-records"*) exec "%s" -I "%s" --fake-gh "%s/own/$OWN_GH.json" "$@" ;; esac\nexec "%s" -I -S "%s" "$@"\n' \
+  "$PYTHON" "$HERE/test-ownership.py" "$tmp" "$PYTHON" "$FIX/gh.py" > "$tmp/bin/gh" && chmod +x "$tmp/bin/gh" \
+  && cp "$tmp/bin/gh" "$tmp/nojq/gh" && mkdir "$tmp/own" && "$PYTHON" -I "$HERE/test-ownership.py" --scenarios "$tmp/own" \
+  || { echo "FAIL setup: the fake gh"; exit 1; }
 # Discovery in the legacy-only fixture harness is deliberately out of reach.
 # Public discovery cases supply their own synthetic endpoint in test-records.py.
 printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/room-cli" && chmod +x "$tmp/bin/room-cli" \
@@ -1661,6 +1665,38 @@ go #13
 EOF
 expect 'F6 claim: a running bare changes/ bullet still withdraws a claim on that ticket'"'"'s own changes file (#5832)' 0 check.json "$OWN13"' claim13 | own(13; "changes/70.md") | own(70; "changes/") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+# #5823: a ticket may keep its owned paths in a private record. A complete,
+# current record by a record author resolves them; anything else withdraws
+# with one fixed word, and the existing collision rules apply unchanged.
+PRIV='private ownership: [private record](https://github.com/synthetic-owner/private-records/issues/9#issuecomment-1290)'
+PRIV2='private ownership: [private record](https://github.com/synthetic-owner/private-records/issues/9#issuecomment-1291)'
+expect 'F6 claim: private ownership disjoint from a running ticket goes (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'") | own(70; "src/page/") | say(70; 7005; "11:00"; "launch-fleet: started")' OWN_GH=disjoint -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: private ownership colliding with a running ticket still withdraws (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'") | own(70; "src/") | say(70; 7005; "11:00"; "launch-fleet: started")' OWN_GH=collide -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: revoked private ownership withdraws, naming only the reason (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'")' OWN_GH=revoked -- claim 13 1301 <<EOF
+withdraw #13: its owned-path bullet "$PRIV" can't be read: private ownership is revoked
+EOF
+expect 'F6 claim: private ownership with no private read withdraws (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'")' -- claim 13 1301 <<EOF
+withdraw #13: its owned-path bullet "$PRIV" can't be read: private ownership is unread
+EOF
+expect 'F6 claim: the same private record named twice is one record (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'\n- '"$PRIV"'") | own(70; "src/page/") | say(70; 7005; "11:00"; "launch-fleet: started")' OWN_GH=disjoint -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: two private records for one ticket withdraw (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'\n- '"$PRIV2"'")' OWN_GH=disjoint -- claim 13 1301 <<EOF
+withdraw #13: its owned-path bullet "$PRIV" can't be read: private ownership is conflicting
+EOF
+expect 'F6 claim: a running ticket with unverified private ownership withdraws (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(70; "'"$PRIV"'") | say(70; 7005; "11:00"; "launch-fleet: started")' OWN_GH=disjoint -- claim 13 1301 <<EOF
+withdraw #13: #70's owned-path bullet "$PRIV" can't be read: private ownership is stale, and #70 is running or claimed first
+EOF
+expect 'F6 claim: private ownership keeps the linked pull request limit before it (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'") | issue(13; .linkedPrsTruncated = true)' OWN_GH=disjoint -- claim 13 1301 <<EOF
+withdraw #13: more than 5 linked pull requests
+EOF
+expect 'F6 claim: a record newer than the claim withdraws (#5823)' 0 check.json "$OWN13$OWNB"' merge12 | ownb(13; "'"$PRIV"'") | say(13; 1280; "11:55"; "launch-fleet: starting")' OWN_GH=disjoint -- claim 13 1280 <<EOF
+withdraw #13: its owned-path bullet "$PRIV" can't be read: private ownership is stale
 EOF
 expect 'F6 claim: a claim'"'"'s bare changes/ bullet still collides with a running ticket on its own changes file (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/`\n- `changes/`") | own(70; "changes/13.md") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 withdraw #13: its owned paths collide with #70, which is running or claimed first
@@ -4599,6 +4635,19 @@ if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = public-records ]; then
     else
       bad public-records 'thread-free records or routing failed'
       cat "$tmp/public-records.log"
+    fi
+  fi
+fi
+
+# #5823: private ownership evidence (ownership.py) on synthetic private records.
+if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = ownership ]; then
+  if take; then
+    cases=$((cases + 1))
+    if python3 -I "$HERE/test-ownership.py" > "$tmp/ownership.log" 2>&1; then
+      echo 'ok   ownership'
+    else
+      bad ownership 'private ownership checks failed'
+      cat "$tmp/ownership.log"
     fi
   fi
 fi

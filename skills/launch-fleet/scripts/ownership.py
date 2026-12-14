@@ -207,12 +207,14 @@ def yield_ticket(found, world, t):
         return
     repo = ((t.get('repository') or {}).get('nameWithOwner') or world['repo']).lower()
     key = '%s#%d' % (repo, t['number'])
-    view = {'repo': repo, 'number': t['number'], 'body': t.get('body') or '', 'lastEditedAt': t.get('lastEditedAt'),
-            'prs': t.get('closedByPullRequestsReferences')}
-    if key in found and {k: v for k, v in found[key].items() if k != 'conflict'} != view:
+    view = {'repo': repo, 'number': t['number'], 'body': t.get('body') or '', 'lastEditedAt': t.get('lastEditedAt')}
+    if key not in found:
+        found[key] = dict(view, prs=[], conflict=False)
+    elif any(found[key][k] != v for k, v in view.items()):
+        # The same ticket read twice with another body or revision: neither read is the current one.
         found[key]['conflict'] = True
-    else:
-        found.setdefault(key, view)
+    # Each query reads its own pull request fields; every copy must be complete.
+    found[key]['prs'].append(t.get('closedByPullRequestsReferences'))
 
 
 def resolve(world, read=True, reader=None):
@@ -225,12 +227,12 @@ def resolve(world, read=True, reader=None):
         try:
             if t.get('conflict') or len({(p['o'].lower(), p['r'].lower(), p['i'], p['c']) for p in pointers}) != 1:
                 raise Refused('conflicting')
-            prs = t['prs']
             # Live pull request state is read in full, every open head known, or nothing is trusted.
-            if not isinstance(prs, dict) or (prs.get('pageInfo') or {}).get('hasNextPage') is not False \
-                    or any(isinstance(p, dict) and p.get('state') == 'OPEN' and not p.get('headRefOid')
-                           for p in prs.get('nodes') or []):
-                raise Refused('unread')
+            for prs in t['prs']:
+                if not isinstance(prs, dict) or (prs.get('pageInfo') or {}).get('hasNextPage') is not False \
+                        or any(not isinstance(p, dict) or (p.get('state') == 'OPEN' and not p.get('headRefOid'))
+                               for p in prs.get('nodes') or []):
+                    raise Refused('unread')
             out[key] = verify(reader, world, t, pointers[0])
         except Refused as e:
             out[key] = {'why': e.why}

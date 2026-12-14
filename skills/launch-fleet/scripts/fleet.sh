@@ -1780,16 +1780,25 @@ def release_due($s): release_candidate($s)
 # `changes`) is that ticket'"'"'s own changelog line, so it reads as
 # `changes/<its number>.md` and keeps its `(shared` flag; every other bullet,
 # and one in another repository, reads as written.
+# #5823: a bullet that is exactly a private ownership pointer reads as the
+# complete scope ownership.py verified for this ticket ($W.ownership); any
+# other answer, or none, keeps it unreadable, with ownership.py'"'"'s one word.
+def private_bullet: test("^private ownership: \\[private record\\]\\(https://github\\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]{0,9}#issuecomment-[1-9][0-9]{0,19}\\)$");
 def owned_read:
   def drop_notes: gsub("(?<code>`[^`]*`)|\\((?:`[^`]*`|[^()`])*\\)"; .code // "");
   .number as $num
+  | (($W.ownership // {})["\(item_repo)#\(.number)"] // {why: "unread"}) as $private
   | ((.body // "") | split("\n")) as $l
   | ([range(0; $l | length) | select($l[.] | rtrimstr("\r") | test("^## Owned paths\\s*$"))] | first) as $h
   | if $h == null then [] else
       ([$l[$h + 1:][] | rtrimstr("\r")] | (([to_entries[] | select(.value | startswith("## ")) | .key] | first) // length) as $e | .[:$e]
        | map(select(startswith("- ")) | .[2:])) as $bullets
       | if ($bullets | length) == 0 then [{bad: true}] else
-          [$bullets[] | . as $b | [scan("\\bin `([^`]+)`") | .[0]] as $ins
+          [$bullets[] | . as $b
+           | if ($b | private_bullet) then
+               (if ($private.entries | type) == "array" and ($private.entries | length) > 0 then $private.entries[]
+                else {bad: $b, why: ($private.why // "unread")} end)
+             else [scan("\\bin `([^`]+)`") | .[0]] as $ins
            | ([$ins[] | select(test("^[A-Za-z0-9-]+/(?:\\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)$"))] | unique_by(ascii_downcase)) as $named
            | (if ($ins | length) > 0 and ($ins | last | test("^[A-Za-z0-9-]+/(?:\\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)$")) then $ins | last
               elif ($named | length) == 1 then $named[0] else null end) as $repo
@@ -1803,9 +1812,10 @@ def owned_read:
                        | {repo: $r,
                           path: (if $r == $W.repo and ($ps | length) == 1 and (. == "changes/" or . == "changes")
                                    and ($num | type) == "number" then "changes/\($num).md" else . end),
-                          shared: ($b | contains("(shared"))} end end end] end end;
+                          shared: ($b | contains("(shared"))} end end end end] end end;
 def owned_paths: owned_read | if any(.[]; has("bad")) then null else . end;
 def owned_unread: [owned_read[] | .bad // empty] | first;
+def owned_why: ([owned_read[] | select(has("bad"))] | first | .why) as $w | if $w == null then "" else ": private ownership is \($w)" end;
 # fnmatch.fnmatchcase, as approve.py matches a path segment: * ? [seq] [!seq].
 def glob_re: explode as $c | ($c | length) as $n
   | {i: 0, out: "^"} | until(.i >= $n;
@@ -2467,12 +2477,13 @@ def claim: $W.claim.n as $n | $W.claim.id as $id | $W.claim.repo as $crepo
               | ([$near[] | select((open_prs | length) > 0 or ([reopen_due] | length) > 0 or (start | .state != "queued" and (.state != "claimed" or .rec.id < $id)))
                   | .number] | unique | first) as $m
               | if $mine == null then (owned_unread as $b | if $b == true then "withdraw #\($n): its Owned paths section has no bullet"
-                  else "withdraw #\($n): its owned-path bullet \"\($b)\" can'"'"'t be read" end)
+                  else "withdraw #\($n): its owned-path bullet \"\($b)\" can'"'"'t be read\(owned_why)" end)
                 elif $u != null then "withdraw #\($n): its owned paths collide with #\($u), whose start history can'"'"'t be read"
                 elif $m != null then ([$near[] | select(.number == $m) | owned_unread] | first) as $b
+                  | ([$near[] | select(.number == $m) | owned_why] | first) as $why
                   | if $b == null then "withdraw #\($n): its owned paths collide with #\($m), which is running or claimed first"
                     elif $b == true then "withdraw #\($n): #\($m)'"'"'s Owned paths section has no bullet, and #\($m) is running or claimed first"
-                    else "withdraw #\($n): #\($m)'"'"'s owned-path bullet \"\($b)\" can'"'"'t be read, and #\($m) is running or claimed first" end
+                    else "withdraw #\($n): #\($m)'"'"'s owned-path bullet \"\($b)\" can'"'"'t be read\($why), and #\($m) is running or claimed first" end
                 else "go #\($n)" end
             else "withdraw #\($n): it is not on the frontier now" end end
     else
@@ -3233,6 +3244,15 @@ fi
 [ "$private" = true ] || private=false
 python3 "$(dirname "$0")/records.py" "$REPO" "$private" < "$TMP/world.json" > "$TMP/resolved.json" \
   && mv "$TMP/resolved.json" "$TMP/world.json" || die "can't resolve fleet records"
+# #5823: private ownership evidence for tickets that keep their owned paths in
+# a private record; no such ticket, no read. A saved full read replays no
+# private read, so those tickets stay unreadable there. When ownership.py
+# fails, no private bullet resolves: only those tickets withdraw.
+python3 -I "$(dirname "$0")/ownership.py" ${REPLAY:+--no-read} < "$TMP/world.json" > "$TMP/ownership.json" 2> /dev/null \
+  && jq -e 'type == "object"' "$TMP/ownership.json" > /dev/null 2>&1 \
+  || printf '{}\n' > "$TMP/ownership.json" || die "can't write"
+jq --slurpfile o "$TMP/ownership.json" '.ownership = $o[0]' "$TMP/world.json" > "$TMP/w2.json" \
+  && mv "$TMP/w2.json" "$TMP/world.json" || die "can't read private ownership"
 case $cmd in check | wake | spec | every) branches; waits ;; claim) waits ;; esac
 if [ "$cmd" != claim ] || [ -n "$CLAIM_IS_TICKET" ]; then
   merges

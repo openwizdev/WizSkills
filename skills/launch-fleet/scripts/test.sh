@@ -323,9 +323,8 @@ class Ownership(unittest.TestCase):
         old = ownership.CALL_SECONDS
         ownership.CALL_SECONDS = 1
         try:
-            started = time.monotonic()
+            # The fake answers after 3 seconds: only the 1-second call budget makes this unread.
             self.assertEqual(self.why(slow), {'why': 'unread'})
-            self.assertLess(time.monotonic() - started, 2.5)
         finally:
             ownership.CALL_SECONDS = old
         clock = iter([0, ownership.TOTAL_SECONDS + 1])

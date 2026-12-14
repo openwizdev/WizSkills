@@ -3244,10 +3244,6 @@ fi
 [ "$private" = true ] || private=false
 python3 "$(dirname "$0")/records.py" "$REPO" "$private" < "$TMP/world.json" > "$TMP/resolved.json" \
   && mv "$TMP/resolved.json" "$TMP/world.json" || die "can't resolve fleet records"
-# #5823: private ownership evidence for tickets that keep their owned paths in
-# a private record; no such ticket, no read. A saved full read replays no
-# private read, so those tickets stay unreadable there. When ownership.py
-# fails, no private bullet resolves: only those tickets withdraw.
 python3 -I "$(dirname "$0")/ownership.py" ${REPLAY:+--no-read} < "$TMP/world.json" > "$TMP/ownership.json" 2> /dev/null \
   && jq -e 'type == "object"' "$TMP/ownership.json" > /dev/null 2>&1 \
   || printf '{}\n' > "$TMP/ownership.json" || die "can't write"

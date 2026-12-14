@@ -1,27 +1,4 @@
 #!/usr/bin/env python3
-"""Private ownership evidence for F6's start-claim collision check (#5823).
-
-A ticket may keep its owned paths private: one bullet of its `## Owned paths`
-section is exactly
-
-    - private ownership: [private record](https://github.com/<o>/<r>/issues/<i>#issuecomment-<c>)
-
-and that comment, on a private repository issue, by a record author, unedited,
-holds the complete scope:
-
-    Private ownership: <owner>/<repo>#<n>
-    Revision: <the ticket's lastEditedAt, or unedited>
-    Expires: <YYYY-MM-DDTHH:MM:SSZ>
-    - `<path>`[ in `<owner>/<repo>`][ (shared)]
-
-A later comment on that issue by a record author whose first line is exactly
-`Private ownership revoked: <c>` revokes it.
-
-Reads the world fleet.sh built on stdin and prints one JSON object: for each
-ticket with such a bullet, "<repo>#<n>" maps to {"entries": [...], "record":
-<c>} or {"why": <reason>}. The reason is one fixed word; no private text, path
-or author ever reaches stdout or stderr. Anything not read in full refuses.
-"""
 import calendar
 import json
 import re
@@ -37,9 +14,9 @@ REVISION = re.compile(r'Revision: (?P<v>unedited|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9
 EXPIRES = re.compile(r'Expires: (?P<v>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)')
 ENTRY = re.compile(r'- `(?P<p>[^`]+)`(?: in `(?P<repo>[A-Za-z0-9-]+/(?:\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+))`)?(?P<s> \(shared\))?')
 REVOKE = re.compile(r'Private ownership revoked: (?P<c>[1-9][0-9]{0,19})')
-CALL_SECONDS = 20     # one gh read
-TOTAL_SECONDS = 90    # every read of one run together
-PAGES = 10            # 1,000 comments on one private issue at most
+GH_READ_SECONDS = 20
+RUN_READ_SECONDS = 90
+MAX_COMMENT_PAGES = 10
 
 
 class Refused(Exception):
@@ -60,7 +37,6 @@ def lines(text):
 
 
 def owned_bullets(body):
-    """The bullets of the first `## Owned paths` section, as fleet.sh reads them."""
     out, on = [], False
     for line in (body or '').split('\n'):
         line = line[:-1] if line.endswith('\r') else line
@@ -79,11 +55,9 @@ def path_ok(path):
 
 
 class Reader:
-    """gh reads with a per-call and a whole-run time budget."""
-
     def __init__(self, enabled, now=time.monotonic):
         self.enabled, self.now = enabled, now
-        self.deadline = now() + TOTAL_SECONDS
+        self.deadline = now() + RUN_READ_SECONDS
 
     def get(self, path):
         if not self.enabled:
@@ -94,7 +68,7 @@ class Reader:
         try:
             done = subprocess.run(['gh', 'api', '-H', 'Accept: application/vnd.github+json', '--', path],
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                  timeout=min(CALL_SECONDS, left))
+                                  timeout=min(GH_READ_SECONDS, left))
         except (OSError, subprocess.SubprocessError):
             raise Refused('unread')
         if done.returncode != 0:
@@ -110,7 +84,6 @@ def login(user):
 
 
 def parse(body, ticket_repo, number):
-    """The record's header and entries; Refused('malformed') on any other shape."""
     text = [line for line in lines(body) if line]
     if len(text) < 4:
         raise Refused('malformed')
@@ -161,14 +134,12 @@ def verify(reader, world, ticket, pointer):
     claim = world.get('claim')
     if isinstance(claim, dict) and claim.get('n') == ticket['number'] \
             and str(claim.get('repo') or world['repo']).lower() == ticket['repo'] and cid > claim.get('id', 0):
-        # A record newer than the claim can't change the scope the claim was made against.
         raise Refused('stale')
-    # Every comment on the issue, read in full, for a revocation.
     total = reader.get('repos/%s/%s/issues/%d' % (o, r, issue))
     if not isinstance(total, dict) or not isinstance(total.get('comments'), int):
         raise Refused('unread')
     seen = []
-    for page in range(1, PAGES + 1):
+    for page in range(1, MAX_COMMENT_PAGES + 1):
         batch = reader.get('repos/%s/%s/issues/%d/comments?per_page=100&page=%d' % (o, r, issue, page))
         if not isinstance(batch, list):
             raise Refused('unread')
@@ -191,7 +162,6 @@ def verify(reader, world, ticket, pointer):
 
 
 def tickets(world):
-    """Every ticket the world read, once each; a ticket read twice differently can't be trusted."""
     found = {}
     for spec in world.get('specs') or []:
         for t in ((spec.get('subIssues') or {}).get('nodes') or []):
@@ -211,9 +181,7 @@ def yield_ticket(found, world, t):
     if key not in found:
         found[key] = dict(view, prs=[], conflict=False)
     elif any(found[key][k] != v for k, v in view.items()):
-        # The same ticket read twice with another body or revision: neither read is the current one.
         found[key]['conflict'] = True
-    # Each query reads its own pull request fields; every copy must be complete.
     found[key]['prs'].append(t.get('closedByPullRequestsReferences'))
 
 
@@ -227,7 +195,6 @@ def resolve(world, read=True, reader=None):
         try:
             if t.get('conflict') or len({(p['o'].lower(), p['r'].lower(), p['i'], p['c']) for p in pointers}) != 1:
                 raise Refused('conflicting')
-            # Live pull request state is read in full, every open head known, or nothing is trusted.
             for prs in t['prs']:
                 if not isinstance(prs, dict) or (prs.get('pageInfo') or {}).get('hasNextPage') is not False \
                         or any(not isinstance(p, dict) or (p.get('state') == 'OPEN' and not p.get('headRefOid'))

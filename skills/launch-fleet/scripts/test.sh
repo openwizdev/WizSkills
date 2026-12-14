@@ -71,11 +71,6 @@ else
 fi
 mkdir "$tmp/bin" "$tmp/nojq" || { echo "FAIL setup"; exit 1; }
 PYTHON=$(command -v python3) || { echo "FAIL setup: python3 is missing"; exit 1; }
-# #5823: ownership.py's unit proofs and the synthetic private repository they
-# answer from, kept here: check/run.py's suite inventory lists every test*.py
-# file, and test.sh is the suite CI already runs. With OWN_GH=<scenario>, a
-# read of that private repository is answered from the scenario's file; every
-# other read is gh.py's.
 cat > "$tmp/own-tests.py" <<'OWNTESTS' || { echo "FAIL setup: the ownership proofs"; exit 1; }
 #!/usr/bin/env python3
 """ownership.py on synthetic private records (#5823), written out by test.sh:
@@ -320,14 +315,14 @@ class Ownership(unittest.TestCase):
     def test_budgets(self):
         # catches: a hung read holding the claim past its budget, or a slow run trusted past the whole-run budget.
         slow = answers(**{'repos/%s' % PRIVATE: {'sleep': 3}})
-        old = ownership.CALL_SECONDS
-        ownership.CALL_SECONDS = 1
+        old = ownership.GH_READ_SECONDS
+        ownership.GH_READ_SECONDS = 1
         try:
             # The fake answers after 3 seconds: only the 1-second call budget makes this unread.
             self.assertEqual(self.why(slow), {'why': 'unread'})
         finally:
-            ownership.CALL_SECONDS = old
-        clock = iter([0, ownership.TOTAL_SECONDS + 1])
+            ownership.GH_READ_SECONDS = old
+        clock = iter([0, ownership.RUN_READ_SECONDS + 1])
         with Fake(answers()):
             reader = ownership.Reader(True, now=lambda: next(clock))
             self.assertEqual(ownership.resolve(world(ticket()), reader=reader), {KEY: {'why': 'unread'}})
@@ -1962,9 +1957,6 @@ EOF
 expect 'F6 claim: a running bare changes/ bullet still withdraws a claim on that ticket'"'"'s own changes file (#5832)' 0 check.json "$OWN13"' claim13 | own(13; "changes/70.md") | own(70; "changes/") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 withdraw #13: its owned paths collide with #70, which is running or claimed first
 EOF
-# #5823: a ticket may keep its owned paths in a private record. A complete,
-# current record by a record author resolves them; anything else withdraws
-# with one fixed word, and the existing collision rules apply unchanged.
 PRIV='private ownership: [private record](https://github.com/synthetic-owner/private-records/issues/9#issuecomment-1290)'
 PRIV2='private ownership: [private record](https://github.com/synthetic-owner/private-records/issues/9#issuecomment-1291)'
 expect 'F6 claim: private ownership disjoint from a running ticket goes (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'") | own(70; "src/page/") | say(70; 7005; "11:00"; "launch-fleet: started")' OWN_GH=disjoint -- claim 13 1301 <<EOF
@@ -4938,7 +4930,6 @@ if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = public-records ]; then
   fi
 fi
 
-# #5823: ownership.py's unit proofs, written out at setup, on synthetic private records.
 if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = ownership ]; then
   if take; then
     cases=$((cases + 1))

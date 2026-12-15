@@ -1,9 +1,57 @@
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
 import sys
+
+
+def load_width():
+    path = Path(__file__).resolve().with_name('width.py')
+    spec = importlib.util.spec_from_file_location('to_tickets_width', path)
+    if spec is None or spec.loader is None:
+        raise ValueError('width module unavailable')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_width(metadata, drafts_path, fleet_path, override, default_repo):
+    width = load_width()
+    tickets = metadata.get('tickets')
+    if drafts_path is not None:
+        raw = json.loads(drafts_path.read_text(encoding='utf-8'), object_pairs_hook=object_once)
+        drafts = raw['tickets'] if isinstance(raw, dict) and 'tickets' in raw else raw
+        if not isinstance(drafts, list) or not drafts:
+            raise ValueError('drafts must contain a non-empty list of tickets')
+        if not isinstance(tickets, list) or not tickets:
+            raise ValueError('provide the complete read-back ticket table')
+        open_drafts = [row for row in drafts if isinstance(row, dict) and str(row.get('state', 'OPEN')).upper() != 'CLOSED']
+        closed_ids = {row.get('number') for row in drafts if isinstance(row, dict) and str(row.get('state', 'OPEN')).upper() == 'CLOSED'}
+        draft_map = {}
+        for row in open_drafts:
+            blockers = row.get('blockers', [])
+            if not isinstance(blockers, list):
+                raise ValueError('invalid draft blockers')
+            draft_map[row.get('number')] = sorted(b for b in blockers if b not in closed_ids)
+        meta_map = {}
+        for row in tickets:
+            if not isinstance(row, dict) or not isinstance(row.get('blockers'), list):
+                raise ValueError('invalid ticket table')
+            meta_map[row.get('number')] = sorted(b for b in row['blockers'] if b not in closed_ids)
+        if draft_map != meta_map:
+            raise ValueError('drafts ticket graph disagrees with metadata tickets')
+    else:
+        drafts = tickets
+    effective_fleet = fleet_path if fleet_path is not None else Path('docs/agents/fleet.md')
+    _, lines = width.gate(drafts, fleet_path=effective_fleet, override=override, default_repo=default_repo)
+    summary = metadata.get('summary')
+    if not isinstance(summary, list):
+        raise ValueError('invalid request metadata')
+    if len(summary) + len(lines) > 10:
+        raise ValueError('summary has no room for width report (max 10 lines)')
+    return {**metadata, 'summary': [*summary, *lines]}
 
 
 def object_once(items):
@@ -80,12 +128,21 @@ DESCRIPTION = 'Build one decision request from verified public wording and sourc
 def main():
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument('--revision', type=Path)
+    parser.add_argument('--drafts', type=Path)
+    parser.add_argument('--fleet', type=Path)
+    parser.add_argument('--width-override', default=None)
+    parser.add_argument('--default-repo', default='')
     args = parser.parse_args()
     try:
         revision = args.revision.read_bytes() if args.revision else None
-        record = request(json.load(sys.stdin, object_pairs_hook=object_once), revision)
+        metadata = json.load(sys.stdin, object_pairs_hook=object_once)
+        if any(value is not None for value in (args.drafts, args.fleet, args.width_override)):
+            if revision is None:
+                raise ValueError('width check requires --revision')
+            metadata = check_width(metadata, args.drafts, args.fleet, args.width_override, args.default_repo)
+        record = request(metadata, revision)
         print('```json\n' + json.dumps(record, indent=2, ensure_ascii=False) + '\n```')
-    except (OSError, ValueError) as error:
+    except (OSError, UnicodeDecodeError, ValueError) as error:
         reason = str(error) if type(error) is ValueError else 'invalid input or unreadable revision'
         print(f'request: {reason}', file=sys.stderr)
         return 1

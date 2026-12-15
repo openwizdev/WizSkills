@@ -11,6 +11,10 @@ SCRIPTS = Path(__file__).resolve().parent
 WIDTH_SCRIPT = SCRIPTS / 'width.py'
 REQUEST_SCRIPT = SCRIPTS / 'request.py'
 GUIDANCE = SCRIPTS.parent / 'references/width.md'
+PLAN_APPROVAL_KEYS = {
+    'schema', 'id', 'status', 'fingerprint', 'risk', 'kind',
+    'spec', 'summary', 'headline', 'tickets', 'graph',
+}
 META = {
     'id': 'synthetic-width-req',
     'risk': 'ordinary',
@@ -18,6 +22,16 @@ META = {
     'summary': ['Synthetic plan summary.'],
     'headline': 'Approve synthetic plan.',
 }
+
+
+def catches(reason):
+    if not reason.startswith('catches: '):
+        raise ValueError(reason)
+
+    def wrap(fn):
+        fn.catches = reason
+        return fn
+    return wrap
 
 
 def load_width():
@@ -45,9 +59,8 @@ def ticket_body(bullets):
     return '## What to build\n\nSynthetic.\n\n## Owned paths\n\n' + '\n'.join(f'- {b}' for b in bullets) + '\n'
 
 
-def run_request(metadata, revision=None, drafts=None, fleet=None, override=None, extra=()):
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
+def run_request(metadata, revision=None, drafts=None, fleet=None, override=None, extra=(), workdir=None):
+    def invoke(root):
         args = [sys.executable, '-I', str(REQUEST_SCRIPT)]
         if revision is not None:
             rev_path = root / 'revision.txt'
@@ -70,6 +83,11 @@ def run_request(metadata, revision=None, drafts=None, fleet=None, override=None,
         args.extend(extra)
         return subprocess.run(args, input=json.dumps(metadata), text=True, capture_output=True)
 
+    if workdir is not None:
+        return invoke(workdir)
+    with tempfile.TemporaryDirectory() as directory:
+        return invoke(Path(directory))
+
 
 def run_width_cli(drafts_content, fleet=None, extra=()):
     with tempfile.TemporaryDirectory() as directory:
@@ -91,8 +109,8 @@ def run_width_cli(drafts_content, fleet=None, extra=()):
 
 
 class PlanWidthAnalysis(unittest.TestCase):
+    @catches('catches: miscounting buildable share or fabricating collisions on a fully serial graph')
     def test_fully_serial_graph(self):
-        """catches: miscounting buildable share or fabricating collisions on a serial graph"""
         w = load_width()
         drafts = [
             {'number': 101, 'title': 'Step one', 'blockers': [], 'body': ticket_body(['`src/a.py`'])},
@@ -100,16 +118,15 @@ class PlanWidthAnalysis(unittest.TestCase):
             {'number': 103, 'title': 'Step three', 'blockers': [102], 'body': ticket_body(['`src/c.py`'])},
         ]
         res = w.analyze(drafts)
-        self.assertEqual(res['startable'], 1)
-        self.assertEqual(res['total'], 3)
+        self.assertEqual((res['startable'], res['total']), (1, 3))
         self.assertAlmostEqual(res['share'], 1 / 3, places=4)
         self.assertTrue(res['below_floor'])
         self.assertEqual(res['collisions'], [])
         self.assertIsNone(res['hottest_file'])
         self.assertIsNone(res['seam_proposal'])
 
+    @catches('catches: failing to report share=1.0 and zero collisions on a disjoint parallel graph')
     def test_fully_parallel_graph(self):
-        """catches: failing to report share=1.0 and zero collisions on a disjoint parallel graph"""
         w = load_width()
         drafts = [
             {'number': 201, 'title': 'Feature A', 'blockers': [], 'body': ticket_body(['`src/a/mod.py`'])},
@@ -117,16 +134,14 @@ class PlanWidthAnalysis(unittest.TestCase):
             {'number': 203, 'title': 'Feature C', 'blockers': [], 'body': ticket_body(['`src/c/mod.py`'])},
         ]
         res = w.analyze(drafts)
-        self.assertEqual(res['startable'], 3)
-        self.assertEqual(res['total'], 3)
-        self.assertEqual(res['share'], 1.0)
+        self.assertEqual((res['startable'], res['total'], res['share']), (3, 3, 1.0))
         self.assertFalse(res['below_floor'])
         self.assertEqual(res['collisions'], [])
         self.assertIsNone(res['hottest_file'])
         self.assertIsNone(res['seam_proposal'])
 
+    @catches('catches: missing owned-path collisions or failing to propose one seam ticket for the hottest file')
     def test_hot_shared_file_overlaps_and_seam_proposal(self):
-        """catches: missing owned-path collisions or failing to propose one seam ticket for the hottest file"""
         w = load_width()
         drafts = [
             {'number': 301, 'title': 'Alpha', 'blockers': [], 'body': ticket_body(['`src/registry.py`', '`src/a.py`'])},
@@ -136,9 +151,7 @@ class PlanWidthAnalysis(unittest.TestCase):
         ]
         res = w.analyze(drafts)
         self.assertEqual((res['startable'], res['total'], res['share']), (4, 4, 1.0))
-        self.assertEqual(len(res['collisions']), 3)
-        pairs = [c['tickets'] for c in res['collisions']]
-        self.assertEqual(pairs, [[301, 302], [301, 303], [302, 303]])
+        self.assertEqual([c['tickets'] for c in res['collisions']], [[301, 302], [301, 303], [302, 303]])
         self.assertEqual(res['hottest_file']['path'], 'src/registry.py')
         self.assertEqual(res['hottest_file']['tickets'], [301, 302, 303])
         self.assertEqual(res['hottest_file']['collisions'], 3)
@@ -147,15 +160,14 @@ class PlanWidthAnalysis(unittest.TestCase):
         self.assertEqual(res['seam_proposal']['collisions_removed'], 3)
         self.assertIn('src/registry.py', res['seam_proposal']['summary'])
 
+    @catches('catches: flagging two (shared bullets as a collision or missing one shared vs one exclusive')
     def test_both_shared_not_overlap_but_mixed_shared_is(self):
-        """catches: flagging two (shared bullets as a collision or missing one shared vs one exclusive"""
         w = load_width()
         both_shared = [
             {'number': 401, 'title': 'One', 'blockers': [], 'body': ticket_body(['`src/lib.rs` (shared: module line)'])},
             {'number': 402, 'title': 'Two', 'blockers': [], 'body': ticket_body(['`src/lib.rs` (shared: module line)'])},
         ]
-        res_shared = w.analyze(both_shared)
-        self.assertEqual(res_shared['collisions'], [])
+        self.assertEqual(w.analyze(both_shared)['collisions'], [])
         mixed = [
             {'number': 401, 'title': 'One', 'blockers': [], 'body': ticket_body(['`src/lib.rs` (shared: module line)'])},
             {'number': 402, 'title': 'Two', 'blockers': [], 'body': ticket_body(['`src/lib.rs`'])},
@@ -166,15 +178,15 @@ class PlanWidthAnalysis(unittest.TestCase):
         self.assertEqual(res_mixed['collisions'][0]['shared'], [True, False])
         self.assertEqual(res_mixed['hottest_file']['path'], 'src/lib.rs')
 
+    @catches('catches: wrong default floor, code-fence misread, 3/5==0.6 boundary bug, or silent fallback on bad fleet.md')
     def test_fleet_floor_default_custom_boundary_and_malformed(self):
-        """catches: wrong default floor, floating-point boundary error at 3/5 == 0.6, or silent fallback on bad fleet.md"""
         w = load_width()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.assertEqual(w.read_buildable_floor(root / 'missing.md'), 0.6)
-            plain = root / 'plain.md'
-            plain.write_text('# Fleet settings\n\nNo floor set.\n', encoding='utf-8')
-            self.assertEqual(w.read_buildable_floor(plain), 0.6)
+            fenced = root / 'fenced.md'
+            fenced.write_text('# Fleet\n\n```md\nBuildable floor: 0.9\n```\n<!-- Buildable floor: 0.9 -->\n', encoding='utf-8')
+            self.assertEqual(w.read_buildable_floor(fenced), 0.6)
             table_md = root / 'table.md'
             table_md.write_text('# Fleet\n\n| Setting | Value |\n| --- | --- |\n| Buildable floor | `0.75` |\n', encoding='utf-8')
             self.assertEqual(w.read_buildable_floor(table_md), 0.75)
@@ -199,8 +211,8 @@ class PlanWidthAnalysis(unittest.TestCase):
 
 
 class RequestWidthGate(unittest.TestCase):
+    @catches('catches: permitting approval below floor without override or omitting override reason from the card')
     def test_below_floor_refuses_without_override_and_allows_with_override(self):
-        """catches: permitting approval below floor without override or omitting override reason from the card"""
         drafts = [
             {'number': 911, 'title': 'First', 'blockers': [], 'body': ticket_body(['`src/a.py`'])},
             {'number': 912, 'title': 'Second', 'blockers': [911], 'body': ticket_body(['`src/b.py`'])},
@@ -226,14 +238,16 @@ class RequestWidthGate(unittest.TestCase):
         self.assertEqual(lines[:1], ['```json'])
         self.assertEqual(lines[-1:], ['```'])
         record = json.loads('\n'.join(lines[1:-1]))
+        self.assertEqual(set(record), PLAN_APPROVAL_KEYS)
+        self.assertLessEqual(len(record['summary']), 10)
         self.assertEqual(record['fingerprint'], hashlib.sha256(rev.encode('utf-8')).hexdigest())
         joined = '\n'.join(record['summary'])
         self.assertIn('1/3', joined)
         self.assertIn('0.60', joined)
         self.assertIn(reason, joined)
 
+    @catches('catches: failing to print buildable share, overlaps and seam proposal on an allowed approval card')
     def test_above_floor_prints_width_numbers_and_seam_on_card(self):
-        """catches: failing to print buildable share, overlaps and seam proposal on an allowed approval card"""
         drafts = [
             {'number': 921, 'title': 'Alpha', 'blockers': [], 'body': ticket_body(['`src/hub.py`'])},
             {'number': 922, 'title': 'Beta', 'blockers': [], 'body': ticket_body(['`src/hub.py`'])},
@@ -245,45 +259,58 @@ class RequestWidthGate(unittest.TestCase):
         res = run_request(meta, revision=rev, drafts=drafts, fleet='| Buildable floor | 0.5 |\n')
         self.assertEqual(res.returncode, 0, res.stderr)
         record = json.loads('\n'.join(res.stdout.splitlines()[1:-1]))
+        self.assertEqual(set(record), PLAN_APPROVAL_KEYS)
         joined = '\n'.join(record['summary'])
         self.assertIn('3/3', joined)
         self.assertIn('overlaps: 1', joined)
         self.assertIn('src/hub.py', joined)
 
-    def test_request_rejects_mismatched_drafts_and_bad_fleet_safely(self):
-        """catches: silently ignoring mismatched draft tickets, corrupt JSON, or unreadable fleet.md"""
+    @catches('catches: bypassing width gate with mismatched draft blockers, corrupt inputs, or unsafe retry')
+    def test_request_rejects_mismatched_drafts_and_retries_safely(self):
         drafts = [
-            {'number': 931, 'title': 'Only one', 'blockers': [], 'body': ticket_body(['`src/a.py`'])},
+            {'number': 931, 'title': 'One', 'blockers': [], 'body': ticket_body(['`src/a.py`'])},
+            {'number': 932, 'title': 'Two', 'blockers': [], 'body': ticket_body(['`src/b.py`'])},
         ]
-        tickets = [
-            {'number': 931, 'title': 'Only one', 'blockers': []},
-            {'number': 932, 'title': 'Missing draft', 'blockers': []},
+        real_tickets = [
+            {'number': 931, 'title': 'One', 'blockers': []},
+            {'number': 932, 'title': 'Two', 'blockers': [931]},
         ]
-        rev = make_revision(META['spec'], tickets)
-        meta = dict(META, tickets=tickets)
-        mismatch = run_request(meta, revision=rev, drafts=drafts, fleet='MISSING')
-        self.assertEqual(mismatch.returncode, 1)
-        self.assertEqual(mismatch.stdout, '')
+        rev = make_revision(META['spec'], real_tickets)
+        meta = dict(META, tickets=real_tickets)
 
-        corrupt = run_request(meta, revision=rev, drafts='{bad json', fleet='MISSING')
-        self.assertEqual(corrupt.returncode, 1)
-        self.assertEqual(corrupt.stdout, '')
-
-        bad_fleet = run_request(
-            dict(META, tickets=tickets[:1]),
-            revision=make_revision(META['spec'], tickets[:1]),
-            drafts=drafts,
-            fleet='Buildable floor: not-a-number\n',
-        )
-        self.assertEqual(bad_fleet.returncode, 1)
-        self.assertEqual(bad_fleet.stdout, '')
+        spoofed = run_request(meta, revision=rev, drafts=drafts, fleet='MISSING')
+        self.assertEqual(spoofed.returncode, 1)
+        self.assertEqual(spoofed.stdout, '')
 
         no_rev = run_request(META, revision=None, drafts=drafts)
         self.assertEqual(no_rev.returncode, 1)
         self.assertEqual(no_rev.stdout, '')
 
+        overflow = dict(META, summary=[f'Line {i}' for i in range(10)], tickets=real_tickets[:1])
+        too_full = run_request(overflow, revision=make_revision(META['spec'], real_tickets[:1]), drafts=drafts[:1], fleet='MISSING')
+        self.assertEqual(too_full.returncode, 1)
+        self.assertEqual(too_full.stdout, '')
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            existing = root / 'keep.txt'
+            existing.write_text('untouched\n', encoding='utf-8')
+            ok_tickets = [{'number': 931, 'title': 'One', 'blockers': []}]
+            ok_rev = make_revision(META['spec'], ok_tickets)
+            failed = run_request(
+                dict(META, tickets=ok_tickets), revision=ok_rev, drafts='{bad json', fleet='MISSING', workdir=root,
+            )
+            self.assertEqual(failed.returncode, 1)
+            self.assertEqual(failed.stdout, '')
+            self.assertEqual(existing.read_text(encoding='utf-8'), 'untouched\n')
+            retried = run_request(
+                dict(META, tickets=ok_tickets), revision=ok_rev, drafts=drafts[:1], fleet='MISSING', workdir=root,
+            )
+            self.assertEqual(retried.returncode, 0, retried.stderr)
+            self.assertEqual(existing.read_text(encoding='utf-8'), 'untouched\n')
+
+    @catches('catches: crashing or emitting stdout on empty/missing/bad CLI input, or omitting folder-per-feature guidance')
     def test_width_cli_boundaries_and_guidance_doc(self):
-        """catches: crashing or emitting stdout on empty/missing/bad CLI input, or omitting folder-per-feature guidance"""
         empty = run_width_cli([])
         self.assertNotEqual(empty.returncode, 0)
         self.assertEqual(empty.stdout, '')

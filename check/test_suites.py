@@ -333,6 +333,119 @@ class CheckShards(unittest.TestCase):
         self.assertEqual(cases, list(range(16)))
         self.assertGreaterEqual(len(pids), 2, f'expected subprocess sharding, saw pids={pids}')
 
+    def test_unit_runner_handles_set_order_load_tests_with_unique_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'check').mkdir()
+            target = root / 'skills/many/test_set_unique.py'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                "import os, unittest\n\n"
+                "class Base(unittest.TestCase):\n"
+                "    pass\n\n"
+                "def _make(name):\n"
+                "    def fn(self):\n"
+                "        with open('ran.log', 'a') as f:\n"
+                "            f.write(f'{os.getpid()} {name}\\n')\n"
+                "    return fn\n\n"
+                "for idx in range(48):\n"
+                "    setattr(Base, f'test_case_{idx:02d}', _make(f'case_{idx:02d}'))\n\n"
+                "def load_tests(loader, tests, pattern):\n"
+                "    names = {f'test_case_{idx:02d}' for idx in range(48)}\n"
+                "    return unittest.TestSuite([Base(name) for name in names])\n",
+                encoding='utf-8',
+            )
+            suites = {'many': [['python3', '-I', 'skills/many/test_set_unique.py']]}
+            saved = os.environ.get('CHECK_JOBS')
+            os.environ['CHECK_JOBS'] = '4'
+            try:
+                code, lines = self.check('--shard', 'many', root=root, suites=suites)
+            finally:
+                if saved is None:
+                    os.environ.pop('CHECK_JOBS', None)
+                else:
+                    os.environ['CHECK_JOBS'] = saved
+            entries = (root / 'ran.log').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(code, 0, lines)
+        pids = {line.split()[0] for line in entries}
+        names = [line.split()[1] for line in entries]
+        self.assertEqual(len(names), 48, f'expected 48 executions without duplicates or omissions, got {len(names)}')
+        self.assertEqual(sorted(names), [f'case_{idx:02d}' for idx in range(48)])
+        self.assertGreaterEqual(len(pids), 2, f'expected parallel subprocesses, saw pids={pids}')
+
+    def test_unit_runner_falls_back_to_serial_when_case_ids_are_not_unique(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'check').mkdir()
+            target = root / 'skills/many/test_param_dup_id.py'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                "import unittest\n\n"
+                "class ParamCase(unittest.TestCase):\n"
+                "    def __init__(self, methodName='test_param', param=''):\n"
+                "        super().__init__(methodName)\n"
+                "        self.param = param\n"
+                "    def test_param(self):\n"
+                "        with open('ran.log', 'a') as f:\n"
+                "            f.write(self.param + '\\n')\n\n"
+                "def load_tests(loader, tests, pattern):\n"
+                "    params = {f'p{idx:02d}' for idx in range(48)}\n"
+                "    return unittest.TestSuite([ParamCase('test_param', param=p) for p in params])\n",
+                encoding='utf-8',
+            )
+            suites = {'many': [['python3', '-I', 'skills/many/test_param_dup_id.py']]}
+            saved = os.environ.get('CHECK_JOBS')
+            os.environ['CHECK_JOBS'] = '4'
+            try:
+                code, lines = self.check('--shard', 'many', root=root, suites=suites)
+            finally:
+                if saved is None:
+                    os.environ.pop('CHECK_JOBS', None)
+                else:
+                    os.environ['CHECK_JOBS'] = saved
+            names = (root / 'ran.log').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(len(names), 48, f'expected 48 executions without duplicates or omissions, got {len(names)}')
+        self.assertEqual(sorted(names), [f'p{idx:02d}' for idx in range(48)])
+
+    def test_unit_runner_fails_closed_on_unstable_ids_and_early_worker_exit(self):
+        cases = {
+            'unstable_ids': (
+                "import os, unittest\n\n"
+                "class Unstable(unittest.TestCase):\n"
+                "    def id(self):\n"
+                "        return f'{super().id()}.{os.getpid()}'\n\n"
+                "for idx in range(16):\n"
+                "    setattr(Unstable, f'test_{idx:02d}', lambda self: None)\n"
+            ),
+            'early_exit': (
+                "import os, unittest\n\n"
+                "class Early(unittest.TestCase):\n"
+                "    def test_00(self):\n"
+                "        os._exit(0)\n\n"
+                "for idx in range(1, 16):\n"
+                "    setattr(Early, f'test_{idx:02d}', lambda self: None)\n"
+            ),
+        }
+        for kind, source in cases.items():
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'check').mkdir()
+                target = root / f'skills/many/test_{kind}.py'
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(source, encoding='utf-8')
+                suites = {'many': [['python3', '-I', f'skills/many/test_{kind}.py']]}
+                saved = os.environ.get('CHECK_JOBS')
+                os.environ['CHECK_JOBS'] = '4'
+                try:
+                    code, lines = self.check('--shard', 'many', root=root, suites=suites)
+                finally:
+                    if saved is None:
+                        os.environ.pop('CHECK_JOBS', None)
+                    else:
+                        os.environ['CHECK_JOBS'] = saved
+                self.assertNotEqual(code, 0, f'{kind} must fail closed instead of exiting 0: {lines}')
+
 
 FAKE_FLEET = '#!/bin/sh\nexit 0\n'
 
@@ -372,17 +485,10 @@ class SplitSuites(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout[-400:])
         self.assertIn("can't write " + str(folder), p.stdout)
 
-    def test_the_parts_of_launch_fleet_test_sh_run_every_case_once(self):
-        p = subprocess.run([sys.executable, '-I', str(HERE / 'run.py'), '--list'],
-                           capture_output=True, text=True)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        suite = ['sh', 'skills/launch-fleet/scripts/test.sh']
-        parts = [shard for shard in json.loads(p.stdout)
-                 if any(command['suite'] == suite for command in shard['commands'])]
-        self.assertTrue(parts and all(shard['name'].startswith('launch-fleet.') for shard in parts),
-                        f'launch-fleet test.sh is not split into parts: {[s["name"] for s in parts]}')
+    def verify_launch_fleet_partition(self, parts, test_sh, map_text, records, sample):
         shard_specs = {}
         maps = set()
+        suite = ['sh', 'skills/launch-fleet/scripts/test.sh']
         for shard in parts:
             self.assertEqual(shard['skill'], 'launch-fleet')
             self.assertEqual([command['suite'] for command in shard['commands']], [suite])
@@ -395,16 +501,14 @@ class SplitSuites(unittest.TestCase):
             maps.add(shard['env'].get('TEST_SHARD_MAP', ''))
         self.assertEqual(sorted(shard_specs), list(range(1, len(parts) + 1)))
         self.assertEqual(len(maps), 1, f'inconsistent TEST_SHARD_MAP across parts: {maps}')
-        test_sh = (HERE.parent / 'skills/launch-fleet/scripts/test.sh').read_text(encoding='utf-8')
         self.assertIn(
             'if [ "$1" -le "$SHARD_MAPPED" ]; then [ -e "$SHARED/mine/$1" ]; '
             'else [ $((($1 - 1) % SHARD_N + 1)) = "$SHARD_K" ]; fi',
             test_sh,
         )
         mapped = {}
-        map_path = next(iter(maps))
-        if map_path:
-            for line in (HERE.parent / map_path).read_text(encoding='utf-8').splitlines():
+        if map_text:
+            for line in map_text.splitlines():
                 if not line.strip():
                     continue
                 g_s, s_s = line.split()
@@ -413,21 +517,6 @@ class SplitSuites(unittest.TestCase):
                 self.assertTrue(1 <= s <= len(parts))
                 mapped[g] = s
         max_mapped = max(mapped, default=0)
-        sample = [parts[0], parts[-1]] if len(parts) > 1 else list(parts)
-        with tempfile.TemporaryDirectory() as tmp:
-            fake = Path(tmp, 'fleet.sh')
-            fake.write_text(FAKE_FLEET, encoding='utf-8')
-            def one(shard):
-                record = Path(tmp, shard['name'] + '.ran')
-                command = shard['commands'][0]
-                env = {**run.clean_env(), **shard['env'], 'FLEET_SH': str(fake),
-                       'TEST_SHARD_RAN': str(record), 'TEST_JOBS': '1'}
-                subprocess.run(command['argv'], cwd=HERE.parent / command['cwd'], env=env,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                self.assertTrue(record.is_file(), f'{shard["name"]} wrote no record')
-                return shard['name'], part_record(record)
-            with ThreadPoolExecutor(max_workers=len(sample)) as pool:
-                records = dict(pool.map(one, sample))
         totals = {(r['total'], r['groups']) for r in records.values()}
         self.assertEqual(len(totals), 1, totals)
         (total, groups), = totals
@@ -445,6 +534,81 @@ class SplitSuites(unittest.TestCase):
             self.assertEqual(records[shard['name']]['groups_ran'], assigned[k],
                              f'{shard["name"]} ran unexpected groups')
             self.assertGreater(records[shard['name']]['cases'], 0)
+
+    def test_partition_guard_rejects_mismatched_total_dropped_case_and_sample_drift(self):
+        suite = ['sh', 'skills/launch-fleet/scripts/test.sh']
+        parts = [shard for shard in run.shards(run.ROOT)
+                 if any(command['suite'] == suite for command in shard['commands'])]
+        test_sh = (HERE.parent / 'skills/launch-fleet/scripts/test.sh').read_text(encoding='utf-8')
+        map_path = parts[0]['env'].get('TEST_SHARD_MAP', '')
+        map_text = (HERE.parent / map_path).read_text(encoding='utf-8') if map_path else ''
+        mapped = {}
+        for line in map_text.splitlines():
+            if line.strip():
+                g_s, s_s = line.split()
+                mapped[int(g_s)] = int(s_s)
+        max_mapped = max(mapped, default=0)
+        total = int(re.search(r'^CASES=([0-9]+)\s*$', test_sh, re.M).group(1))
+        groups = 1037
+        assigned = {k: [] for k in range(1, len(parts) + 1)}
+        for g in range(1, groups + 1):
+            owner = mapped.get(g) if g <= max_mapped else ((g - 1) % len(parts)) + 1
+            assigned[owner].append(g)
+        sample = [parts[2], parts[3]]
+        base_records = {
+            parts[2]['name']: {'total': total, 'groups': groups, 'groups_ran': list(assigned[3]), 'cases': 79},
+            parts[3]['name']: {'total': total, 'groups': groups, 'groups_ran': list(assigned[4]), 'cases': 75},
+        }
+        with self.subTest('inflated_CASES'):
+            bad_sh = re.sub(r'^CASES=[0-9]+$', 'CASES=9999', test_sh, count=1, flags=re.M)
+            bad_recs = {k: {**v, 'total': 9999} for k, v in base_records.items()}
+            with self.assertRaises(AssertionError):
+                self.verify_launch_fleet_partition(parts, bad_sh, map_text, bad_recs, sample)
+        with self.subTest('dropped_case_with_unchanged_CASES'):
+            bad_sh = re.sub(r"^expect 'nightly: no run is quiet'[^\n]*\n", '', test_sh, count=1, flags=re.M)
+            self.assertNotEqual(bad_sh, test_sh)
+            with self.assertRaises(AssertionError):
+                self.verify_launch_fleet_partition(parts, bad_sh, map_text, base_records, sample)
+        with self.subTest('sampled_shard_case_count_drift'):
+            bad_recs = {
+                parts[2]['name']: {**base_records[parts[2]['name']], 'cases': 78},
+                parts[3]['name']: dict(base_records[parts[3]['name']]),
+            }
+            with self.assertRaises(AssertionError):
+                self.verify_launch_fleet_partition(parts, test_sh, map_text, bad_recs, sample)
+        with self.subTest('extra_group_in_unsampled_shard'):
+            bad_recs = {k: {**v, 'groups': groups + 1} for k, v in base_records.items()}
+            with self.assertRaises(AssertionError):
+                self.verify_launch_fleet_partition(parts, test_sh, map_text, bad_recs, sample)
+
+    def test_the_parts_of_launch_fleet_test_sh_run_every_case_once(self):
+        p = subprocess.run([sys.executable, '-I', str(HERE / 'run.py'), '--list'],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        suite = ['sh', 'skills/launch-fleet/scripts/test.sh']
+        parts = [shard for shard in json.loads(p.stdout)
+                 if any(command['suite'] == suite for command in shard['commands'])]
+        self.assertTrue(parts and all(shard['name'].startswith('launch-fleet.') for shard in parts),
+                        f'launch-fleet test.sh is not split into parts: {[s["name"] for s in parts]}')
+        test_sh = (HERE.parent / 'skills/launch-fleet/scripts/test.sh').read_text(encoding='utf-8')
+        map_path = parts[0]['env'].get('TEST_SHARD_MAP', '')
+        map_text = (HERE.parent / map_path).read_text(encoding='utf-8') if map_path else ''
+        sample = [parts[0], parts[-1]] if len(parts) > 1 else list(parts)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp, 'fleet.sh')
+            fake.write_text(FAKE_FLEET, encoding='utf-8')
+            def one(shard):
+                record = Path(tmp, shard['name'] + '.ran')
+                command = shard['commands'][0]
+                env = {**run.clean_env(), **shard['env'], 'FLEET_SH': str(fake),
+                       'TEST_SHARD_RAN': str(record), 'TEST_JOBS': '1'}
+                subprocess.run(command['argv'], cwd=HERE.parent / command['cwd'], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.assertTrue(record.is_file(), f'{shard["name"]} wrote no record')
+                return shard['name'], part_record(record)
+            with ThreadPoolExecutor(max_workers=len(sample)) as pool:
+                records = dict(pool.map(one, sample))
+        self.verify_launch_fleet_partition(parts, test_sh, map_text, records, sample)
 
 
 if __name__ == '__main__':

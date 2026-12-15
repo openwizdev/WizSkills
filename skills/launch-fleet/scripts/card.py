@@ -88,7 +88,7 @@ def line(build, repo, spec, driver, builder, reviewer):
 
 
 def closing(build, started, reviewed, merged):
-    return 'OpenWiz %s ran this session: %d started, %d reviewed, %d merged. See %s' % (
+    return 'OpenWiz %s ran this session: %d started, %d review starts, %d merged. See %s' % (
         word(build, VERSION), started, reviewed, merged, APP)
 
 

@@ -684,7 +684,7 @@ def unittest_file(path):
 # then executes the collection. A successful empty collection is still a failure.
 UNIT_RUNNER = r"""
 from concurrent.futures import ThreadPoolExecutor
-import importlib.util, os, pathlib, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, pathlib, subprocess, sys, tempfile, unittest
 folder, pattern = sys.argv[1:]
 loader = unittest.TestLoader()
 if pattern == 'test*.py':
@@ -713,15 +713,31 @@ for path in sorted(empty):
     print('suite collection: zero tests: ' + path.as_posix(), flush=True)
 if empty:
     sys.exit(1)
+def unique_case_ids(items):
+    ids = []
+    for item in items:
+        if not isinstance(item, unittest.TestCase) or type(item).__module__.startswith('unittest.loader'):
+            return None
+        try:
+            cid = item.id()
+        except Exception:
+            return None
+        if not isinstance(cid, str) or not cid:
+            return None
+        ids.append(cid)
+    return ids if len(set(ids)) == len(ids) else None
 raw_jobs = os.environ.get('WIZSKILLS_UNIT_JOBS', '1').strip()
 jobs = int(raw_jobs) if raw_jobs.isdigit() and int(raw_jobs) > 0 else 1
-if jobs > 1 and len(cases) >= max(jobs * 4, 12):
-    n = min(jobs, len(cases))
+case_ids = unique_case_ids(cases) if jobs > 1 and len(cases) >= max(jobs * 4, 12) else None
+if case_ids is not None:
+    n = min(jobs, len(case_ids))
+    slots = [[cid for i, cid in enumerate(case_ids) if i % n == slot] for slot in range(n)]
     worker = (
-        "import importlib.util, os, pathlib, sys, unittest\n"
+        "import importlib.util, json, os, pathlib, sys, unittest\n"
         "folder, pattern = sys.argv[1:]\n"
-        "idx_s, total_s = os.environ['WIZSKILLS_UNIT_SHARD'].split('/')\n"
-        "slot, total = int(idx_s), int(total_s)\n"
+        "spec_data = json.loads(pathlib.Path(os.environ['WIZSKILLS_UNIT_SHARD']).read_text(encoding='utf-8'))\n"
+        "assigned = spec_data['assigned']\n"
+        "done_path = pathlib.Path(spec_data['done'])\n"
         "loader = unittest.TestLoader()\n"
         "if pattern == 'test*.py':\n"
         "    suite = loader.discover(folder, pattern=pattern)\n"
@@ -738,25 +754,83 @@ if jobs > 1 and len(cases) >= max(jobs * 4, 12):
         "    else:\n"
         "        items.append(x)\n"
         "walk(suite)\n"
-        "mine = [c for i, c in enumerate(items) if i % total == slot]\n"
-        "result = unittest.TextTestRunner().run(unittest.TestSuite(mine))\n"
+        "by_id = {}\n"
+        "for item in items:\n"
+        "    if not isinstance(item, unittest.TestCase):\n"
+        "        continue\n"
+        "    cid = item.id()\n"
+        "    if not isinstance(cid, str) or not cid or cid in by_id:\n"
+        "        sys.stderr.write(f'suite sharding: non-unique worker case id: {cid!r}\\n')\n"
+        "        sys.exit(1)\n"
+        "    by_id[cid] = item\n"
+        "missing = [cid for cid in assigned if cid not in by_id]\n"
+        "if missing:\n"
+        "    sys.stderr.write(f'suite sharding: missing assigned cases: {missing[:5]}\\n')\n"
+        "    sys.exit(1)\n"
+        "executed = []\n"
+        "class RecordingResult(unittest.TextTestResult):\n"
+        "    def _mark(self, test):\n"
+        "        if isinstance(test, unittest.TestCase):\n"
+        "            executed.append(test.id())\n"
+        "    def addSuccess(self, test):\n"
+        "        super().addSuccess(test); self._mark(test)\n"
+        "    def addError(self, test, err):\n"
+        "        super().addError(test, err); self._mark(test)\n"
+        "    def addFailure(self, test, err):\n"
+        "        super().addFailure(test, err); self._mark(test)\n"
+        "    def addSkip(self, test, reason):\n"
+        "        super().addSkip(test, reason); self._mark(test)\n"
+        "    def addExpectedFailure(self, test, err):\n"
+        "        super().addExpectedFailure(test, err); self._mark(test)\n"
+        "    def addUnexpectedSuccess(self, test):\n"
+        "        super().addUnexpectedSuccess(test); self._mark(test)\n"
+        "mine = [by_id[cid] for cid in assigned]\n"
+        "result = unittest.TextTestRunner(resultclass=RecordingResult).run(unittest.TestSuite(mine))\n"
+        "tmp_done = done_path.with_suffix('.tmp')\n"
+        "tmp_done.write_text(json.dumps(executed), encoding='utf-8')\n"
+        "os.replace(tmp_done, done_path)\n"
         "sys.exit(0 if result.wasSuccessful() else 1)\n"
     )
     with tempfile.TemporaryDirectory() as tmp:
         script = pathlib.Path(tmp) / 'unit_worker.py'
         script.write_text(worker, encoding='utf-8')
+        done_paths = []
+        spec_paths = []
+        for slot in range(n):
+            done_p = pathlib.Path(tmp) / f'done_{slot}.json'
+            spec_p = pathlib.Path(tmp) / f'spec_{slot}.json'
+            spec_p.write_text(json.dumps({'assigned': slots[slot], 'done': str(done_p)}), encoding='utf-8')
+            done_paths.append(done_p)
+            spec_paths.append(spec_p)
         def run_slot(slot):
-            env = {**os.environ, 'WIZSKILLS_UNIT_SHARD': f'{slot}/{n}', 'WIZSKILLS_UNIT_JOBS': '1'}
+            env = {**os.environ, 'WIZSKILLS_UNIT_SHARD': str(spec_paths[slot]), 'WIZSKILLS_UNIT_JOBS': '1'}
             p = subprocess.run([sys.executable, '-I', str(script), folder, pattern],
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             return p.returncode, p.stdout
         with ThreadPoolExecutor(max_workers=n) as pool:
             outcomes = list(pool.map(run_slot, range(n)))
+        inventory_ok = True
+        all_executed = []
+        for slot, done_p in enumerate(done_paths):
+            try:
+                ran = json.loads(done_p.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                inventory_ok = False
+                continue
+            if (not isinstance(ran, list) or not all(isinstance(x, str) for x in ran)
+                    or len(ran) != len(slots[slot]) or set(ran) != set(slots[slot])):
+                inventory_ok = False
+                continue
+            all_executed.extend(ran)
+        if inventory_ok and (len(all_executed) != len(case_ids) or set(all_executed) != set(case_ids)):
+            inventory_ok = False
     for _, output in outcomes:
         if output:
             sys.stderr.write(output)
+    if not inventory_ok:
+        sys.stderr.write('suite sharding: worker execution did not match collected inventory\n')
     sys.stderr.flush()
-    sys.exit(0 if all(code == 0 for code, _ in outcomes) else 1)
+    sys.exit(0 if inventory_ok and all(code == 0 for code, _ in outcomes) else 1)
 result = unittest.TextTestRunner().run(suite)
 sys.exit(0 if result.wasSuccessful() else 1)
 """

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -331,7 +332,7 @@ class CheckShards(unittest.TestCase):
         pids = {line.split()[0] for line in entries}
         cases = sorted(int(line.split()[1]) for line in entries)
         self.assertEqual(cases, list(range(16)))
-        self.assertGreaterEqual(len(pids), 2, f'expected subprocess sharding, saw pids={pids}')
+        self.assertEqual(len(pids), 4, f'expected 4 worker subprocesses, saw pids={pids}')
 
     def test_unit_runner_handles_set_order_load_tests_with_unique_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -371,7 +372,7 @@ class CheckShards(unittest.TestCase):
         names = [line.split()[1] for line in entries]
         self.assertEqual(len(names), 48, f'expected 48 executions without duplicates or omissions, got {len(names)}')
         self.assertEqual(sorted(names), [f'case_{idx:02d}' for idx in range(48)])
-        self.assertGreaterEqual(len(pids), 2, f'expected parallel subprocesses, saw pids={pids}')
+        self.assertEqual(len(pids), 4, f'expected 4 parallel subprocesses, saw pids={pids}')
 
     def test_unit_runner_falls_back_to_serial_when_case_ids_are_not_unique(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -461,6 +462,125 @@ def part_record(path):
     return record
 
 
+def app_identity_fixture_count(root):
+    check_json = json.loads((root / 'skills/launch-fleet/scripts/fixtures/check.json').read_text(encoding='utf-8'))
+    fleet_md = check_json['files']['docs/agents/fleet.md'].replace('| App | Synthetic, for the factory |\n', '', 1)
+    with tempfile.TemporaryDirectory() as tmp:
+        base_md = Path(tmp, 'base.md')
+        base_md.write_text(fleet_md, encoding='utf-8')
+        fix_dir = Path(tmp, 'fixtures')
+        fix_dir.mkdir()
+        p = subprocess.run(
+            [sys.executable, '-I', str(root / 'skills/setup/scripts/test_settings.py'),
+             'fixtures', str(base_md), str(fix_dir)],
+            capture_output=True, text=True, check=True,
+        )
+        return len([ln for ln in p.stdout.splitlines() if ln.strip()])
+
+
+def count_test_sh_groups(test_sh, app_identity_count):
+    declared_m = re.search(r'^CASES=([0-9]+)\s*$', test_sh, re.M)
+    if not declared_m:
+        raise AssertionError('CASES declaration missing from test.sh')
+    declared_cases = int(declared_m.group(1))
+    raw_lines = test_sh.splitlines()
+    lines = []
+    in_hd = None
+    buf = ''
+    for raw in raw_lines:
+        if in_hd is not None:
+            lines.append(raw)
+            if raw.strip() == in_hd:
+                in_hd = None
+            continue
+        if buf:
+            raw = buf + raw.lstrip()
+            buf = ''
+        if raw.endswith('\\') and not raw.lstrip().startswith('#'):
+            buf = raw[:-1]
+            continue
+        lines.append(raw)
+        if not raw.lstrip().startswith('#'):
+            hm = re.search(r'<<-?\s*[\'"]?([A-Za-z0-9_]+)[\'"]?', raw)
+            if hm:
+                in_hd = hm.group(1)
+    if buf:
+        lines.append(buf)
+    body_start = next((idx for idx, line in enumerate(lines) if line.strip() == 'case ${TEST_ONLY:-} in'), None)
+    footer_idx = next((idx for idx in range(body_start or 0, len(lines))
+                       if lines[idx].strip() == '### Every case ran, and every call was a read'), None)
+    if body_start is None or footer_idx is None:
+        raise AssertionError('test.sh body markers missing')
+    group_helpers = {'expect', 'storm_case', 'cache_case', 'parallel_case', 'gi1_case', 'gi1_tools_case'}
+    same_group_helpers = {'again', 'same', 'skill_has', 'skill_lacks'}
+    group_cases = []
+    in_heredoc = None
+    in_func_def = False
+    func_brace_depth = 0
+    for_stack = []
+    for i in range(body_start, footer_idx):
+        line = lines[i]
+        if in_heredoc is not None:
+            if line.strip() == in_heredoc:
+                in_heredoc = None
+            continue
+        stripped = line.strip()
+        next_heredoc = None
+        if not stripped.startswith('#'):
+            hm = re.search(r'<<-?\s*[\'"]?([A-Za-z0-9_]+)[\'"]?', line)
+            if hm:
+                next_heredoc = hm.group(1)
+        if not in_func_def and re.match(r'^[A-Za-z_][A-Za-z0-9_]*\(\)\s*\{', stripped):
+            if '}' not in stripped.split('{', 1)[1]:
+                in_func_def = True
+                func_brace_depth = stripped.count('{') - stripped.count('}')
+            in_heredoc = next_heredoc
+            continue
+        if in_func_def:
+            func_brace_depth += stripped.count('{') - stripped.count('}')
+            if func_brace_depth <= 0:
+                in_func_def = False
+            in_heredoc = next_heredoc
+            continue
+        if not stripped or stripped.startswith('#'):
+            continue
+        if stripped.startswith('for ') and ' in ' in stripped and re.search(r';\s*do\s*$', stripped):
+            words_part = re.sub(r';\s*do\s*$', '', stripped.split(' in ', 1)[1])
+            for_stack.append((len(shlex.split(words_part)), len(group_cases)))
+            in_heredoc = next_heredoc
+            continue
+        if stripped == 'done' and for_stack:
+            n_iter, start_idx = for_stack.pop()
+            loop_groups = group_cases[start_idx:]
+            for _ in range(n_iter - 1):
+                group_cases.extend(loop_groups)
+            continue
+        cmd_line = re.sub(r'^(?:[A-Za-z_][A-Za-z0-9_]*=(?:\'[^\']*\'|"(?:\\.|[^"])*"|\S+)\s+)+', '', stripped)
+        cmd_m = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\b', cmd_line)
+        cmd = cmd_m.group(1) if cmd_m else None
+        if cmd in group_helpers:
+            group_cases.append(1)
+        elif cmd in same_group_helpers:
+            if not group_cases:
+                raise AssertionError(f'line {i + 1}: {cmd} without preceding group')
+            group_cases[-1] += 1
+        elif re.search(r'(?:^|\s|!)take(?:\s+heavy)?\b', stripped) and not stripped.startswith('echo '):
+            group_cases.append(0)
+        elif (inc_m := re.search(r'cases=\$\(\(cases\s*\+\s*(\d+)\)\)', stripped)) is not None:
+            if 'bad ' not in stripped:
+                inc = int(inc_m.group(1))
+                if 'step=world' in stripped and i > 0 and 'while read -r number state title' in lines[i - 1]:
+                    group_cases[-1] += app_identity_count * inc
+                else:
+                    group_cases[-1] += inc
+        elif cmd == 'loop_case':
+            group_cases[-1] += 1
+        in_heredoc = next_heredoc
+    if for_stack:
+        raise AssertionError('unclosed for loop in test.sh')
+    return declared_cases, group_cases
+
+
 class SplitSuites(unittest.TestCase):
     def test_an_extra_dotted_shard_fails_the_exactly_once_guard(self):
         shards = run.shards(run.ROOT)
@@ -485,7 +605,7 @@ class SplitSuites(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout[-400:])
         self.assertIn("can't write " + str(folder), p.stdout)
 
-    def verify_launch_fleet_partition(self, parts, test_sh, map_text, records, sample):
+    def verify_launch_fleet_partition(self, parts, test_sh, map_text, records, sample, app_identity_count=None):
         shard_specs = {}
         maps = set()
         suite = ['sh', 'skills/launch-fleet/scripts/test.sh']
@@ -522,6 +642,13 @@ class SplitSuites(unittest.TestCase):
         (total, groups), = totals
         self.assertGreater(total, 0)
         self.assertGreater(groups, 0)
+        if app_identity_count is None:
+            app_identity_count = app_identity_fixture_count(HERE.parent)
+        declared_cases, group_cases = count_test_sh_groups(test_sh, app_identity_count)
+        self.assertEqual(declared_cases, total)
+        self.assertEqual(len(group_cases), groups, 'parsed group count must match live test.sh groups')
+        self.assertTrue(all(count > 0 for count in group_cases), 'every group must count at least one case')
+        self.assertEqual(sum(group_cases), total, "the parts' cases add up to the whole suite's")
         assigned = {k: [] for k in range(1, len(parts) + 1)}
         for g in range(1, groups + 1):
             owner = mapped.get(g) if g <= max_mapped else ((g - 1) % len(parts)) + 1
@@ -529,11 +656,18 @@ class SplitSuites(unittest.TestCase):
             assigned[owner].append(g)
         self.assertEqual(sorted(g for gs in assigned.values() for g in gs), list(range(1, groups + 1)),
                          'every group of the whole suite maps to exactly one part')
+        self.assertEqual(
+            sum(sum(group_cases[g - 1] for g in gs) for gs in assigned.values()),
+            total,
+            "the assigned shards' cases add up to the whole suite's",
+        )
         for shard in sample:
             k = int(shard['env']['TEST_SHARD'].split('/')[0])
+            expected_cases = sum(group_cases[g - 1] for g in assigned[k])
             self.assertEqual(records[shard['name']]['groups_ran'], assigned[k],
                              f'{shard["name"]} ran unexpected groups')
-            self.assertGreater(records[shard['name']]['cases'], 0)
+            self.assertEqual(records[shard['name']]['cases'], expected_cases,
+                             f'{shard["name"]} case count did not match its assigned groups')
 
     def test_partition_guard_rejects_mismatched_total_dropped_case_and_sample_drift(self):
         suite = ['sh', 'skills/launch-fleet/scripts/test.sh']
@@ -593,7 +727,7 @@ class SplitSuites(unittest.TestCase):
         test_sh = (HERE.parent / 'skills/launch-fleet/scripts/test.sh').read_text(encoding='utf-8')
         map_path = parts[0]['env'].get('TEST_SHARD_MAP', '')
         map_text = (HERE.parent / map_path).read_text(encoding='utf-8') if map_path else ''
-        sample = [parts[0], parts[-1]] if len(parts) > 1 else list(parts)
+        sample = [parts[2], parts[3]] if len(parts) >= 4 else ([parts[0], parts[-1]] if len(parts) > 1 else list(parts))
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp, 'fleet.sh')
             fake.write_text(FAKE_FLEET, encoding='utf-8')
@@ -601,7 +735,7 @@ class SplitSuites(unittest.TestCase):
                 record = Path(tmp, shard['name'] + '.ran')
                 command = shard['commands'][0]
                 env = {**run.clean_env(), **shard['env'], 'FLEET_SH': str(fake),
-                       'TEST_SHARD_RAN': str(record), 'TEST_JOBS': '1'}
+                       'TEST_SHARD_RAN': str(record), 'TEST_JOBS': '2'}
                 subprocess.run(command['argv'], cwd=HERE.parent / command['cwd'], env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.assertTrue(record.is_file(), f'{shard["name"]} wrote no record')

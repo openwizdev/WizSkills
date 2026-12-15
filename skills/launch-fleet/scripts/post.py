@@ -345,9 +345,9 @@ def thread(repo, number):
     return [c for p in pages for c in p]
 
 
-def comment(repo, number, body):
+def comment(repo, number, body, authors_repo=None):
     check(body)
-    auth = authors(repo)
+    auth = authors(authors_repo or repo)
     before = thread(repo, number)
     if before is None:
         raise Stop(f'unknown: #{number} could not be read before writing; nothing was written')
@@ -368,9 +368,9 @@ def comment(repo, number, body):
     return f"posted {found[0]['id']}"
 
 
-def edit(repo, comment_id, body):
+def edit(repo, comment_id, body, authors_repo=None):
     check(body)
-    auth = authors(repo)
+    auth = authors(authors_repo or repo)
     path = f'repos/{repo}/issues/comments/{comment_id}'
     current = read_json('api', path)
     if not isinstance(current, dict):

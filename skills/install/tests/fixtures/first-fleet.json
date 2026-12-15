@@ -120,18 +120,107 @@
     },
     {
       "step": "connect",
-      "setup": "personal_login",
-      "agent": "Setup is next, for synthetic-owner/synthetic-sheep: sign in to GitHub in your browser, then create your own OpenWiz App or skip it, prepare the project with your harness, model and effort, and make its private brain. Each effect is shown first."
+      "agent": "I’ll find or open the project’s setup issue so the helpers can report there. Go ahead?",
+      "gate": "service_issue"
     },
     {
       "step": "connect",
-      "user": "Skip the App; act as me. Codex, syn-codex-model-01, high.",
+      "user": "Yes.",
+      "permits": [
+        "service_issue"
+      ]
+    },
+    {
+      "step": "connect",
+      "agent": "The setup issue is ready. It’s in the project’s Issues list."
+    },
+    {
+      "step": "connect",
+      "agent": "I recommend codex for this small first build. Use it for the AI app?"
+    },
+    {
+      "step": "connect",
+      "user": "Yes.",
       "answers": {
-        "app_choice": "skip",
-        "harness": "codex",
-        "model": "syn-codex-model-01",
+        "harness": "codex"
+      }
+    },
+    {
+      "step": "connect",
+      "agent": "I recommend syn-codex-model-01 for this small first build. Use it for the model?"
+    },
+    {
+      "step": "connect",
+      "user": "Yes.",
+      "answers": {
+        "model": "syn-codex-model-01"
+      }
+    },
+    {
+      "step": "connect",
+      "agent": "I recommend high for this small first build. Use it for how much time it spends thinking?"
+    },
+    {
+      "step": "connect",
+      "user": "Yes.",
+      "answers": {
         "effort": "high"
       }
+    },
+    {
+      "step": "connect",
+      "agent": "I’ll save these choices so the helpers know which project and models to use. Go ahead?",
+      "gate": "prepare"
+    },
+    {
+      "step": "connect",
+      "user": "Yes.",
+      "permits": [
+        "prepare"
+      ]
+    },
+    {
+      "step": "connect",
+      "agent": "I checked that the project and models match your choices."
+    },
+    {
+      "step": "connect",
+      "agent": "I recommend using the GitHub login you already have for this first build. Use it?",
+      "gate": "identity"
+    },
+    {
+      "step": "connect",
+      "user": "Yes.",
+      "permits": [
+        "identity"
+      ],
+      "answers": {
+        "app_choice": "skip"
+      }
+    },
+    {
+      "step": "connect",
+      "agent": "I checked that setup is using your GitHub login."
+    },
+    {
+      "step": "connect",
+      "agent": "I’ll set up the project’s notes for the helpers so they can follow its rules. Go ahead?",
+      "gate": "setup"
+    },
+    {
+      "step": "connect",
+      "user": "Yes.",
+      "permits": [
+        "setup"
+      ]
+    },
+    {
+      "step": "connect",
+      "agent": "The notes are set up. I’ll check that the project is ready."
+    },
+    {
+      "step": "connect",
+      "setup": "personal_login"
     },
     {
       "step": "connect",
@@ -147,11 +236,27 @@
     },
     {
       "step": "grill",
-      "agent": "Q1: Smallest fun version: one field, three sheep, arrow keys move the dog (recommended), or levels too? Q2: Scoring by time to pen all sheep (recommended) or by moves? Q3: A title screen with the best time (recommended), or none?"
+      "agent": "Smallest fun version: one field, three sheep, arrow keys move the dog (recommended), or levels too?"
     },
     {
       "step": "grill",
-      "user": "One field, time scoring, yes to the title screen."
+      "user": "Your recommendation."
+    },
+    {
+      "step": "grill",
+      "agent": "Scoring by time to pen all sheep (recommended) or by moves?"
+    },
+    {
+      "step": "grill",
+      "user": "Your recommendation."
+    },
+    {
+      "step": "grill",
+      "agent": "A title screen with the best time (recommended), or none?"
+    },
+    {
+      "step": "grill",
+      "user": "Your recommendation."
     },
     {
       "step": "grill",
@@ -184,6 +289,18 @@
         "setting"
       ],
       "exit": 0
+    },
+    {
+      "step": "plan",
+      "agent": "I’ll write the plan and check that the tasks can run together. Go ahead, change it, or ask me a question?",
+      "gate": "write_plan"
+    },
+    {
+      "step": "plan",
+      "user": "Go ahead.",
+      "permits": [
+        "write_plan"
+      ]
     },
     {
       "step": "plan",
@@ -289,7 +406,7 @@
     },
     {
       "step": "launch",
-      "agent": "The plan passed its checks, so the helpers started: 3 AI helpers, each building one small task. Watch them work at openwiz.dev/app; there's nothing for you to do until the first piece is added to your project."
+      "agent": "The plan passed its checks, so the helpers started: 3 AI helpers, each building one small task. You can watch at openwiz.dev/app. I’ll share progress here and tell you if they need a decision."
     },
     {
       "step": "watch",

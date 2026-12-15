@@ -113,10 +113,9 @@ class CrossSkillReads(unittest.TestCase):
             root = tree(tmp, files)
             if reader is None:
                 expected = [*ALWAYS, 'beta']
-            elif reader == 'check':
-                expected = [*ALWAYS, 'beta', 'check']
             else:
-                expected = EVERY
+                want = {'beta', reader}
+                expected = [s['name'] for s in SHARDS if s['name'] in ALWAYS or s['skill'] in want]
             self.assertEqual(picked(root, [changed]), expected)
 
     def test_each_form_of_path_to_another_skill_is_found(self):
@@ -152,12 +151,12 @@ class CrossSkillReads(unittest.TestCase):
             with self.subTest(form=form):
                 self.assertReads({'skills/alpha/test/test_a.py': text}, changed='skills/beta/x.py')
 
-    def test_a_skill_another_skills_suites_read_runs_every_shard(self):
+    def test_a_skill_another_skills_suites_read_runs_transitive_readers_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = tree(tmp, {'skills/alpha/test/test_a.py': "RUN = ROOT / 'skills/gamma/run.sh'\n",
                               'skills/gamma/run.sh': 'cat "$(dirname "$0")/../beta/x"\n'})
-            self.assertEqual(picked(root, ['skills/beta/x.py']), EVERY)
-            self.assertEqual(picked(root, ['skills/gamma/x.py']), EVERY)
+            self.assertEqual(picked(root, ['skills/beta/x.py']), [*ALWAYS, 'alpha', 'beta', 'gamma'])
+            self.assertEqual(picked(root, ['skills/gamma/x.py']), [*ALWAYS, 'alpha', 'gamma'])
             self.assertEqual(picked(root, ['skills/alpha/x.py']), [*ALWAYS, 'alpha'])
 
     def test_a_skill_joined_by_name_from_a_list_is_found(self):
@@ -362,9 +361,12 @@ class TheWorkflow(unittest.TestCase):
             outputs = list_step_outputs(workflow, 'pull_request', one_skill_pull_request(tmp, **change))
         return [row['shard'] for row in json.loads(outputs['shards'])], json.loads(outputs['skipped']), listed
 
-    def test_a_skill_another_skills_suite_reads_keeps_every_shard(self):
+    def test_a_skill_another_skills_suite_reads_keeps_only_owning_and_reading_shards(self):
         kept, skipped, listed = self.pull_request(change=('skills/hill-climb/SKILL.md',))
-        self.assertEqual((kept, skipped), (listed, []))
+        self.assertEqual(kept, ['rules', 'standalone', 'hill-climb', 'image', 'check'])
+        self.assertIn('launch-fleet.1', skipped)
+        self.assertIn('to-spec', skipped)
+        self.assertEqual(sorted(kept + skipped), sorted(listed))
 
     def test_only_a_new_changeset_note_keeps_the_pull_request_narrow(self):
         kept, _, _ = self.pull_request(change=('skills/where-are-we/SKILL.md', '.changeset/where-are-we-x.md'))

@@ -646,13 +646,6 @@ def redacted(refusals, literals=()):
     return [dict(record, file=privacy.redact(record['file'], literals)) for record in refusals]
 
 
-def by_skill(refusals):
-    result = {}
-    for record in refusals:
-        result.setdefault(record['file'].split('/')[1], []).append(record)
-    return result
-
-
 DESCRIPTION = 'WizSkills standalone check (openwiz.wizskills.v1, WZ2 #2630).'
 
 

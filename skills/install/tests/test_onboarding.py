@@ -236,6 +236,77 @@ def until(step):
 
 class Conversation(unittest.TestCase):
 
+    def test_the_first_reply_explains_where_work_and_logins_stay(self):
+        skill = (SKILL_DIR / 'SKILL.md').read_text()
+        start = skill.split('## Where your agents run\n', 1)[1]
+        self.assertRegex(start.split('For a new install', 1)[0], r'opening.*before offering a host')
+        opening = ' '.join(teach_lines()['Up front'])
+        with self.subTest('opening'):
+            self.assertTrue(opening.startswith("OpenWiz isn't another app"))
+            for fact in ('open-source', 'your computer', 'logins', 'your own GitHub', 'no OpenWiz server'):
+                self.assertIn(fact, opening)
+        up_front = TEACH.split('## Up front\n', 1)[1].split('\n## ', 1)[0]
+        with self.subTest('picture'):
+            self.assertRegex(up_front, r'(?i)you → your AI tools → your project.*conductor')
+
+    def test_the_comparison_is_for_under_the_hood_and_results_first_uses_plain_words(self):
+        pacing = TEACH.split('## One step at a time\n', 1)[1].split('\n## ', 1)[0]
+        with self.subTest('optional comparison'):
+            self.assertRegex(pacing, r'(?m)^For under-the-hood, .*show \*\*Under the hood\*\*')
+            self.assertIn('## Under the hood\n', TEACH)
+            table = TEACH.split('## Under the hood\n', 1)[1].split('\n## ', 1)[0]
+            rows = [tuple(cell.strip() for cell in line.split('|')[1:-1])
+                    for line in table.splitlines() if line.startswith('|')]
+            self.assertEqual(rows[0], ('', 'Agent platforms', 'OpenWiz'))
+            self.assertEqual([row[0] for row in rows[2:]],
+                             ['Where it runs', 'Your logins', 'Your work', 'Server', 'Who owns it'])
+            self.assertIn('Apache-2.0', rows[-1][2])
+        with self.subTest('default vocabulary'):
+            self.assertRegex(pacing, r'(?m)^For results-first, .*Never use `kernel` or `ADE`')
+            for journey in ROAD['journeys']:
+                for turn in journey['turns']:
+                    self.assertNotRegex(turn.get('agent', ''), r'(?i)\b(kernel|ade)\b')
+
+    def test_terms_are_taught_at_the_choices_where_they_matter(self):
+        skill = (SKILL_DIR / 'SKILL.md').read_text()
+        plain = TEACH.split('## Plain words\n', 1)[1].split('\n## ', 1)[0]
+        for term in ('orchestrator', 'config', 'issue', 'branch', 'CI', 'commit'):
+            with self.subTest(term=term):
+                self.assertRegex(plain, rf'(?m)^  \| {term} \| [^|]+\|$')
+        connect = skill.split('### 3. Connect\n', 1)[1].split('\n### ', 1)[0]
+        with self.subTest('project settings'):
+            self.assertIn('**Project settings**', connect)
+            self.assertRegex(TEACH, r'(?m)^Show .*agents.*in use')
+        grill = skill.split('### 4. Grill\n', 1)[1].split('\n### ', 1)[0]
+        with self.subTest('business vocabulary'):
+            self.assertIn('**Your business**', grill)
+            self.assertRegex(teach_lines().get('Your business', [''])[0], r'(?i)your business.*\(ontologies\).*\?')
+        watch = skill.split('### 9. Watch\n', 1)[1].split('\n## ', 1)[0]
+        with self.subTest('second tool on a cloud host'):
+            self.assertRegex(watch, r'(?m)^After the first verified merge, .*\*\*Another AI tool\*\*')
+            self.assertRegex(teach_lines().get('Another AI tool', [''])[0], r'(?i)one AI tool.*\(driver\)')
+
+    def test_a_restart_recovers_detail_before_asking_and_saves_it_on_entering_the_road(self):
+        skill = (SKILL_DIR / 'SKILL.md').read_text()
+        resume = skill.split('## Resume\n', 1)[1].split('\n## 1. ', 1)[0]
+        teach = skill.split('## 5. Teach\n', 1)[1].split('\n## 6. ', 1)[0]
+        road = skill.split('## 6. The onboarding road\n', 1)[1].split('\n### 1. ', 1)[0]
+        with self.subTest('continuation before state exists'):
+            self.assertIn('`with detail <results-first|under-the-hood>`', resume)
+            self.assertIn('recovered detail choice before asking', teach)
+        with self.subTest('saved choice and failed read'):
+            self.assertRegex(resume, r'`Detail:`[^\n]*takes precedence')
+            self.assertRegex(resume, r'read fails[^\n]*before (?:asking|saving)')
+        with self.subTest('handoff to first-fleet state'):
+            self.assertRegex(road, r'On entering this step[^\n]*save[^\n]*`first_fleet.py detail --level')
+
+    def test_cli_usage_documents_the_detail_query_and_setter(self):
+        result = subprocess.run([sys.executable, '-I', str(SKILL_DIR / 'scripts/first_fleet.py')],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('first_fleet.py detail --state FILE [--level LEVEL]',
+                      [line.strip() for line in result.stdout.splitlines()])
+
     def test_the_skill_says_each_moment_in_order_and_asks_no_plan_approval(self):
         text = (SKILL_DIR / 'SKILL.md').read_text()
         headings = ['Up front', 'Install done', 'Where agents run', 'The grill', 'The spec and its video',
@@ -246,6 +317,14 @@ class Conversation(unittest.TestCase):
         for words in ('ideas.md', 'teach.md', 'grill --confirmed', 'first-merge'):
             self.assertIn(words, text)
         self.assertNotRegex(text, r'(?i)exact-plan approval|approve the plan|demo repository \(recommended\)')
+
+    def test_setup_preferences_do_not_authorize_the_next_effect(self):
+        skill = (SKILL_DIR / 'SKILL.md').read_text()
+        connect = skill.split('### 3. Connect\n', 1)[1].split('\n### ', 1)[0]
+        self.assertNotRegex(connect, r"(?i)one yes accepts all|without asking again|on the block's yes")
+        self.assertIn('fresh yes for each effect', connect)
+        self.assertIn('Only the user', connect)
+        self.assertNotRegex(TEACH, r'(?i)helpers start planning and building')
 
     def test_the_owner_steers_through_the_orchestrator_never_by_video_comment(self):
         text = (SKILL_DIR / 'SKILL.md').read_text()
@@ -287,7 +366,7 @@ class Conversation(unittest.TestCase):
         plain = TEACH.split('\n## Plain words\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn("Stuck? I'll set it up with you, free 15 min: https://openwiz.dev/help/", plain)
 
-    def test_after_the_grills_yes_only_the_gates_and_the_mode_ask_until_the_closing_offer(self):
+    def test_the_idea_yes_is_separate_from_planning_and_launch(self):
         for journey in ROAD['journeys']:
             with self.subTest(journey['name']):
                 turns = journey['turns']
@@ -296,8 +375,12 @@ class Conversation(unittest.TestCase):
                 offer = next(i for i, t in enumerate(turns) if t.get('say') == 'offer')
                 asked = [t for t in turns[yes + 1:offer] if '?' in t.get('agent', '')]
                 local = journey['host'] == 'local'
-                self.assertEqual([t.get('gate') or t.get('asks') for t in asked],
-                                 ['permission_mode', 'write', 'start_fleet'] if local else ['start_fleet'])
+                self.assertEqual([t.get('gate') or t.get('asks') for t in asked if 'gate' in t or 'asks' in t],
+                                 ['permission_mode', 'write', 'write_plan', 'start_fleet'] if local
+                                 else ['write_plan', 'start_fleet'])
+                plan = next(i for i, t in enumerate(turns) if 'plan' in t)
+                self.assertEqual(turns[plan - 1].get('permits'), ['write_plan'])
+                self.assertEqual(turns[plan - 2].get('gate'), 'write_plan')
                 where = 'on this machine' if local else 'in Cloudroom'
                 self.assertTrue(asked[-1]['agent'].startswith('Start the fleet %s now? It can cost money: ' % where))
                 self.assertFalse([t for t in turns if re.search(r'(?i)\bapprove\b', t.get('agent', ''))])
@@ -310,6 +393,8 @@ class Conversation(unittest.TestCase):
         for journey in ROAD['journeys']:
             with self.subTest(journey['name']):
                 turns, granted = journey['turns'], set()
+                connects = [t['gate'] for t in turns if t['step'] == 'connect' and 'gate' in t]
+                self.assertEqual(connects, ['service_issue', 'prepare', 'identity', 'setup'])
                 for i, turn in enumerate(turns):
                     granted.update(turn.get('permits', []))
                     args = turn.get('tool', [])
@@ -372,6 +457,11 @@ class Replay(unittest.TestCase):
                     self.assertIn('#%d merged' % road.tickets[0]['number'], watched[-1].splitlines())
                 adapters = 'OPENWIZ_ADAPTERS=%s' % (road.dir / 'adapters')
                 self.assertNotIn(adapters, yes, 'the session gets the local driver itself; no loop to give it to')
+                update = next(t['agent'] for t in journey['turns'] if t.get('agent', '').startswith(
+                    'The helpers are working.'))
+                plan_link = update.rsplit(' ', 1)[1].removesuffix('.')
+                first_progress = next(r for args, r in road.calls if args[0] == 'progress')
+                self.assertIn('Plan: ' + plan_link, first_progress.stdout.splitlines())
                 merged = outputs[('first-merge', '--pr', '911')].splitlines()
                 for moment in ('merged', 'offer'):
                     said = next(t['agent'] for t in journey['turns'] if t.get('say') == moment)
@@ -1131,6 +1221,38 @@ class FirstMerge(unittest.TestCase):
         self.assertTrue(says(result.stdout.splitlines()[-2], 'merged'), result.stdout)
         self.assertTrue(says(result.stdout.splitlines()[-1], 'offer'), result.stdout)
 
+    def test_the_first_verified_merge_survives_a_failed_read_and_a_second_candidate(self):
+        road = Road(self, next(j for j in ROAD['journeys'] if j['name'] == 'fresh-project'))
+        road.replay_road(stop=lambda t: t.get('tool', [''])[0] == 'launch')
+        saved = road.saved()
+        saved['launch'] = {'spec': 900, 'state': 'started', 'tickets': [901, 902, 903]}
+        road.state.write_text(json.dumps(saved))
+        pulls = [{'number': n, 'url': 'https://github.com/%s/pull/%d' % (road.repo, n),
+                  'title': 'Add a task', 'state': 'MERGED', 'mergedAt': '2026-11-01T12:41:00Z',
+                  'closingIssuesReferences': [closing(road.repo, 901)]} for n in (911, 912)]
+        road.world['onboard_pulls'] = pulls
+        road.save_world()
+        self.assertEqual(road.helper(['first-merge', '--pr', '911']).returncode, 0)
+        before = road.state.read_bytes()
+        self.assertEqual(road.saved()['merge'], pulls[0]['url'])
+
+        road.world['onboard_pulls'] = pulls[1:]
+        road.save_world()
+        failed = road.helper(['first-merge', '--pr', '911'])
+        self.assertEqual(failed.returncode, 1, failed.stdout)
+        self.assertNotIn(teach_lines()['The closing offer'][0][:20], failed.stdout)
+        self.assertEqual(road.state.read_bytes(), before)
+        other = road.helper(['first-merge', '--pr', '912'])
+        self.assertEqual(other.returncode, 5, other.stdout)
+        self.assertEqual(road.state.read_bytes(), before)
+
+        road.world['onboard_pulls'] = pulls
+        road.save_world()
+        retried = road.helper(['first-merge', '--pr', '911'])
+        self.assertEqual(retried.returncode, 0, retried.stdout)
+        self.assertIn(pulls[0]['url'], retried.stdout)
+        self.assertEqual(road.state.read_bytes(), before)
+
 
 def step_block(heading, end, keep, listed=False):
     text = (SKILL_DIR / 'SKILL.md').read_text()
@@ -1259,7 +1381,8 @@ class ExpressFirstFleet(unittest.TestCase):
             self.assertRegex(start, r'\bfirst version is small enough to build quickly\b')
         with self.subTest('6.7 Plan'):
             plan = self.section(skill, '### 7. Plan')
-            self.assertRegex(plan, r"install's first fleet[^.]*straight to the launch with no video")
+            self.assertIn('Ask before writing the plan.', plan)
+            self.assertRegex(plan, r"install's first fleet[^.]*stop before launch with no video")
             self.assertRegex(plan, r'for this fleet only; a later spec[^.]*gets its video')
             self.assertRegex(plan, r'reset or change of this spec or plan[^.]*no video')
             self.assertNotIn('video link', plan)
@@ -1310,6 +1433,176 @@ class WatchPagesOffer(unittest.TestCase):
         self.assertLess(offer_at, readback_at)
         self.assertLess(readback_at, private_at)
         self.assertLess(private_at, closing_at)
+
+
+HEARTBEAT = SKILL_DIR.parent / 'launch-fleet/scripts/heartbeat.py'
+LOOP_MANAGER = r"""
+from pathlib import Path
+import sys
+
+name, *args = sys.argv[1:]
+home = Path.home()
+if name == 'systemctl':
+    sys.exit(0 if args == ['--user', 'show-environment'] and (home / 'systemd').exists() else 1)
+table = home / 'crontab'
+if args == ['-l']:
+    print(table.read_text(), end='')
+elif args == ['-'] and not (home / 'crontab-failure').exists():
+    table.write_text(sys.stdin.read())
+else:
+    sys.exit(2)
+"""
+UNRELATED_CRON = '15 3 * * * /bin/true\n'
+
+
+def wake_loop(cron, timezone='"UTC"', extra=''):
+    return ('---\nid: "fleet-wake"\nname: "Fleet wake-up"\n'
+            'trigger: {"cron": "%s", "timezone": %s}\nthread: "new"\nsecrets: []\npriority: 2\n%s---\n'
+            'Check this project\'s active fleet.\n' % (cron, timezone, extra))
+
+
+class UserOwnedLoops(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='user loops ')
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.checkout = self.home / 'checkout'
+        (self.checkout / 'loops').mkdir(parents=True)
+        self.loop = self.checkout / 'loops/fleet-wake.md'
+        bin_dir = self.home / 'bin'
+        bin_dir.mkdir()
+        for name in ('systemctl', 'crontab'):
+            (bin_dir / name).write_text('#!/bin/sh\nexec %s -I -c %s %s "$@"\n' % (
+                shlex.quote(sys.executable), shlex.quote(LOOP_MANAGER), name))
+            (bin_dir / name).chmod(0o700)
+        (self.home / 'crontab').write_text(UNRELATED_CRON)
+        self.env = {'HOME': str(self.home), 'PATH': '%s%s%s' % (bin_dir, os.pathsep, os.defpath), 'LC_ALL': 'C'}
+        self.platform = 'linux'
+
+    def heartbeat(self, action, *args, expected=0):
+        code = ('import runpy, sys; sys.platform = sys.argv[1]; sys.argv = sys.argv[2:]; '
+                'runpy.run_path(sys.argv[0], run_name="__main__")')
+        extra = ('codex', 'synthetic-model', *args) if action == 'install' else args
+        result = subprocess.run([sys.executable, '-I', '-c', code, self.platform, str(HEARTBEAT), action,
+                                 'synthetic-owner/synthetic-repo', '7', *extra],
+                                cwd=self.checkout, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return result.stdout
+
+    def state(self):
+        found = sorted((self.home / '.local/state/openwiz-heartbeat').glob('openwiz-heartbeat-*'))
+        return found[0] if found else None
+
+    def schedule(self):
+        lines = (self.home / 'crontab').read_text().splitlines()
+        self.assertEqual(lines[0], UNRELATED_CRON.strip())
+        return [line.split(' ', 5)[:5] for line in lines[1:]]
+
+    def test_fleet_starting_says_once_that_the_loops_are_theirs(self):
+        lines = teach_lines()['The fleet starting']
+        said = [line for line in lines if 'loops/fleet-wake.md' in line]
+        self.assertEqual(len(said), 1, lines)
+        self.assertRegex(said[0], r'(?i)\byours\b')
+        for words in ('how often', 'turn it off', 'add your own'):
+            self.assertIn(words, said[0])
+        self.assertNotRegex(said[0], r'<[^>]+>')
+        self.assertTrue(lines[:2] and all('loops/fleet-wake.md' not in line for line in lines[:2]))
+
+    def test_heartbeat_schedules_the_cadence_of_the_users_loop_file(self):
+        self.loop.write_text(wake_loop('*/15 * * * *'))
+        before = self.loop.read_bytes()
+        preview = self.heartbeat('install')
+        self.assertIn('every 15 minutes, from loops/fleet-wake.md', preview)
+        self.assertIsNone(self.state())
+        self.assertEqual(self.heartbeat('install', '--yes'), preview)
+        self.assertEqual(self.schedule(), [['*/15', '*', '*', '*', '*']])
+        self.assertEqual(json.loads((self.state() / 'config.json').read_text())['interval'], 15)
+        self.assertEqual(self.loop.read_bytes(), before)
+
+    def test_systemd_and_launchd_previews_use_the_loop_file_cadence(self):
+        self.loop.write_text(wake_loop('*/20 * * * *'))
+        (self.home / 'systemd').touch()
+        self.assertIn('OnCalendar=*:0/20\n', self.heartbeat('install'))
+        self.platform = 'darwin'
+        self.assertIn('<integer>1200</integer>', self.heartbeat('install'))
+
+    def test_no_loop_file_keeps_the_built_in_ten_minutes(self):
+        self.loop.parent.rmdir()
+        self.assertIn('every 10 minutes (the default: no loops/fleet-wake.md)', self.heartbeat('install', '--yes'))
+        self.assertEqual(self.schedule(), [['*/10', '*', '*', '*', '*']])
+
+    def test_a_loop_file_it_cannot_follow_installs_nothing(self):
+        cases = {
+            'daily': wake_loop('0 8 * * *'),
+            'zero step': wake_loop('*/0 * * * *'),
+            'step past the hour': wake_loop('*/60 * * * *'),
+            'duplicate key': wake_loop('*/5 * * * *", "cron": "*/30 * * * *'),
+            'second trigger line': wake_loop('*/5 * * * *', extra='trigger: {"cron": "*/30 * * * *", '
+                                                                   '"timezone": "UTC"}\n'),
+            'no trigger': '---\nid: "fleet-wake"\n---\nbody\n',
+            'webhook': wake_loop('*/5 * * * *').replace('{"cron": "*/5 * * * *", "timezone": "UTC"}',
+                                                        '{"webhook": true}'),
+            'unquoted value': wake_loop('*/5 * * * *').replace('{"cron"', '{cron'),
+            'no frontmatter': 'trigger: {"cron": "*/5 * * * *", "timezone": "UTC"}\n',
+            'unclosed frontmatter': '---\ntrigger: {"cron": "*/5 * * * *", "timezone": "UTC"}\n',
+            'carriage returns': wake_loop('*/5 * * * *').replace('\n', '\r\n'),
+            'nul byte': wake_loop('*/5 * * * *').replace('Check', 'Ch\x00eck'),
+            'not utf-8': wake_loop('*/5 * * * *').replace('Check', 'Ch\udce9eck'),
+            'empty file': '',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                self.loop.write_bytes(text.encode('utf-8', 'surrogateescape'))
+                said = self.heartbeat('install', '--yes', expected=1)
+                self.assertTrue(said.startswith('heartbeat: loops/fleet-wake.md '), said)
+                self.assertIn('nothing changed', said)
+                self.assertEqual((self.home / 'crontab').read_text(), UNRELATED_CRON)
+                self.assertIsNone(self.state())
+                self.assertEqual(self.loop.read_bytes(), text.encode('utf-8', 'surrogateescape'))
+
+    def test_an_unreadable_loop_file_installs_nothing(self):
+        self.loop.mkdir()
+        said = self.heartbeat('install', '--yes', expected=1)
+        self.assertRegex(said, r'^heartbeat: loops/fleet-wake.md could not be read \(.+\); nothing changed\n$')
+        self.assertEqual((self.home / 'crontab').read_text(), UNRELATED_CRON)
+        self.assertIsNone(self.state())
+
+    def test_resume_reads_an_edited_loop_file_into_an_existing_heartbeat(self):
+        self.loop.parent.rmdir()
+        self.heartbeat('install', '--yes')
+        config_path = self.state() / 'config.json'
+        old = json.loads(config_path.read_text())
+        old.pop('interval', None)
+        config_path.write_text(json.dumps(old) + '\n')
+        self.heartbeat('pause')
+        self.assertEqual(self.schedule(), [])
+        self.loop.parent.mkdir()
+        self.loop.write_text(wake_loop('*/45 * * * *'))
+        self.heartbeat('resume')
+        self.assertEqual(self.schedule(), [['*/45', '*', '*', '*', '*']])
+        self.assertEqual(json.loads(config_path.read_text()), dict(old, interval=45))
+        self.assertEqual(self.heartbeat('status'), 'heartbeat: active (cron)\n')
+
+    def test_a_resume_that_fails_keeps_the_heartbeat_paused_and_a_retry_succeeds(self):
+        self.loop.write_text(wake_loop('*/15 * * * *'))
+        self.heartbeat('install', '--yes')
+        config_path = self.state() / 'config.json'
+        saved = config_path.read_bytes()
+        self.heartbeat('pause')
+        for broken, expected in ((lambda: self.loop.write_text(wake_loop('0 8 * * *'))), 1), \
+                                ((lambda: (self.home / 'crontab-failure').touch()), 1):
+            with self.subTest(broken=expected):
+                broken()
+                self.heartbeat('resume', expected=expected)
+                self.assertEqual(self.schedule(), [])
+                self.assertEqual(config_path.read_bytes(), saved)
+                self.assertIn('paused', self.heartbeat('status'))
+                self.loop.write_text(wake_loop('*/30 * * * *'))
+        (self.home / 'crontab-failure').unlink()
+        self.heartbeat('resume')
+        self.assertEqual(self.schedule(), [['*/30', '*', '*', '*', '*']])
+        self.assertEqual(json.loads(config_path.read_text())['interval'], 30)
+        self.assertEqual(json.loads(config_path.read_text())['environment'], json.loads(saved)['environment'])
 
 
 if __name__ == '__main__':

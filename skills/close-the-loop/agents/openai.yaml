@@ -1,0 +1,3 @@
+interface:
+  display_name: "Close the loop"
+  short_description: "Write a recap per pillar and close every item, sending nothing"

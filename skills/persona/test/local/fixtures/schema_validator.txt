@@ -1,0 +1,117 @@
+import json
+import math
+import re
+
+
+def pairs(items):
+    seen = {}
+    for key, value in items:
+        if key in seen:
+            raise ValueError("repeated key " + key)
+        seen[key] = value
+    return seen
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=pairs)
+
+
+def resolve(schema, root):
+    while isinstance(schema, dict) and "$ref" in schema:
+        schema = root["$defs"][schema["$ref"].rsplit("/", 1)[-1]]
+    return schema
+
+
+def type_ok(value, kind):
+    if kind == "object":
+        return isinstance(value, dict)
+    if kind == "array":
+        return isinstance(value, list)
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "boolean":
+        return type(value) is bool
+    if kind == "integer":
+        return type(value) is int
+    if kind == "null":
+        return value is None
+    if kind == "number":
+        return type(value) in (int, float) and math.isfinite(value)
+    return False
+
+
+def errors(value, schema, root, at="$"):
+    schema = resolve(schema, root)
+    found = []
+    if "allOf" in schema:
+        for sub in schema["allOf"]:
+            found += errors(value, sub, root, at)
+    if "oneOf" in schema:
+        reports = [(sub, errors(value, sub, root, at)) for sub in schema["oneOf"]]
+        passed = [report for _, report in reports if not report]
+        if len(passed) != 1:
+            found.append(f"{at}: matches {len(passed)} of oneOf")
+            kind = value.get("kind") if isinstance(value, dict) else None
+            chosen = []
+            for sub, report in reports:
+                const = resolve(sub, root).get("properties", {}).get("kind", {}).get("const")
+                if kind is not None and const == kind:
+                    chosen = [report]
+                    break
+            if not chosen:
+                typed = []
+                for sub, report in reports:
+                    spec = resolve(sub, root).get("type")
+                    names = spec if isinstance(spec, list) else [spec] if spec else []
+                    if names and any(type_ok(value, name) for name in names):
+                        typed.append(report)
+                chosen = typed or [report for _, report in reports]
+            for report in chosen:
+                found.extend(report)
+    if "if" in schema:
+        if not errors(value, schema["if"], root, at):
+            if "then" in schema:
+                found += errors(value, schema["then"], root, at)
+        elif "else" in schema:
+            found += errors(value, schema["else"], root, at)
+    kind = schema.get("type")
+    kinds = kind if isinstance(kind, list) else [kind] if kind else []
+    if kinds and not any(type_ok(value, name) for name in kinds):
+        found.append(f"{at}: not {' or '.join(kinds)}")
+        return found
+    if "const" in schema and value != schema["const"]:
+        found.append(f"{at}: not {schema['const']!r}")
+    if "enum" in schema and value not in schema["enum"]:
+        found.append(f"{at}: not in {schema['enum']}")
+    if isinstance(value, str):
+        if len(value) < schema.get("minLength", 0):
+            found.append(f"{at}: shorter than {schema.get('minLength')}")
+        if "pattern" in schema and re.search(schema["pattern"], value) is None:
+            found.append(f"{at}: does not match {schema['pattern']}")
+    if type(value) in (int, float) and type(value) is not bool:
+        if "exclusiveMinimum" in schema and not value > schema["exclusiveMinimum"]:
+            found.append(f"{at}: not above {schema['exclusiveMinimum']}")
+        if "minimum" in schema and value < schema["minimum"]:
+            found.append(f"{at}: below {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            found.append(f"{at}: above {schema['maximum']}")
+    if isinstance(value, list):
+        if len(value) < schema.get("minItems", 0):
+            found.append(f"{at}: fewer than {schema['minItems']} items")
+        if schema.get("uniqueItems") and len({json.dumps(item, sort_keys=True) for item in value}) != len(value):
+            found.append(f"{at}: repeated items")
+        item_schema = schema.get("items", {})
+        for index, item in enumerate(value):
+            found += errors(item, item_schema, root, f"{at}[{index}]")
+    if isinstance(value, dict):
+        required = schema.get("required", [])
+        found += [f"{at}: missing {key}" for key in required if key not in value]
+        properties = schema.get("properties", {})
+        for key, item in value.items():
+            if key in properties:
+                found += errors(item, properties[key], root, f"{at}.{key}")
+            elif schema.get("additionalProperties") is False:
+                found.append(f"{at}: unexpected {key}")
+            elif isinstance(schema.get("additionalProperties"), dict):
+                found += errors(item, schema["additionalProperties"], root, f"{at}.{key}")
+    return found

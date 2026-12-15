@@ -54,6 +54,30 @@ alone settles nothing. For cockpit replies, include payload lines even if
 they look like a second header or name another grill. Those lines remain
 part of the one matched answer. Ordinary replies still use their normal routing.
 
+## Picker answers
+
+Follow the [grill picker contract](https://github.com/openwizdev/OpenWiz/blob/main/contracts/grill-picker.v1.md#existing-grill-records).
+Keep the exact card shown and the framed picker message in private files.
+From the verified private checkout, run
+`python3 -I <skill-directory>/scripts/answer.py <private-owner/repo> <PR> <grill-file> <card-file> <message-file>`.
+The helper verifies the saved request through the records matcher, validates
+the local card and answer, then saves the quoted payload and updated
+`Settled:` and `Open:` lists in the matched round. In a multi-question round,
+the reply heading and the payload both identify the answered question.
+An ordinary round needs an explicit picker submission. For live, release,
+publish or unknown risk, use the existing manual flow and its confirmation
+rules.
+
+Proceed on `verified saved reply <question-id>`. Read back the quote by
+removing the prefix and record newline and decoding its JSON. Keep the normal
+private reply comment and verify it and the pushed record before using
+`records.py advance`. The helper changes the local grill file only.
+After an interrupted save, retry against the same request and unchanged
+card and message. If the verified PR already contains the reply, reconcile
+there and continue with the private comment and advance steps. If the local
+file differs from both the verified source and the intended result, inspect
+it before trying again.
+
 ## Terms and decisions
 
 Save and read back a comment on the private grill PR with the user's exact

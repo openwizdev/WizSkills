@@ -92,6 +92,13 @@ class Selection(unittest.TestCase):
     def test_an_unknown_builder_family_refuses(self):
         self.assertRefused(miss(), facts(family=None), 'unknown_history')
 
+    def test_gemini_builder_family_is_eligible_for_fixer_recovery(self):
+        self.assertHelper(miss(), facts(family='gemini', head=NEWER, ci='failure'), 'ci-fix')
+        self.assertHelper(miss(), facts(family='gemini'), 'findings-fix')
+        self.assertHelper(miss('merge'), facts(family='gemini', conflict=True), 'conflict-fix')
+        with self.assertRaises(ValueError):
+            recovery.select(miss(), facts(family='other'))
+
     def test_a_closed_or_merged_pull_request_refuses(self):
         for state in ('closed', 'merged'):
             with self.subTest(state=state):

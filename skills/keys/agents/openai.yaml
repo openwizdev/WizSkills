@@ -1,0 +1,3 @@
+interface:
+  display_name: "Keys"
+  short_description: "Set, remove and check OpenWiz keys safely via T3's secret card"

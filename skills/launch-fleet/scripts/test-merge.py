@@ -2890,6 +2890,48 @@ class PartOfTicketLinks(unittest.TestCase):
                 (1, 'refused: the issues PR #7 closes could not be read whole'),
             )
 
+    def test_list_nested_fences_and_indented_code_blocks_fail_closed_while_padded_links_pass(self):
+        rejected = {
+            'numbered_list_4sp_fence': f'1. Example:\n\n    ```text\n    Part of {TICKETS}#12\n    ```\n',
+            'numbered_list_two_digit_fence': f'10. Example:\n\n    ```\n    Part of {TICKETS}#12\n    ```\n',
+            'nested_list_tilde_fence': f'- Outer\n  1. Inner\n\n     ~~~\n     Refs {TICKETS}#12\n     ~~~\n',
+            'list_tab_indented_fence': f'1. Example:\n\n\t```\n\tPart of {TICKETS}#12\n\t```\n',
+            'ordered_marker_same_line_fence': f'1. ```text\n   Part of {TICKETS}#12\n   ```\n',
+            'bullet_marker_same_line_tilde_fence': f'- ~~~\n  Refs {TICKETS}#12\n  ~~~\n',
+            'indented_code_4sp': f'## Example\n\n    Part of {TICKETS}#12\n',
+            'indented_code_after_heading': f'## Example\n    Part of {TICKETS}#12\n',
+            'indented_code_tab': f'\tRefs {TICKETS}#12\n',
+            'list_indented_code': f'1. Example:\n\n       Part of {TICKETS}#12\n',
+        }
+        for name, body in rejected.items():
+            with self.subTest(rejected=name):
+                w = self.world(body, queue=True)
+                self.assertEqual(
+                    w.run('merge.py', 'look', TICKETS, f'{REPO}#7', HEAD, '--ticket', '12'),
+                    (1, f'refused: PR #7 does not close {TICKETS}#12'),
+                )
+                self.assertEqual((w.writes(), w.others[TICKETS].writes()), ([], []))
+
+        admitted = {
+            'three_space_padded_standalone': f'   Part of {TICKETS}#12 \n',
+            'after_closed_list_fence': (
+                f'10. Example:\n\n    ```\n    Part of {REPO}#99\n    ```\n\nPart of {TICKETS}#12\n'
+            ),
+            'after_unclosed_list_fence_ended_by_dedent': (
+                f'1. ```text\n   Part of {REPO}#99\n\nPart of {TICKETS}#12\n'
+            ),
+            'after_indented_code_containing_backticks': (
+                f'Example:\n\n    ```\n    not a fence\n\n  Refs {TICKETS}#12 \n'
+            ),
+        }
+        for name, body in admitted.items():
+            with self.subTest(admitted=name):
+                w = self.world(body, queue=False)
+                self.assertEqual(
+                    w.run('merge.py', 'look', TICKETS, f'{REPO}#7', HEAD, '--ticket', '12'),
+                    (0, f'flows: {TICKETS}#12 has no spec'),
+                )
+
 
 if __name__ == '__main__':
     unittest.main()

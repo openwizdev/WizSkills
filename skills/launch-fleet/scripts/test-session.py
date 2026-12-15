@@ -3293,8 +3293,6 @@ class Cards(Harness):
         git('update-ref', 'HEAD', git('commit-tree', git('write-tree'), '-p', 'HEAD', '-m', 'synthetic flip'))
 
     def test_r3_turning_cards_off_on_the_default_branch_stops_the_next_write_at_once(self):
-        # catches: the consent read served from the 60-second settings cache, so a card is edited after the
-        # owner turned cards off, or written when the fresh read fails (review R3 on #744).
         self.fleet_md(ON)
         self.built()
         self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
@@ -3433,8 +3431,6 @@ class Cards(Harness):
         self.assertTrue(lines[-2].startswith('carry on: '))
 
     def test_r4_a_changes_review_that_finishes_refreshes_the_card(self):
-        # catches: the card refreshed only at merge admission, so a finished CHANGES review keeps showing
-        # in review with no reviewer on it (review R4 on #744).
         self.fleet_md(ON)
         self.tickets(5)
         self.change(lambda w: w['branches'].update({'5': 'room/5-synthetic'}))
@@ -3588,8 +3584,6 @@ class Presence(unittest.TestCase):
         self.assertNotIn('<!--', re.sub(r'`[^`\n]*`', '', CONTRACT))
 
     def test_consent_is_one_visible_on_row_and_setup_s_check_reads_it_the_same(self):
-        # catches: an on or off row under a later heading, after a whitespace-only line or loose text, read as
-        # consent by the runtime or by setup's check (review R2 on #744).
         base = '# Fleet settings\n\n## CI checks\n\ntext\n'
         table = '\n## Presence\n\n| Setting | Value |\n| --- | --- |\n'
         read = {

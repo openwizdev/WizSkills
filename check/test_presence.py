@@ -21,8 +21,6 @@ class Presence(unittest.TestCase):
                          if MENTIONS.search(line)]
                 if lines:
                     said[path.relative_to(ROOT).as_posix()] = lines
-        # catches: a skill text (install's teach.md included) telling a model to describe the presence line or
-        # promise a run card; only the setup template's settings row may name it (review R1 on #744).
         self.assertEqual(sorted(said), [(SETUP / 'templates/fleet.md').relative_to(ROOT).as_posix()])
         self.assertNotIn(TEACH.relative_to(ROOT).as_posix(), said)
 

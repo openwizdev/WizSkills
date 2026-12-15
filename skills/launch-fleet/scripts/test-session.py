@@ -3072,7 +3072,11 @@ class Words(unittest.TestCase):
     def test_the_presence_line_and_the_closing_line_are_the_contract_s(self):
         first, last = re.findall(r'```text\n(.*?)\n```', CONTRACT, re.S)[:2]
         self.assertEqual(card.line('0.1.3', 'example/site', '12', 'local', 'Claude Code', 'Codex'), first)
+        self.assertEqual(card.closing('0.1.3', 3, 2, 1),
+                         'OpenWiz 0.1.3 ran this session: 3 started, 2 review starts, 1 merged. See openwiz.dev/app')
         self.assertEqual(card.closing('0.1.3', 3, 2, 1), last)
+        self.assertEqual(card.closing('0.1.3', 0, 0, 0),
+                         'OpenWiz 0.1.3 ran this session: 0 started, 0 review starts, 0 merged. See openwiz.dev/app')
 
     def test_a_value_that_cannot_be_read_prints_unknown_never_a_guess(self):
         self.assertEqual(card.line(None, 'example/site', '12', None, '', None),
@@ -3384,7 +3388,7 @@ class Cards(Harness):
         out = self.ended(self.flow(ON), 0)
         lines = out.splitlines()
         self.assertEqual(lines[0], LINE)
-        self.assertEqual(lines[-1], 'OpenWiz 0.1.3 ran this session: 1 started, 1 reviewed, 1 merged. '
+        self.assertEqual(lines[-1], 'OpenWiz 0.1.3 ran this session: 1 started, 1 review starts, 1 merged. '
                                     'See openwiz.dev/app')
         made = self.cards()
         self.assertEqual(len(made), 1)
@@ -3426,7 +3430,7 @@ class Cards(Harness):
         process.send_signal(signal.SIGINT)
         lines = self.ended(process, 130).splitlines()
         self.assertEqual(lines[0], LINE.replace('0.1.3', 'unknown'))
-        self.assertEqual(lines[-1], 'OpenWiz unknown ran this session: 1 started, 0 reviewed, 0 merged. '
+        self.assertEqual(lines[-1], 'OpenWiz unknown ran this session: 1 started, 0 review starts, 0 merged. '
                                     'See openwiz.dev/app')
         self.assertTrue(lines[-2].startswith('carry on: '))
 
@@ -3648,7 +3652,7 @@ class FirstFleetPresence(FirstFleetRoad):
         needs_you = first_fleet.NEEDS_YOU
         first = ('OpenWiz 0.1.3 · fleet #900 in synthetic-owner/synthetic-notes · driver local · '
                  'Claude Code builds, Codex reviews\n')
-        last = 'OpenWiz 0.1.3 ran this session: 2 started, 0 reviewed, 0 merged. See openwiz.dev/app\n'
+        last = 'OpenWiz 0.1.3 ran this session: 2 started, 0 review starts, 0 merged. See openwiz.dev/app\n'
         road = self.road(session=(3, first + needs_you + last))
         _, yes = self.launched(road)
         self.assertEqual(yes.returncode, 0, yes.stdout + yes.stderr)

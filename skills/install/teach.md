@@ -84,6 +84,10 @@ Show this picture with the opening: **You → your AI tools → your project**. 
 
 > OpenWiz is installed on this computer, and `<your agent>` now knows how to use it (it’s installed at `<its path, root/current/openwiz>`). Your project shows up at openwiz.dev/app once it’s connected.
 
+When `install` linked `~/.local/bin/openwiz` and printed `path_command` (because `~/.local/bin` is not on `PATH` yet), say this once after the line above (no shell profile is changed):
+
+> To run `openwiz` by name in your terminal, run `<path_command>`.
+
 ## Where agents run
 
 > Where should your AI helpers work? I recommend `<recommended place>`, because `<why, in a few plain words>`. The choices are this computer (with the Claude Code or Codex you already use), boat.dev (a service that runs them online) or CloudRoom (an app that runs them for you). Shall I go with `<recommended place>`?

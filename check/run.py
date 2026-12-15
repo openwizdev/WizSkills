@@ -80,6 +80,7 @@ SUITES = {
     'research': [['python3', '-I', 'skills/research/test/test_workers.py'],
                  ['python3', '-I', 'skills/research/test/test_snapshot_commands.py']],
     'drivers': [['python3', '-I', '-m', 'unittest', 'discover', '-s', 'skills/drivers/tests']],
+    'wiz': [['python3', '-I', 'skills/wiz/tests/test_wiz.py']],
     'write-driver': [['python3', '-I', 'skills/write-driver/tests/test_write_driver.py'], ['python3', '-I', 'skills/write-driver/tests/test_eval.py']],
     'launch-fleet': [['sh', 'skills/launch-fleet/scripts/test.sh'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-events.py'],
@@ -168,6 +169,7 @@ SOURCE_LINES = {
     'persona': ORIGINAL,
     'settings': ORIGINAL,
     'son-of-anton': ORIGINAL,
+    'wiz': ORIGINAL,
     'write-driver': ORIGINAL,
     'where-are-we': "**Source:** dot-context's written plan. Not adapted from Matt Pocock's skills.",
 }

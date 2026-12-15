@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import importlib.util
@@ -124,7 +125,8 @@ def check_envelope(envelope, snapshot, sources, assessment, changes):
     return result
 
 
-def check_grant(grant, envelope, intent, snapshot, sources, assessment, changes, history):
+def check_grant(grant, envelope, intent, snapshot, sources, assessment, changes, history,
+                *, protected=None, owner=None, grant_comment=None, authors=None, fleet_md=None):
     result = dict(purpose_current=False, diff_current=False, next='end', effects=[])
     try:
         for record, kind in [(grant, 'grant'), (envelope, 'envelope'), (intent, 'intent'), (snapshot, 'snapshot')]:
@@ -163,6 +165,23 @@ def check_grant(grant, envelope, intent, snapshot, sources, assessment, changes,
                 require(bound(event, grant) and event['operation_key'] == grant['operation_key'], 'conflicting grant identity')
                 require(event['status'] not in TERMINAL and event['supersedes'] is None, 'ended or replaced grant')
                 require(event == grant, 'contradictory grant decision')
+        if fleet_md is not None:
+            protected = protected_paths(fleet_md)
+            authors = record_authors(fleet_md)
+            owner = owner_login(fleet_md) if protected else None
+        if protected:
+            touched = [p['path'] for p in grant['paths']]
+            if type(changes) is list:
+                for change in changes:
+                    if type(change) is dict:
+                        if type(change.get('path')) is str:
+                            touched.append(change['path'])
+                        if type(change.get('previous_path')) is str:
+                            touched.append(change['previous_path'])
+            if any(is_protected(p, protected) for p in touched):
+                trusted = {a.lower() for a in (authors or ())}
+                require(grant_comment is not None and bool(comment_author_logins(grant_comment) & trusted)
+                        and has_owner_thumbs_up(grant_comment, owner), 'protected grant requires owner thumbs-up')
         result['purpose_current'] = True
         result['diff_current'] = current_diff(envelope['paths'] + envelope['supporting'] + grant['paths'],
                                                snapshot, assessment, changes)
@@ -191,6 +210,225 @@ def record_authors(fleet_md):
 
 def authored(author, authors):
     return type(author) is str and author.lower() in authors
+
+
+REPO_NAME = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
+GRANT = re.compile(r'F4 supporting edits? granted', re.I)
+STANDALONE_APPROVAL = re.compile(r'^\s*\*\*Approved on its own by\b', re.I)
+OWNED_PATHS_LINE = re.compile(r'^\s*Owned paths:\s*(.+)$', re.I)
+REPO_IN = re.compile(r'\bin\s+(`?)([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)\1(?=$|[\s,;.)])')
+ISO_TIMESTAMP = re.compile(
+    r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6})\d*)?(Z|[+-]\d{2}:\d{2})$')
+
+
+def _is_path(token):
+    return (bool(token) and token.strip() == token and ' ' not in token and not token.startswith('/')
+            and '..' not in token.split('/') and '<' not in token)
+
+
+def covers(rule, path):
+    rule = rule[2:] if rule.startswith('./') else rule
+    if any(c in rule for c in '*?['):
+        pattern = ''
+        for part in re.split(r'(\*\*/?|\*|\?)', rule.rstrip('/')):
+            pattern += {'**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '?': '[^/]'}.get(part, re.escape(part))
+        return re.fullmatch(pattern + r'(?:/.*)?', path) is not None
+    rule = rule.rstrip('/')
+    return path == rule or path.startswith(rule + '/')
+
+
+def owner_login(fleet_md):
+    humans = sorted(x for x in record_authors(fleet_md) if not x.endswith('[bot]'))
+    require(len(humans) == 1, 'docs/agents/fleet.md names no single owner login')
+    return humans[0]
+
+
+def protected_paths(fleet_md):
+    headings = sum(1 for line in fleet_md.splitlines()
+                   if line.startswith('## ') and line[3:].strip().lower() == 'protected paths')
+    if headings == 0:
+        return []
+    require(headings == 1, 'docs/agents/fleet.md has duplicate ## Protected paths sections')
+    inside, paths = False, []
+    for line in fleet_md.splitlines():
+        if line.startswith('## '):
+            inside = line[3:].strip().lower() == 'protected paths'
+            continue
+        if inside and line.startswith('- '):
+            tokens = re.findall(r'`([^`]*)`', line[2:])
+            valid = [t for t in tokens if _is_path(t)]
+            require(bool(valid) and len(valid) == len(tokens), 'malformed protected path entry in docs/agents/fleet.md')
+            for p in valid:
+                if p not in paths:
+                    paths.append(p)
+    require(bool(paths), 'docs/agents/fleet.md has an empty ## Protected paths section')
+    return paths
+
+
+def is_protected(path, protected):
+    return type(path) is str and any(covers(rule, path) for rule in protected)
+
+
+def parse_timestamp(value):
+    if type(value) is not str:
+        return None
+    m = ISO_TIMESTAMP.fullmatch(value)
+    if not m:
+        return None
+    base, frac, tz = m.groups()
+    frac_part = f'.{frac.ljust(6, "0")}' if frac else ''
+    tz_part = '+00:00' if tz == 'Z' else tz
+    try:
+        dt = datetime.fromisoformat(f'{base}{frac_part}{tz_part}')
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
+
+
+def comment_author_logins(comment):
+    if type(comment) is not dict:
+        return set()
+    a = comment.get('author')
+    if type(a) is str:
+        return {a.lower()} if a else set()
+    if type(a) is dict:
+        login = str(a.get('login') or '').lower()
+        if not login:
+            return set()
+        return {login, login + '[bot]'} if a.get('__typename') == 'Bot' else {login}
+    return set()
+
+
+def _strip_parens(text):
+    out, depth = [], 0
+    for ch in text:
+        if ch == '(':
+            depth += 1
+        elif ch == ')' and depth:
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return ''.join(out)
+
+
+def _standalone_owned_paths(body, repo):
+    if not STANDALONE_APPROVAL.match(body):
+        return []
+    owner = repo.split('/')[0]
+    found = []
+    for line in body.splitlines():
+        m = OWNED_PATHS_LINE.match(line)
+        if not m:
+            continue
+        text = _strip_parens(m.group(1))
+        repos, repo_spans = set(), []
+        for rm in REPO_IN.finditer(text):
+            cand = rm.group(2)
+            if cand.split('/')[0].lower() == owner or '.' not in cand.split('/')[1]:
+                repos.add(cand.lower())
+                if rm.group(1):
+                    repo_spans.append((rm.start(2) - 1, rm.end(2) + 1))
+        if len(repos) > 1 or (repos and repo not in repos):
+            continue
+        for t in re.finditer(r'`([^`]*)`', text):
+            if any(start <= t.start() and t.end() <= end for start, end in repo_spans):
+                continue
+            token = t.group(1)
+            if _is_path(token) and not token.startswith('-'):
+                found.append(token)
+    return found
+
+
+def grant_paths(body, repo):
+    granted = []
+    m = GRANT.search(body)
+    if m:
+        text = body[m.end():]
+        owner = repo.split('/')[0]
+        repos, paths = set(), []
+        for t in re.finditer(r'`([^`]*)`', text):
+            token = t.group(1)
+            if (REPO_NAME.fullmatch(token) and text[:t.start()].endswith('in ')
+                    and (token.split('/')[0].lower() == owner or '.' not in token.split('/')[1])):
+                repos.add(token.lower())
+            elif _is_path(token):
+                paths.append(token)
+        if not repos or repo in repos:
+            granted += paths
+    granted += _standalone_owned_paths(body, repo)
+    return granted
+
+
+def has_owner_thumbs_up(comment, owner):
+    if not owner or type(comment) is not dict:
+        return False
+    if 'lastEditedAt' not in comment or 'createdAt' not in comment:
+        return False
+    created_at = parse_timestamp(comment.get('createdAt'))
+    if created_at is None:
+        return False
+    last_edited_raw = comment.get('lastEditedAt')
+    last_edited = None if last_edited_raw is None else parse_timestamp(last_edited_raw)
+    if last_edited_raw is not None and last_edited is None:
+        return False
+    reactions = comment.get('reactions')
+    if type(reactions) is not dict:
+        return False
+    page_info = reactions.get('pageInfo')
+    if type(page_info) is not dict or page_info.get('hasNextPage') is not False:
+        return False
+    nodes = reactions.get('nodes')
+    if type(nodes) is not list:
+        return False
+    for rx in nodes:
+        if type(rx) is not dict or rx.get('content') != 'THUMBS_UP':
+            continue
+        user = rx.get('user')
+        if type(user) is not dict:
+            continue
+        typename = user.get('__typename')
+        if typename is not None and typename != 'User':
+            continue
+        login = user.get('login')
+        if type(login) is not str or login.lower() != owner:
+            continue
+        rx_at = parse_timestamp(rx.get('createdAt'))
+        if rx_at is None or rx_at < created_at:
+            continue
+        if last_edited is not None and last_edited >= rx_at:
+            continue
+        return True
+    return False
+
+
+def check_comment_grants(comments, repo, fleet_md, files):
+    require(type(comments) is list and type(files) is list and type(repo) is str and REPO_NAME.fullmatch(repo),
+            'invalid comment grant inputs')
+    repo = repo.lower()
+    trusted = record_authors(fleet_md)
+    protected = protected_paths(fleet_md)
+    try:
+        owner = owner_login(fleet_md)
+    except ValueError:
+        owner = None
+    granted, protected_granted = [], []
+    for c in comments:
+        if not (comment_author_logins(c) & trusted):
+            continue
+        paths = grant_paths(c.get('body') or '', repo)
+        if not paths:
+            continue
+        granted += paths
+        if has_owner_thumbs_up(c, owner):
+            protected_granted += paths
+    admitted, refused = [], []
+    for path in files:
+        rules = protected_granted if is_protected(path, protected) else granted
+        if any(covers(r, path) for r in rules):
+            admitted.append(path)
+        else:
+            refused.append(path)
+    return {'ok': not refused, 'admitted': admitted, 'refused': refused}
 
 
 def read_sources(rows, repository, subject=None, authors=frozenset()):

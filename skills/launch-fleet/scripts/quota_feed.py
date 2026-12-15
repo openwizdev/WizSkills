@@ -116,7 +116,7 @@ def write_card(repo, number, transition, authors_repo=None):
                        'keeps a card that landed')
         seen = {c['id'] for c in before}
         found = [c for c in thread(repo, number) or [] if c['id'] == made['id'] and c['id'] not in seen
-                 and c.get('body') == body and post.ours(c, auth)]
+                 and as_read(c.get('body')) == body and post.ours(c, auth)]
         if len(found) != 1:
             raise Stop(f'unknown: the card on #{number} could not be read back as a record author\'s; read '
                        f'#{number} before any retry')

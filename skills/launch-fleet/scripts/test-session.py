@@ -2735,10 +2735,36 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.ended(self.session(**self.guard()), 0)
         self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
 
+    def install_strict_local_driver(self):
+        shipped = json.loads((HERE / 'fixtures/driver-harnesses.json').read_text(encoding='utf-8'))['harnesses']
+        self.assertIn('agy', shipped)
+        self.assertNotIn('antigravity', shipped)
+        driver = self.home / 'adapters/local/driver'
+        driver.write_text(
+            '#!%s -I\n'
+            'import json, os, subprocess, sys\n'
+            'shipped = set(json.loads(open(%r, encoding="utf-8").read())["harnesses"])\n'
+            'cmd = sys.argv[1] if len(sys.argv) > 1 else ""\n'
+            'raw = sys.stdin.read() if cmd in ("start", "wake", "stop") else ""\n'
+            'if cmd == "start":\n'
+            '    req = json.loads(raw)\n'
+            '    if req.get("harness") not in shipped:\n'
+            '        print(json.dumps({"error": "unknown harness " + str(req.get("harness")), '
+            '"next": "choose a shipped local harness"}))\n'
+            '        sys.exit(1)\n'
+            'env = dict(os.environ, FAKE_DRIVER_HOST="local")\n'
+            'p = subprocess.run([sys.executable, "-I", %r, *sys.argv[1:]], input=raw, text=True, env=env)\n'
+            'sys.exit(p.returncode)\n'
+            % (sys.executable, str(HERE / 'fixtures/driver-harnesses.json'), str(HERE / 'fixtures/driver.py'))
+        )
+        driver.chmod(0o755)
+
     def test_claude_built_head_local_neon_reviewer_runs_without_codex_installed(self):
+        """catches: session.py starting a local Gemini reviewer with unshipped 'antigravity' instead of 'agy'."""
+        self.install_strict_local_driver()
         (self.home / 'bin/codex').unlink()
-        (self.home / 'bin/antigravity').write_text('#!/bin/sh\nexit 0\n')
-        (self.home / 'bin/antigravity').chmod(0o755)
+        (self.home / 'bin/agy').write_text('#!/bin/sh\nexit 0\n')
+        (self.home / 'bin/agy').chmod(0o755)
         models = (MODELS % ('Antigravity', 'antigravity')).replace(
             '| Reviewer | Antigravity | Table | High | `--provider antigravity --model synthetic-table-reviewer',
             '| Reviewer | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon',
@@ -2746,8 +2772,88 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.change(lambda w: w.update(fleet_md=FLEET_MD.replace(MODELS % ('Codex', 'codex'), models)))
         self.built(harness='Claude Code', model='Opus 5.5')
         _, sent = self.reviewed()
-        self.assertEqual([(s['harness'], s['model']) for s in sent], [('antigravity', 'gemini-4-neon')])
+        self.assertEqual([(s['harness'], s['model']) for s in sent], [('agy', 'gemini-4-neon')])
         self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+
+    def test_local_gemini_reviewer_starts_agy_for_codex_built_and_fallback_and_requires_agy_binary(self):
+        """catches: local Gemini fallback or Codex-built review passing 'antigravity' or accepting a stray antigravity binary."""
+        self.install_strict_local_driver()
+        (self.home / 'bin/claude').unlink()
+        (self.home / 'bin/agy').write_text('#!/bin/sh\nexit 0\n')
+        (self.home / 'bin/agy').chmod(0o755)
+        models = (MODELS % ('Antigravity', 'antigravity')).replace(
+            '| Reviewer | Antigravity | Table | High | `--provider antigravity --model synthetic-table-reviewer',
+            '| Reviewer | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon',
+        )
+        self.change(lambda w: w.update(fleet_md=FLEET_MD.replace(MODELS % ('Codex', 'codex'), models)))
+        self.built(harness='Codex', model='Sol 6.2')
+        _, sent = self.reviewed()
+        self.assertEqual([(s['harness'], s['model']) for s in sent], [('agy', 'gemini-4-neon')])
+
+        fallback_models = (MODELS % ('Codex', 'codex')).rstrip('\n') + (
+            '\n| Reviewer fall-back 1 | Antigravity | Neon | High | '
+            '`--provider antigravity --model gemini-4-neon --reasoning-level high` |\n\n'
+        )
+        self.change(lambda w: w.update(
+            fleet_md=FLEET_MD.replace(MODELS % ('Codex', 'codex'), fallback_models),
+            comments={}, prs={}, tickets={}, branches={},
+        ))
+        self.log.unlink(missing_ok=True)
+        shutil.rmtree(self.home / '.local/state', ignore_errors=True)
+        self.built(harness='Claude Code', model='Opus 5.5')
+        self.comment(12, 'launch-fleet: review refused %s: codex usage limit' % HEAD)
+        _, sent = self.reviewed()
+        self.assertEqual([(s['harness'], s['model']) for s in sent], [('agy', 'gemini-4-neon')])
+
+        (self.home / 'bin/agy').unlink()
+        (self.home / 'bin/antigravity').write_text('#!/bin/sh\nexit 0\n')
+        (self.home / 'bin/antigravity').chmod(0o755)
+        self.change(lambda w: w.update(comments={}, prs={}, tickets={}, branches={}))
+        self.log.unlink(missing_ok=True)
+        shutil.rmtree(self.home / '.local/state', ignore_errors=True)
+        self.built(harness='Claude Code', model='Opus 5.5')
+        self.comment(12, 'launch-fleet: review refused %s: codex usage limit' % HEAD)
+        out = self.ended(self.session('--idle', '5'), 3)
+        self.assertIn("reviewer harness gemini is not installed, so its review waits", out)
+        self.assertEqual(self.starts(), [])
+
+    def test_local_gemini_usage_limit_routes_to_fallback_and_boat_keeps_antigravity(self):
+        """catches: local Gemini usage-limit refusal recording 'agy usage limit' (breaking fallback) or non-local drivers switching from 'antigravity' to 'agy'."""
+        self.install_strict_local_driver()
+        (self.home / 'bin/agy').write_text('#!/bin/sh\nexit 0\n')
+        (self.home / 'bin/agy').chmod(0o755)
+        models = (MODELS % ('Antigravity', 'antigravity')).replace(
+            '| Reviewer | Antigravity | Table | High | `--provider antigravity --model synthetic-table-reviewer',
+            '| Reviewer | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon',
+        ).rstrip('\n') + (
+            '\n| Reviewer fall-back 1 | Codex | Sol 6.2 | High | '
+            '`--provider codex --model gpt-6.2-sol --reasoning-level high` |\n\n'
+        )
+        self.change(lambda w: w.update(fleet_md=FLEET_MD.replace(MODELS % ('Codex', 'codex'), models)))
+        self.built(harness='Claude Code', model='Opus 5.5')
+        out = self.ended(self.session('--idle', '5', FAKE_DRIVER_MODE='refuse',
+                                      FAKE_DRIVER_ERROR='hit usage limit for model'), 3)
+        self.assertIn('usage limit', out)
+        self.assertEqual([s['harness'] for s in self.starts()], ['agy', 'agy', 'agy'])
+        refusal = [r.split('\n')[0] for r in self.records(12)]
+        self.assertEqual(refusal, ['launch-fleet: review refused %s: antigravity usage limit' % HEAD])
+
+        self.log.unlink(missing_ok=True)
+        _, sent = self.reviewed()
+        self.assertEqual([(s['harness'], s['model']) for s in sent], [('codex', 'gpt-6.2-sol')])
+        self.assertEqual([r.split('\n')[0] for r in self.records(12)], [
+            'launch-fleet: review refused %s: antigravity usage limit' % HEAD,
+            'launch-fleet: review started ' + HEAD,
+        ])
+
+        self.use_boat_host()
+        (self.home / 'bin/agy').unlink()
+        self.change(lambda w: w.update(comments={}, prs={}, tickets={}, branches={}))
+        self.log.unlink(missing_ok=True)
+        shutil.rmtree(self.home / '.local/state', ignore_errors=True)
+        self.built(harness='Claude Code', model='Opus 5.5')
+        _, sent = self.reviewed()
+        self.assertEqual([(s['harness'], s['model']) for s in sent], [('antigravity', 'gemini-4-neon')])
 
     def test_same_family_and_unselected_reviewers_stay_refused_when_neon_is_selected(self):
         self.neon_reviewer_roster()
@@ -3486,6 +3592,64 @@ class Cards(Harness):
         self.assertEqual([c for line in lines for c in line if unicodedata.category(c) in ('Cf', 'Cc')], [])
         self.assertEqual([c['body'].split('\n')[0] for c in self.comments(12) if not card.is_card(c['body'])],
                          ['launch-fleet: review started ' + HEAD, 'VERDICT: APPROVE at ' + HEAD])
+        self.assert_no_harness_calls()
+
+    @catches('catches: changing the local Gemini reviewer harness name to agy leaking into the presence line '
+             'or PR run card instead of keeping the configured reviewer name.')
+    def test_local_gemini_reviewer_keeps_presence_line_and_run_card_reviewer_name(self):
+        driver = self.home / 'adapters/local/driver'
+        driver.write_text(
+            '#!%s -I\n'
+            'import json, os, subprocess, sys\n'
+            'shipped = set(json.loads(open(%r, encoding="utf-8").read())["harnesses"])\n'
+            'cmd = sys.argv[1] if len(sys.argv) > 1 else ""\n'
+            'raw = sys.stdin.read() if cmd in ("start", "wake", "stop") else ""\n'
+            'if cmd == "start" and json.loads(raw).get("harness") not in shipped:\n'
+            '    print(json.dumps({"error": "unknown harness", "next": "choose a shipped local harness"}))\n'
+            '    sys.exit(1)\n'
+            'env = dict(os.environ, FAKE_DRIVER_HOST="local")\n'
+            'p = subprocess.run([sys.executable, "-I", %r, *sys.argv[1:]], input=raw, text=True, env=env)\n'
+            'sys.exit(p.returncode)\n'
+            % (sys.executable, str(HERE / 'fixtures/driver-harnesses.json'), str(HERE / 'fixtures/driver.py'))
+        )
+        driver.chmod(0o755)
+        (self.home / 'bin/codex').unlink()
+        gemini_on = ON.replace(
+            '| Reviewer | Codex | Table | High | `--provider codex --model synthetic-table-reviewer --reasoning-level high` |',
+            '| Reviewer | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon --reasoning-level high` |',
+        )
+        self.fleet_md(gemini_on)
+        self.tickets(5)
+        self.change(lambda w: w['branches'].update({'5': 'room/5-synthetic'}))
+        process = self.session('--idle', '20')
+        self.until(lambda: self.records(5) == ['launch-fleet: start checked, branch room/5-synthetic'], 'check',
+                   process)
+        self.green(12, 5)
+        self.comment(5, status.body({
+            'agent': 'builder', 'state': 'done', 'harness': 'Claude Code', 'model': 'Opus 5.5',
+            'skills': 'build-ticket@0.3.0', 'step': 'handed back', 'time': cases.stamp(),
+            'pr': 'https://github.com/%s/pull/12' % REPO}))
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the gemini reviewer', process)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.comment(5, status.body({
+            'agent': 'reviewer', 'state': 'done', 'harness': 'Google Antigravity', 'model': 'Neon high effort',
+            'skills': 'review-ticket@0.5.1', 'step': 'verdict posted', 'time': cases.stamp(),
+            'pr': 'https://github.com/%s/pull/12' % REPO}))
+        out = self.ended(process, 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], LINE.replace('Codex reviews', 'Antigravity reviews'))
+        starts = [json.loads(line)['input'] for line in self.raw.read_text().splitlines()
+                  if json.loads(line)['command'] == 'start']
+        self.assertEqual([(s['skill'], s['harness'], s['model']) for s in starts], [
+            ('build-ticket', 'claude', 'synthetic-builder'),
+            ('review-ticket', 'agy', 'gemini-4-neon'),
+        ])
+        made = self.cards()
+        self.assertEqual(len(made), 1)
+        self.assertEqual(made[0]['body'], self.expected(
+            'Google Antigravity · Neon high effort · other family | driver `local` · review-ticket@0.5.1',
+            'by the fleet at fffffff'))
         self.assert_no_harness_calls()
 
     @catches('catches: session.py suppressing the presence line or posting a run card when Run card is off '

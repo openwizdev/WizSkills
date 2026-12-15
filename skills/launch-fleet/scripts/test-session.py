@@ -3275,6 +3275,43 @@ class Cards(Harness):
         self.assertGreater(made[0]['id'], first)
         self.assertEqual(len(self.comments(12)), 4)
 
+    def flip(self, text):
+        origins = self.env['GIT_CONFIG_KEY_0'][len('url.file://'):-len('/.insteadOf')]
+        bare = os.path.join(origins, REPO + '.git')
+        if text is None:
+            shutil.rmtree(bare)
+            return
+        ident = dict(os.environ, GIT_AUTHOR_NAME='Synthetic', GIT_AUTHOR_EMAIL='synthetic@example.invalid',
+                     GIT_COMMITTER_NAME='Synthetic', GIT_COMMITTER_EMAIL='synthetic@example.invalid',
+                     GIT_INDEX_FILE=os.path.join(origins, '..', 'flip-index'))
+
+        def git(*args, stdin=None):
+            return subprocess.run(['git', '--git-dir', bare, *args], env=ident, input=stdin, check=True,
+                                  capture_output=True, text=True, timeout=60).stdout.strip()
+        blob = git('hash-object', '-w', '--stdin', stdin=text)
+        git('update-index', '--add', '--cacheinfo', '100644,%s,docs/agents/fleet.md' % blob)
+        git('update-ref', 'HEAD', git('commit-tree', git('write-tree'), '-p', 'HEAD', '-m', 'synthetic flip'))
+
+    def test_r3_turning_cards_off_on_the_default_branch_stops_the_next_write_at_once(self):
+        # catches: the consent read served from the 60-second settings cache, so a card is edited after the
+        # owner turned cards off, or written when the fresh read fails (review R3 on #744).
+        self.fleet_md(ON)
+        self.built()
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.assertEqual(self.card('post', REPO, '12', '5', SPEC).returncode, 0)
+        old = self.cards()
+        self.assertEqual(len(old), 1)
+        self.flip(OFF)
+        self.reviewed()
+        off = self.card('post', REPO, '12', '5', SPEC)
+        self.assertEqual((off.returncode, off.stdout), (0, 'run card: none (the Run card row is off)\n'))
+        self.assertEqual(self.cards(), old)
+        self.flip(None)
+        gone = self.card('post', REPO, '12', '5', SPEC)
+        self.assertEqual((gone.returncode, gone.stdout), (1, ''))
+        self.assertIn('docs/agents/fleet.md could not be read; nothing was written', gone.stderr)
+        self.assertEqual(self.cards(), old)
+
     def test_no_row_and_off_post_nothing_and_off_leaves_an_old_card_exactly_as_it_is(self):
         self.built()
         self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
@@ -3394,6 +3431,31 @@ class Cards(Harness):
         self.assertEqual(lines[-1], 'OpenWiz unknown ran this session: 1 started, 0 reviewed, 0 merged. '
                                     'See openwiz.dev/app')
         self.assertTrue(lines[-2].startswith('carry on: '))
+
+    def test_r4_a_changes_review_that_finishes_refreshes_the_card(self):
+        # catches: the card refreshed only at merge admission, so a finished CHANGES review keeps showing
+        # in review with no reviewer on it (review R4 on #744).
+        self.fleet_md(ON)
+        self.tickets(5)
+        self.change(lambda w: w['branches'].update({'5': 'room/5-synthetic'}))
+        process = self.session('--idle', '20')
+        self.until(lambda: self.records(5) == ['launch-fleet: start checked, branch room/5-synthetic'], 'check',
+                   process)
+        self.green(12, 5)
+        self.comment(5, status.body({
+            'agent': 'builder', 'state': 'done', 'harness': 'Claude Code', 'model': 'Opus 5.5',
+            'skills': 'build-ticket@0.3.0', 'step': 'handed back', 'time': cases.stamp(),
+            'pr': 'https://github.com/%s/pull/12' % REPO}))
+        self.until(lambda: self.cards(), 'the first card', process)
+        self.comment(12, 'VERDICT: CHANGES at ' + HEAD)
+        self.reviewed()
+        done = self.expected('Codex · Sol 6.2 · other family | driver `local` · review-ticket@0.5.1', 'waiting')
+        try:
+            self.until(lambda: [c['body'] for c in self.cards()] == [done], 'the refreshed card', process)
+        finally:
+            process.send_signal(signal.SIGINT)
+            process.communicate(timeout=30)
+        self.assertEqual(len(self.cards()), 1)
 
     def test_no_merge_leaves_the_merge_to_the_person_on_the_card(self):
         out = self.ended(self.flow(ON, '--no-merge'), 3)
@@ -3526,6 +3588,8 @@ class Presence(unittest.TestCase):
         self.assertNotIn('<!--', re.sub(r'`[^`\n]*`', '', CONTRACT))
 
     def test_consent_is_one_visible_on_row_and_setup_s_check_reads_it_the_same(self):
+        # catches: an on or off row under a later heading, after a whitespace-only line or loose text, read as
+        # consent by the runtime or by setup's check (review R2 on #744).
         base = '# Fleet settings\n\n## CI checks\n\ntext\n'
         table = '\n## Presence\n\n| Setting | Value |\n| --- | --- |\n'
         read = {
@@ -3533,7 +3597,15 @@ class Presence(unittest.TestCase):
             base + table + '| Run card | on |\n': 'on',
             base + table + '| Run card | on |\n\nWords after it.\n\n## Other\n': 'on',
             base + table + '| Run card | off |\n': 'off',
-            base + '| Run card | off |\n': 'off',
+            base + '| Run card | off |\n': 'refused',
+            base + table + '| Other | x |\n## Later\n| Run card | on |\n': 'refused',
+            base + table + '| Other | x |\n   \n| Run card | on |\n': 'refused',
+            base + table + '\t\n| Run card | on |\n': 'refused',
+            base + table + 'Words\n| Run card | on |\n': 'refused',
+            base + table + '| Other | x |\n## Later\n| Run card | off |\n': 'refused',
+            base + table + '   \n| Run card | off |\n': 'refused',
+            base + table + '| Other | x |\n| Run card | off |\n': 'off',
+            base + table + '| Other | x |\n| Run card | on |\n': 'on',
             base + '| Run card | on |\n': 'refused',
             base + table + '| Run card | `on` |\n': 'refused',
             base + table + '| Run card | yes |\n': 'refused',

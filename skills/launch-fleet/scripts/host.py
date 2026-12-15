@@ -75,6 +75,8 @@ def sibling(name):
 
 
 status, post, ops = sibling('status'), sibling('post'), sibling('ops-starts')
+fallback = sibling('fallback')
+home_settings = sibling('settings')
 SETTING = Path('docs/agents/host.md')
 FLEET_SETTINGS = Path('docs/agents/fleet.md')
 NAME = re.compile(r'[a-z0-9]+(-[a-z0-9]+)*')     # a driver's name, as driver v1's schema has it
@@ -98,6 +100,8 @@ WORKER_ROWS = ('Builder', 'Small builder', 'Fixer', 'Reviewer')
 ROLE_ROWS = {'builder': WORKER_ROWS, 'reviewer': WORKER_ROWS, 'orchestrator': ('Orchestrator',)}
 RECORDS = re.compile(r'openwiz:records v[1-9][0-9]{0,2}')
 MODELS_ROWS = WORKER_ROWS + ('Orchestrator',)
+FALLBACK_ROW = re.compile(r'Reviewer fall-back [1-9][0-9]*')
+USAGE_LIMIT = re.compile(r'\busage limit\b', re.I)
 ROWLESS = 'refused: a Roster start needs --row, naming the Models row its harness and model were picked from'
 FLEET = ('LAUNCH_FLEET_HARNESS', 'LAUNCH_FLEET_MODEL', 'LAUNCH_FLEET_SKILLS')
 WITHHELD = 'withheld, as it held a credential, a private id or a machine path; run the driver by hand'
@@ -111,7 +115,7 @@ KINDS = ('harness', 'host', 'bot')
 ROSTER_ROLES = ('orchestrator', 'builder', 'reviewer', 'helper')
 SKILL_ROLES = {'build-ticket': 'builder', 'review-ticket': 'reviewer', 'launch-fleet': 'orchestrator'}
 NO_ROSTER_REQUESTERS = {'review-ticket': 'reviewer', 'launch-fleet': 'fleet'}
-HARNESS_NAMES = {'claude-code': 'Claude Code', 'codex': 'Codex'}
+HARNESS_NAMES = {'claude-code': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity'}
 ENTRY = re.compile(r'(?=.{1,40}$)[A-Za-z0-9](?:[A-Za-z0-9._-]| (?! ))*(?<=[A-Za-z0-9])')
 LOGIN = re.compile(r'[A-Za-z0-9]+(-[A-Za-z0-9]+)*')
 DRIVER_HARNESS = re.compile(r'[a-z0-9][a-z0-9._-]{0,59}')
@@ -298,7 +302,8 @@ def pick(entries, repo, ticket, role, choice):
         return {'pick': None, 'waits': 'driver', 'look': "roster: driver v1 can't start %s %s; choose another model "
                                                          "in the Models table" % (harness, model)}
     named = HARNESS_NAMES.get(provider, provider)
-    entry = next((e for e in entries if role in e['roles'] and (e['kind'] != 'harness' or e['name'] == named)), None)
+    matches = (named, provider) if provider == 'antigravity' else (named,)
+    entry = next((e for e in entries if role in e['roles'] and (e['kind'] != 'harness' or e['name'] in matches)), None)
     if entry is None:
         return {'pick': None, 'waits': 'roster',
                 'look': 'roster: no entry may take the %s role with %s' % (role, named)}
@@ -311,20 +316,35 @@ def pick(entries, repo, ticket, role, choice):
             'waits': None, 'look': None}
 
 
+def valid_row(row):
+    return row in MODELS_ROWS or bool(FALLBACK_ROW.fullmatch(row))
+
+
+def allowed_row(taking, picked):
+    return picked in ROLE_ROWS.get(taking, ()) or (taking == 'reviewer' and bool(FALLBACK_ROW.fullmatch(picked)))
+
+
 def models_row(text, provider, model, taking, picked):
     rows = [row for row in (roster_cells(line) for line in ops._section(text, 'Models') or []) if row]
     header = rows[0] if rows else []
     own = ROLE_ROWS.get(taking, ())
-    if picked not in own:
+    if not allowed_row(taking, picked):
         raise Outcome("refused: --row %s is not one of the %s role's Models rows: %s" % (picked, taking, ', '.join(own)))
     if not ('Role' in header and 'Model' in header and len(rows) > 2):
         return None
-    found = {}
+    found, next_fb = {}, 1
     for row in rows[2:]:
         if len(row) != len(header):
             continue
         role = row[header.index('Role')]
-        if [c for i, c in enumerate(row) if c and i != header.index('Role')] == ['follows Builder']:
+        if FALLBACK_ROW.fullmatch(role):
+            if role != 'Reviewer fall-back %d' % next_fb:
+                found.pop(role, None)
+                next_fb = 0
+                continue
+            next_fb += 1
+        elif role in ('Small builder', 'Fixer') and [
+                c for i, c in enumerate(row) if c and i != header.index('Role')] == ['follows Builder']:
             found.setdefault(role, 'Builder')
             continue
         words = row[-1][1:-1].split(' ') if len(row[-1]) > 1 and row[-1][0] == row[-1][-1] == '`' else []
@@ -355,6 +375,38 @@ def roster_start(text, entries, repo, n, harness, model, skill, picked):
         raise Outcome("refused: the Models table's Effort for %s %s is not one plain word driver v1 takes: %s"
                       % (provider, model, row[1]))
     return taking, chosen['pick'], row[1]
+
+
+def settings_start(skill, row):
+    try:
+        doc = home_settings.read(allow_reserved=True)
+        if doc is None:
+            return None
+        role_name = home_settings.resolve_role(skill, row)
+        choice = home_settings.for_role(doc, role_name)
+    except home_settings.Refused as e:
+        raise Outcome('refused: %s' % e)
+    except home_settings.Unreadable as e:
+        raise Unreadable(str(e))
+    if not DRIVER_HARNESS.fullmatch(choice['driver_harness']):
+        raise Outcome('refused: home settings harness %s is not one driver v1 takes' % choice['driver_harness'])
+    if not EFFORT.fullmatch(choice['effort']):
+        raise Outcome('refused: home settings effort for roles.%s is not one plain word driver v1 takes: %s'
+                      % (role_name, choice['effort']))
+    return choice
+
+
+def quota_start(repo, n, skill, row, given):
+    try:
+        found = fallback.before_start(repo, n, skill, row)
+    except fallback.Wait as wait:
+        raise Outcome(str(wait))
+    except fallback.Unreadable as e:
+        raise Unreadable(str(e))
+    for line in ([found['line']] if found and found['line'] else []) + (found['notes'] if found else []):
+        print('host.py: %s' % line, file=sys.stderr)
+    start = (found or {}).get('start') or {}
+    return {k: v for k, v in start.items() if k != 'effort' or 'effort' in given}
 
 
 def can(host):
@@ -450,6 +502,18 @@ def builder_env(repo, n, requester):
         raise Unreadable("can't write #%s's gh and git shims in %s (%s)" % (n, folder, type(e).__name__))
     env = dict(os.environ)
     env['PATH'] = '%s%s%s' % (folder, os.pathsep, env.get('PATH', os.defpath))
+    return env
+
+
+def profile_env(profile, base=None):
+    if profile is None:
+        return base
+    try:
+        variable, folder = home_settings.expand_profile(profile, base)
+    except home_settings.Unreadable as e:
+        raise Unreadable(str(e))
+    env = dict(os.environ if base is None else base)
+    env[variable] = folder
     return env
 
 
@@ -619,8 +683,10 @@ def attempt(repo, n, host, command, given):
     except Refused as refusal:
         if cant_set(given, refusal):
             told(repo, n, host, given, logged(repo, n, host, command, refusal))
-        line = "stopped (%s): the %s driver refused #%s's %s 3 times; next: %s" % (FAILED, host, n, command,
-                                                                                public(refusal.next))
+        next_text = public(refusal.next)
+        why_usage = ' (usage limit)' if USAGE_LIMIT.search(refusal.error) and not USAGE_LIMIT.search(next_text) else ''
+        line = "stopped (%s): the %s driver refused #%s's %s 3 times%s; next: %s" % (
+            FAILED, host, n, command, why_usage, next_text)
         try:
             report(repo, n, host, command, logged(repo, n, host, command, refusal), given.get('skill', 'build-ticket'))
         except Exception as e:  # nothing started: the next refusal writes what is missing
@@ -669,9 +735,11 @@ def load(repo):
     if not (isinstance(value, dict) and set(value) == {'repo', 'runs'} and value['repo'] == repo
             and isinstance(value['runs'], dict)
             and all(TICKET.fullmatch(k) and isinstance(v, dict)
-                    and {'host', 'run'} <= set(v) <= {'host', 'role', 'run', 'stopped'}
+                    and {'host', 'run'} <= set(v) <= {'host', 'profile', 'role', 'run', 'settings', 'stopped'}
                     and v.get('stopped', True) is True
                     and v.get('role', 'builder') in ROSTER_ROLES
+                    and ('settings' not in v or (type(v['settings']) is int and v['settings'] >= 1))
+                    and ('profile' not in v or home_settings.validate_profile(v['profile']))
                     and isinstance(v['host'], str) and NAME.fullmatch(v['host'])
                     and isinstance(v['run'], str) and RUN.fullmatch(v['run']) for k, v in value['runs'].items())):
         raise Unreadable('%s is not a runs file for %s' % (path, repo))
@@ -743,6 +811,7 @@ def record(repo, change, label=None):
 
 def main(argv):
     global DRIVER_ENV
+    DRIVER_ENV = None
     if configured():
         os.environ.pop(LEGACY_KEY, None)
     kind = argv[0] if argv else ''
@@ -759,17 +828,37 @@ def main(argv):
     shapes = {'start': (5, 6), 'wake': (3,), 'stop': (3,)}
     skill = argv[5] if kind == 'start' and len(argv) == 6 else 'build-ticket'
     if (len(argv) not in shapes.get(kind, ()) or not REPO.fullmatch(argv[1]) or not TICKET.fullmatch(argv[2])
-            or not NAME.fullmatch(skill) or len(skill) > 60 or row not in (None, *MODELS_ROWS)):
+            or not NAME.fullmatch(skill) or len(skill) > 60 or (row is not None and not valid_row(row))):
         raise Unreadable('usage: which | roster | start OWNER/NAME N HARNESS MODEL [SKILL] [--row ROW] | '
                          'wake OWNER/NAME N | stop OWNER/NAME N')
     repo, n = argv[1], argv[2]
     run = load(repo)['runs'].get(n)
-    taking = picked = effort = None
+    taking = picked = effort = chosen_settings = profile = settings_version = None
+    start_harness, start_model = (argv[3], argv[4]) if kind == 'start' else (None, None)
     if kind == 'start':
+        chosen_settings = settings_start(skill, row)
+        if chosen_settings is not None:
+            start_harness = chosen_settings['driver_harness']
+            start_model = chosen_settings['model']
+            effort = chosen_settings['effort']
+            profile = chosen_settings['profile']
+            settings_version = chosen_settings['version']
+            if profile is not None:
+                profile_env(profile)
         text = setting_text(FLEET_SETTINGS)
         entries = roster(text) if text is not None else None
         if entries is not None:
-            taking, picked, effort = roster_start(text, entries, repo, n, argv[3], argv[4], skill, row)
+            if chosen_settings is not None:
+                taking = SKILL_ROLES.get(skill)
+                if taking is None:
+                    raise Outcome('refused: the Roster gives no role to the %s skill' % skill)
+                matched = pick(entries, repo, int(n), taking, {'provider': chosen_settings['harness'],
+                                                               'model': start_model, 'model_name': start_model})
+                if matched['look']:
+                    raise Outcome(matched['look'])
+                picked = matched['pick']
+            else:
+                taking, picked, effort = roster_start(text, entries, repo, n, argv[3], argv[4], skill, row)
     elif run:
         taking = run.get('role')
     if kind == 'start':
@@ -789,19 +878,27 @@ def main(argv):
         ready(repo)
         if run and not run.get('stopped'):
             raise Outcome(live % (n, run['host']))
-        given = dict({'repository': repo, 'ticket': int(n), 'skill': skill, 'harness': argv[3], 'model': argv[4]},
-                     **({'effort': effort} if effort else {}))
+        given = dict({'repository': repo, 'ticket': int(n), 'skill': skill, 'harness': start_harness,
+                      'model': start_model}, **({'effort': effort} if effort else {}))
+        given.update(quota_start(repo, n, skill, row, given))
         if effort and 'effort' not in can(host):
             told(repo, n, host, given, False)
         if configured():
             DRIVER_ENV = builder_env(repo, n, requester)
+        if profile is not None:
+            DRIVER_ENV = profile_env(profile, DRIVER_ENV)
         token_step(repo, n, requester)
         new = attempt(repo, n, host, 'start', given)
 
         def add(runs):
             if runs.get(n) != run:  # another start saved a run for #N meanwhile
                 raise Outcome('unknown: #%s got a second run, %s on %s; stop one of them' % (n, new, host))
-            runs[n] = dict({'host': host, 'run': new}, **({'role': taking} if picked else {}))
+            entry = dict({'host': host, 'run': new}, **({'role': taking} if picked else {}))
+            if settings_version is not None:
+                entry['settings'] = settings_version
+            if profile is not None:
+                entry['profile'] = profile
+            runs[n] = entry
 
         def label(saved):
             old = saved.pop(n, None)
@@ -814,6 +911,8 @@ def main(argv):
         print('started #%s on %s%s' % (n, host, ' as %s, %s' % (
             picked['note']['harness'], picked['note']['model'][:-len('default effort')] + effort + ' effort'
             if effort else picked['note']['model']) if picked else ''))
+        if settings_version is not None:
+            print('settings: v%d' % settings_version)
         unclear = cleared(repo, n, host, 'started', skill)
         if unclear:
             print(unclear)
@@ -822,6 +921,8 @@ def main(argv):
         raise Outcome('no run: #%s was not started through a driver' % n)
     unclear = None
     if kind == 'wake':
+        if run.get('profile') is not None:
+            DRIVER_ENV = profile_env(run['profile'], DRIVER_ENV)
         token_step(repo, n, requester)
         attempt(repo, n, run['host'], kind, {'run': run['run']})
         unclear = cleared(repo, n, run['host'], 'woke')

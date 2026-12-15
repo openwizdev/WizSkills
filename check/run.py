@@ -10,6 +10,7 @@ if any fails or is missing, 2 on arguments. Python 3.11+ standard library,
 POSIX `sh`; no network, no secret, no file outside the tree.
 """
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -25,16 +26,23 @@ ROOT = Path(__file__).resolve().parent.parent
 # guard below refuses any newly added suite until this list includes it.
 SUITES = {
     'build-ticket': [['python3', '-I', 'skills/build-ticket/scripts/test_ticket.py'],
-                     ['python3', '-I', 'skills/build-ticket/scripts/test_prove.py']],
+                     ['python3', '-I', 'skills/build-ticket/scripts/test_prove.py'],
+                     ['python3', '-I', 'skills/build-ticket/scripts/test_complete.py'],
+                     ['python3', '-I', 'skills/build-ticket/scripts/test-requested-by.py']],
     'triage': [['python3', '-I', 'skills/triage/test/test_find_work.py'],
                ['python3', '-I', 'skills/triage/test/test_public_records.py']],
     'feedback': [['python3', '-I', 'skills/feedback/test/test_feedback.py']],
+    'persona': [['python3', '-I', 'skills/persona/test/local/test_create.py']],
+    'ghost': [['python3', '-I', '-m', 'unittest', 'discover', '-s', 'skills/ghost/tests']],
     'install': [['python3', '-I', 'skills/install/tests/test_first_fleet.py'],
                 ['python3', '-I', 'skills/install/tests/test_doctor.py'],
-                ['python3', '-I', 'skills/install/tests/test_onboarding.py']],
+                ['python3', '-I', 'skills/install/tests/test_onboarding.py'],
+                ['python3', '-I', 'skills/install/scripts/test-demo.py']],
     'huntr': [['sh', 'skills/huntr/scripts/test.sh']],
     'grill': [['sh', 'skills/grill/scripts/test.sh'],
-              ['python3', '-I', 'skills/grill/scripts/test_records.py']],
+              ['python3', '-I', 'skills/grill/scripts/test_records.py'], ['python3', '-I', 'skills/grill/scripts/test_answer.py'],
+              ['python3', '-I', 'skills/grill/scripts/test_picker_rules.py'],
+              ['python3', '-I', 'skills/grill/scripts/test-quick.py']],
     'role-call': [['python3', '-I', 'skills/role-call/scripts/test_channel.py']],
     'diagnose': [['node', '--test', 'skills/diagnose/tests/hitl-loop.test.mjs'],
                  ['python3', '-I', 'skills/diagnose/scripts/test_loop.py']],
@@ -44,9 +52,16 @@ SUITES = {
                     ['python3', '-I', 'skills/dream-cycle/test/test_links.py']],
     'where-are-we': [['python3', '-I', 'skills/where-are-we/test/test_read_github.py']],
     'handoff': [['python3', '-I', 'skills/handoff/test/test_handoff.py']],
+    'close-the-loop': [['python3', '-I', 'skills/close-the-loop/test/test_eval.py']],
+    'home': [['python3', '-I', 'skills/home/tests/test_home.py']],
+    'keys': [['python3', '-I', 'skills/keys/test/test_keys.py'],
+             ['python3', '-I', 'skills/keys/test/test_evals.py']],
+    'settings': [['python3', '-I', 'skills/settings/scripts/test_apply.py'],
+                 ['python3', '-I', 'skills/settings/evals/run.py']],
     'agent-issue': [['python3', '-I', 'skills/agent-issue/test/test_lint.py']],
     'agent-pr': [['python3', '-I', 'skills/agent-pr/test/test_pr.py']],
-    'ask-wiz': [['python3', '-I', 'skills/ask-wiz/test/test_routes.py']],
+    'ask-wiz': [['python3', '-I', 'skills/ask-wiz/test/test_routes.py'],
+                ['python3', '-I', 'skills/ask-wiz/test/persona/test_cases.py']],
     'hill-climb': [['python3', '-I', '-m', 'unittest', 'discover', '-s', 'skills/hill-climb/tests']],
     'setup': [['python3', '-I', 'skills/setup/scripts/test_settings.py']],
     'image': [['python3', '-I', '-m', 'unittest', 'discover', '-s', 'skills/image/tests'],
@@ -64,18 +79,22 @@ SUITES = {
     'wayfind': [['python3', '-I', 'skills/wayfind/test/test_frontier.py']],
     'research': [['python3', '-I', 'skills/research/test/test_workers.py'],
                  ['python3', '-I', 'skills/research/test/test_snapshot_commands.py']],
+    'drivers': [['python3', '-I', '-m', 'unittest', 'discover', '-s', 'skills/drivers/tests']],
     'write-driver': [['python3', '-I', 'skills/write-driver/tests/test_write_driver.py'], ['python3', '-I', 'skills/write-driver/tests/test_eval.py']],
     'launch-fleet': [['sh', 'skills/launch-fleet/scripts/test.sh'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-events.py'],
                      ['python3', '-I', 'skills/launch-fleet/test/ops-protocol/test_protocol.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-effects.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-grants.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-inbox.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-ping.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-records.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-status.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-context.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-ops-starts.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-on1.py'],
                      ['sh', 'skills/launch-fleet/scripts/test-loop.sh'],
+                     ['sh', 'skills/launch-fleet/scripts/test-usage-record.sh'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-limit-replacement.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-limit-recovery.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-post.py'],
@@ -85,6 +104,7 @@ SUITES = {
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-heartbeat.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-ledger.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-host.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-settings.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-session.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-stop-all.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-route.py'],
@@ -93,7 +113,11 @@ SUITES = {
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-snapshot.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-gitread.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-ghcache.py'],
-                     ['env', '-u', 'OPENWIZ_GITHUB_APP_KEY', 'python3', '-I', 'skills/launch-fleet/scripts/test-gh-meter.py']],
+                     ['env', '-u', 'OPENWIZ_GITHUB_APP_KEY', 'python3', '-I', 'skills/launch-fleet/scripts/test-gh-meter.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-propose.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-quota-feed.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-fallback.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-quiet.py']],
     # Not a skill: the check's own version rule and changesets (WS18).
     'check': [['python3', '-I', 'check/test_notice.py'],
               ['python3', '-I', 'check/test_versions.py'],
@@ -105,7 +129,11 @@ SUITES = {
               ['python3', '-I', 'check/test_context_budget.py'],
               ['python3', '-I', 'check/test_packaged_imports.py'],
               ['python3', '-I', 'check/test_packaged_scripts.py'],
-              ['python3', '-I', 'check/test_checkpoints_authority.py']],
+              ['python3', '-I', 'check/test_checkpoints_authority.py'],
+              ['python3', '-I', 'check/test_presence.py']],
+    'tools': [['python3', '-I', 'tools/review-rounds/test_bench.py'],
+              ['python3', '-I', 'tools/comment-check/test_ci.py'],
+              ['python3', '-I', 'tools/comment-check/test_commands.py']],
 }
 
 PARTS = {'launch-fleet': (['sh', 'skills/launch-fleet/scripts/test.sh'], 14)}
@@ -124,14 +152,21 @@ ORIGINAL = "**Source:** new, original to OpenWiz. Not adapted from Matt Pocock's
 SOURCE_LINES = {
     'agent-issue': ORIGINAL,
     'agent-pr': ORIGINAL,
+    'close-the-loop': ORIGINAL,
+    'drivers': ORIGINAL,
     'dream-cycle': ORIGINAL,
     'role-call': ORIGINAL,
     'feedback': ORIGINAL,
+    'ghost': ORIGINAL,
     'hill-climb': ORIGINAL,
+    'home': ORIGINAL,
     'huntr': ORIGINAL,
     'image': ORIGINAL,
     'install': ORIGINAL,
     'jev': ORIGINAL,
+    'keys': ORIGINAL,
+    'persona': ORIGINAL,
+    'settings': ORIGINAL,
     'son-of-anton': ORIGINAL,
     'write-driver': ORIGINAL,
     'where-are-we': "**Source:** dot-context's written plan. Not adapted from Matt Pocock's skills.",
@@ -163,6 +198,7 @@ FRONTMATTER_KEYS = ('name', 'description', 'version')
 DESCRIPTION_MAX = 180
 OPENAI_KEYS = ('display_name', 'short_description')
 
+HOST_SKILLS = ('.agents/skills', '.claude/skills')
 PLUGIN = '.claude-plugin/plugin.json'
 MARKETPLACE = '.claude-plugin/marketplace.json'
 PLUGIN_KEYS = {'name', 'version', 'description', 'author', 'homepage', 'repository',
@@ -196,6 +232,7 @@ def rules(root):
     for name in names:
         skill(root, name, out)
     links(root, out)
+    host_links(root, names, out)
     plugin_version = plugin(root, names, out)
     marketplace(root, plugin_version, out)
     return out
@@ -426,6 +463,37 @@ def links(root, out):
         dirs[:] = [d for d in dirs if not (here / d).is_symlink()]
 
 
+def host_links(root, names, out):
+    expected = set(names)
+    for rel in HOST_SKILLS:
+        folder = root / rel
+        if folder.parent.is_symlink() or folder.is_symlink() or not folder.is_dir():
+            out.add('links', rel, 'the host skills folder is missing')
+            continue
+        try:
+            with os.scandir(folder) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            out.add('links', rel, 'the host skills folder is unreadable')
+            continue
+        seen = set()
+        for entry in entries:
+            at = f'{rel}/{entry.name}'
+            seen.add(entry.name)
+            if entry.name not in expected:
+                out.add('links', at, f'`{entry.name}` is not a carried skill folder')
+                continue
+            target = f'../../skills/{entry.name}'
+            try:
+                actual = os.readlink(entry.path) if entry.is_symlink() else None
+            except OSError:
+                actual = None
+            if actual != target:
+                out.add('links', at, f'symlink must point to `{target}`')
+        for name in sorted(expected - seen):
+            out.add('links', f'{rel}/{name}', f'missing symlink to `../../skills/{name}`')
+
+
 def markdown(path, at, real_root, out):
     text = read(path)
     if text is None:
@@ -569,7 +637,15 @@ def marketplace(root, version, out):
 
 def clean_env():
     return {k: v for k, v in os.environ.items() if k not in ('GH_TOKEN', 'GITHUB_TOKEN',
-            'TEST_ONLY', 'TEST_EXPECTED', 'TEST_PASS', 'TEST_WORKER', 'LIST_CASES')}
+            'TEST_ONLY', 'TEST_EXPECTED', 'TEST_PASS', 'TEST_WORKER', 'LIST_CASES',
+            'WIZSKILLS_UNIT_JOBS', 'WIZSKILLS_UNIT_SHARD')}
+
+
+def check_jobs():
+    raw = os.environ.get('CHECK_JOBS', '').strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return min(4, os.cpu_count() or 1)
 
 
 def command_path(command):
@@ -607,24 +683,25 @@ def unittest_file(path):
 # An isolated interpreter collects each matched file, counts its actual cases,
 # then executes the collection. A successful empty collection is still a failure.
 UNIT_RUNNER = r"""
-import importlib.util, pathlib, sys, unittest
+from concurrent.futures import ThreadPoolExecutor
+import importlib.util, json, os, pathlib, subprocess, sys, tempfile, unittest
 folder, pattern = sys.argv[1:]
 loader = unittest.TestLoader()
 if pattern == 'test*.py':
     suite = loader.discover(folder, pattern=pattern)
 else:
-    # discover ignores filenames such as test-effects.py even with an exact
-    # pattern. Explicitly listed files need a loader that accepts their names.
     spec = importlib.util.spec_from_file_location('listed_suite', pathlib.Path(folder) / pattern)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     suite = loader.loadTestsFromModule(module)
 counts = {}
+cases = []
 def count(item):
     if isinstance(item, unittest.TestSuite):
         for child in item: count(child)
     else:
+        cases.append(item)
         module = sys.modules.get(type(item).__module__)
         file = getattr(module, '__file__', None)
         if file:
@@ -634,8 +711,128 @@ count(suite)
 empty = [p for p in pathlib.Path(folder).glob(pattern) if not counts.get(p.resolve(), 0)]
 for path in sorted(empty):
     print('suite collection: zero tests: ' + path.as_posix(), flush=True)
+if empty:
+    sys.exit(1)
+def unique_case_ids(items):
+    ids = []
+    for item in items:
+        if not isinstance(item, unittest.TestCase) or type(item).__module__.startswith('unittest.loader'):
+            return None
+        try:
+            cid = item.id()
+        except Exception:
+            return None
+        if not isinstance(cid, str) or not cid:
+            return None
+        ids.append(cid)
+    return ids if len(set(ids)) == len(ids) else None
+raw_jobs = os.environ.get('WIZSKILLS_UNIT_JOBS', '1').strip()
+jobs = int(raw_jobs) if raw_jobs.isdigit() and int(raw_jobs) > 0 else 1
+case_ids = unique_case_ids(cases) if jobs > 1 and len(cases) >= max(jobs * 4, 12) else None
+if case_ids is not None:
+    n = min(jobs, len(case_ids))
+    slots = [[cid for i, cid in enumerate(case_ids) if i % n == slot] for slot in range(n)]
+    worker = (
+        "import importlib.util, json, os, pathlib, sys, unittest\n"
+        "folder, pattern = sys.argv[1:]\n"
+        "spec_data = json.loads(pathlib.Path(os.environ['WIZSKILLS_UNIT_SHARD']).read_text(encoding='utf-8'))\n"
+        "assigned = spec_data['assigned']\n"
+        "done_path = pathlib.Path(spec_data['done'])\n"
+        "loader = unittest.TestLoader()\n"
+        "if pattern == 'test*.py':\n"
+        "    suite = loader.discover(folder, pattern=pattern)\n"
+        "else:\n"
+        "    spec = importlib.util.spec_from_file_location('listed_suite', pathlib.Path(folder) / pattern)\n"
+        "    module = importlib.util.module_from_spec(spec)\n"
+        "    sys.modules[spec.name] = module\n"
+        "    spec.loader.exec_module(module)\n"
+        "    suite = loader.loadTestsFromModule(module)\n"
+        "items = []\n"
+        "def walk(x):\n"
+        "    if isinstance(x, unittest.TestSuite):\n"
+        "        for child in x: walk(child)\n"
+        "    else:\n"
+        "        items.append(x)\n"
+        "walk(suite)\n"
+        "by_id = {}\n"
+        "for item in items:\n"
+        "    if not isinstance(item, unittest.TestCase):\n"
+        "        continue\n"
+        "    cid = item.id()\n"
+        "    if not isinstance(cid, str) or not cid or cid in by_id:\n"
+        "        sys.stderr.write(f'suite sharding: non-unique worker case id: {cid!r}\\n')\n"
+        "        sys.exit(1)\n"
+        "    by_id[cid] = item\n"
+        "missing = [cid for cid in assigned if cid not in by_id]\n"
+        "if missing:\n"
+        "    sys.stderr.write(f'suite sharding: missing assigned cases: {missing[:5]}\\n')\n"
+        "    sys.exit(1)\n"
+        "executed = []\n"
+        "class RecordingResult(unittest.TextTestResult):\n"
+        "    def _mark(self, test):\n"
+        "        if isinstance(test, unittest.TestCase):\n"
+        "            executed.append(test.id())\n"
+        "    def addSuccess(self, test):\n"
+        "        super().addSuccess(test); self._mark(test)\n"
+        "    def addError(self, test, err):\n"
+        "        super().addError(test, err); self._mark(test)\n"
+        "    def addFailure(self, test, err):\n"
+        "        super().addFailure(test, err); self._mark(test)\n"
+        "    def addSkip(self, test, reason):\n"
+        "        super().addSkip(test, reason); self._mark(test)\n"
+        "    def addExpectedFailure(self, test, err):\n"
+        "        super().addExpectedFailure(test, err); self._mark(test)\n"
+        "    def addUnexpectedSuccess(self, test):\n"
+        "        super().addUnexpectedSuccess(test); self._mark(test)\n"
+        "mine = [by_id[cid] for cid in assigned]\n"
+        "result = unittest.TextTestRunner(resultclass=RecordingResult).run(unittest.TestSuite(mine))\n"
+        "tmp_done = done_path.with_suffix('.tmp')\n"
+        "tmp_done.write_text(json.dumps(executed), encoding='utf-8')\n"
+        "os.replace(tmp_done, done_path)\n"
+        "sys.exit(0 if result.wasSuccessful() else 1)\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        script = pathlib.Path(tmp) / 'unit_worker.py'
+        script.write_text(worker, encoding='utf-8')
+        done_paths = []
+        spec_paths = []
+        for slot in range(n):
+            done_p = pathlib.Path(tmp) / f'done_{slot}.json'
+            spec_p = pathlib.Path(tmp) / f'spec_{slot}.json'
+            spec_p.write_text(json.dumps({'assigned': slots[slot], 'done': str(done_p)}), encoding='utf-8')
+            done_paths.append(done_p)
+            spec_paths.append(spec_p)
+        def run_slot(slot):
+            env = {**os.environ, 'WIZSKILLS_UNIT_SHARD': str(spec_paths[slot]), 'WIZSKILLS_UNIT_JOBS': '1'}
+            p = subprocess.run([sys.executable, '-I', str(script), folder, pattern],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            return p.returncode, p.stdout
+        with ThreadPoolExecutor(max_workers=n) as pool:
+            outcomes = list(pool.map(run_slot, range(n)))
+        inventory_ok = True
+        all_executed = []
+        for slot, done_p in enumerate(done_paths):
+            try:
+                ran = json.loads(done_p.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                inventory_ok = False
+                continue
+            if (not isinstance(ran, list) or not all(isinstance(x, str) for x in ran)
+                    or len(ran) != len(slots[slot]) or set(ran) != set(slots[slot])):
+                inventory_ok = False
+                continue
+            all_executed.extend(ran)
+        if inventory_ok and (len(all_executed) != len(case_ids) or set(all_executed) != set(case_ids)):
+            inventory_ok = False
+    for _, output in outcomes:
+        if output:
+            sys.stderr.write(output)
+    if not inventory_ok:
+        sys.stderr.write('suite sharding: worker execution did not match collected inventory\n')
+    sys.stderr.flush()
+    sys.exit(0 if inventory_ok and all(code == 0 for code, _ in outcomes) else 1)
 result = unittest.TextTestRunner().run(suite)
-sys.exit(0 if result.wasSuccessful() and not empty else 1)
+sys.exit(0 if result.wasSuccessful() else 1)
 """
 
 
@@ -653,10 +850,16 @@ def unlisted_tests(root):
     covered.update('skills/huntr/scripts/' + name for name in
                    ('gate.test.mjs', 'manifest.test.mjs', 'records.test.mjs', 'controller.test.mjs',
                     'targets.test.mjs', 'findings.test.mjs'))
-    discovered = {p.relative_to(root).as_posix() for p in (root / 'skills').rglob('*')
-                  if p.is_file() and 'fixtures' not in p.parts and
-                  ((p.name.startswith('test') and p.suffix in ('.py', '.sh'))
-                   or p.name.endswith('.test.mjs'))}
+    discovered = set()
+    for folder in ('skills', 'tools'):
+        base = root / folder
+        if base.is_dir():
+            discovered.update(
+                p.relative_to(root).as_posix() for p in base.rglob('*')
+                if p.is_file() and 'fixtures' not in p.relative_to(root).parts and
+                ((p.name.startswith('test') and p.suffix in ('.py', '.sh'))
+                 or p.name.endswith('.test.mjs'))
+            )
     discovered.update(p.relative_to(root).as_posix() for p in (root / 'check').glob('test*.py'))
     return sorted(discovered - covered)
 
@@ -685,17 +888,64 @@ def invocation(root, name, command):
     return {'suite': list(command), 'argv': argv, 'cwd': cwd}
 
 
+def command_weight(root, command):
+    rel, folder = command_path(command)
+    target = root / rel
+    try:
+        if folder:
+            return sum(p.stat().st_size for p in target.glob('test*.py') if p.is_file())
+        return target.stat().st_size
+    except OSError:
+        return 0
+
+
 def suites(root, names=None):
     unlisted = unlisted_tests(root)
     for rel in unlisted:
         print(f'suite inventory: {rel}: unlisted', flush=True)
     failed = bool(unlisted)
+    workers = check_jobs()
+    base_env = clean_env()
     for name, row, commands, env in rows():
         if names is not None and name not in names:
             continue
-        for command in commands:
-            shown = ' '.join(command)
-            run = invocation(root, row, command)
+        specs = [(idx, command, ' '.join(command), invocation(root, row, command))
+                 for idx, command in enumerate(commands)]
+        runnable = [item for item in specs if not isinstance(item[3], str)]
+        if workers > 1 and len(runnable) > 4:
+            def exec_one(item):
+                idx, _, _, run = item
+                argv = [sys.executable if run['argv'][0] == 'python3' else run['argv'][0], *run['argv'][1:]]
+                run_env = {**base_env, **env, 'WIZSKILLS_UNIT_JOBS': '1'}
+                started = time.monotonic()
+                try:
+                    proc = subprocess.run(argv, cwd=root / run['cwd'], env=run_env,
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    return idx, proc.returncode, time.monotonic() - started, proc.stdout
+                except OSError:
+                    return idx, None, time.monotonic() - started, ''
+            ordered = sorted(runnable, key=lambda item: (-command_weight(root, item[1]), item[0]))
+            with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
+                outcomes = {idx: (code, seconds, out) for idx, code, seconds, out in pool.map(exec_one, ordered)}
+            for idx, _, shown, run in specs:
+                if isinstance(run, str):
+                    print(run, flush=True)
+                    failed = True
+                    continue
+                print(f'suite {name}: {shown}: running', flush=True)
+                code, seconds, out = outcomes[idx]
+                if out:
+                    sys.stdout.write(out)
+                    sys.stdout.flush()
+                if code is None:
+                    print(f'suite {name}: {shown}: cannot start', flush=True)
+                    failed = True
+                    continue
+                print(f'suite {name}: {shown}: {"pass" if code == 0 else f"fail ({code})"} in {seconds:.1f}s',
+                      flush=True)
+                failed = failed or code != 0
+            continue
+        for _, _, shown, run in specs:
             if isinstance(run, str):
                 print(run, flush=True)
                 failed = True
@@ -704,7 +954,8 @@ def suites(root, names=None):
             print(f'suite {name}: {shown}: running', flush=True)
             started = time.monotonic()
             try:
-                code = subprocess.run(argv, cwd=root / run['cwd'], env={**clean_env(), **env}).returncode
+                run_env = {**base_env, **env, 'WIZSKILLS_UNIT_JOBS': str(workers)}
+                code = subprocess.run(argv, cwd=root / run['cwd'], env=run_env).returncode
             except OSError:
                 print(f'suite {name}: {shown}: cannot start', flush=True)
                 failed = True
@@ -774,6 +1025,7 @@ def main(argv):
     findings = []
     if 'rules' in selected:
         findings = rules(ROOT)
+        if subprocess.run([sys.executable, '-I', 'tools/egress-audit/prove.py'], cwd=Path(__file__).resolve().parents[1], env=clean_env()).returncode: findings.add('egress', 'tools/egress-audit/allowed.json', 'audit failed')
         for rule, file, line, message in findings:
             print(f'rules: {rule} {file}{f":{line}" if line else ""}: {message}', flush=True)
         print(f'rules: {"pass" if not findings else f"fail ({len(findings)})"}', flush=True)

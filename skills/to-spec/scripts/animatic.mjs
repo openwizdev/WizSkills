@@ -242,13 +242,17 @@ const pad = (i) => String(i + 1).padStart(2, "0");
 const warnings = [];
 try {
   const { chromium } = loadPlaywright();
-  const browser = await chromium.launch({ executablePath: browserPath });
+  const browser = await chromium.launch({
+    executablePath: browserPath,
+    ignoreDefaultArgs: ["--enable-features=CDPScreenshotNewSurface"],
+  });
   try {
     const tab = await browser.newPage({ viewport: { width: WIDTH, height: HEIGHT } });
     for (const [i, m] of moments.entries()) {
       await tab.setContent(page(m.frame));
       const overflow = await tab.evaluate(() => document.body.scrollHeight > innerHeight || document.body.scrollWidth > innerWidth);
       if (overflow) warnings.push(`moment ${i + 1}: the frame overflows; shorten or split it`);
+      await tab.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
       await tab.screenshot({ path: path.join(build, `frame-${pad(i)}.png`) });
     }
   } finally {

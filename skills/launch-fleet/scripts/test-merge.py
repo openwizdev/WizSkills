@@ -35,7 +35,7 @@ TICKETS = 'synthetic-owner/synthetic-tickets'
 # world, so runs side by side never lose a write; FAKE_RACE=N holds each run's first read of
 # issue N's comments until two runs have made it (#1848 R2). A ticket's spec query
 # (RC3, #1831) is answered from the world's `tickets`, by number; a world without them has no spec.
-ROUTER = r'''import fcntl, json, os, subprocess, sys, time
+ROUTER = r'''import fcntl, json, os, re, subprocess, sys, time
 args = sys.argv[1:]
 named = dict(a.split('=', 1) for a in args if a.split('=', 1)[0] in ('owner', 'name'))
 repo = named['owner'] + '/' + named['name'] if len(named) == 2 else None
@@ -136,7 +136,8 @@ if args[:2] == ['api', 'graphql'] and any(a.startswith('query=') and 'enqueuePul
         world['faults']['queue'] = 'fail'
     if not refused and kind not in ('pending', 'blind') and not isinstance(kind, dict):
         added = pr.get('enqueue_at', '2026-11-22T10:25:00Z')
-        pr.update(isInMergeQueue=True, mergeQueueEntry={'headCommit': {'oid': pr['headRefOid']}}, added_at=added,
+        queued_entry = pr.get('enqueue_entry', {'headCommit': {'oid': pr['headRefOid']}})
+        pr.update(isInMergeQueue=True, mergeQueueEntry=queued_entry, added_at=added,
                   enqueued={'id': 'AE' + str(len(world['writes'])), 'createdAt': added,
                             'enqueuer': {'login': world['me']}})
         if kind in ('half', 'half lost'):
@@ -162,6 +163,14 @@ if args[:2] == ['api', 'graphql'] and any(a.startswith('query=') and 'removed: t
             return {k: c.get(k) for k in ('__typename', 'name', 'status', 'conclusion', 'startedAt')}
         return {k: c.get(k) for k in ('__typename', 'context', 'state', 'createdAt')}
     node = {k: pr[k] for k in ('state', 'headRefOid', 'isInMergeQueue', 'mergeCommit', 'mergeQueueEntry')}
+    q_text = next((a.split('=', 1)[1] for a in args if a.startswith('query=')), '')
+    wants_entry_parents = bool(re.search(
+        r'\bmergeQueueEntry\s*\{\s*headCommit\s*\{[^{}]*\bparents\s*\(\s*first\s*:\s*2\s*\)\s*\{\s*nodes\s*\{\s*oid\s*\}\s*\}',
+        q_text))
+    if isinstance(node.get('mergeQueueEntry'), dict) and isinstance(node['mergeQueueEntry'].get('headCommit'), dict):
+        hc = node['mergeQueueEntry']['headCommit']
+        if 'parents' in hc and not wants_entry_parents:
+            node['mergeQueueEntry'] = dict(node['mergeQueueEntry'], headCommit={k: v for k, v in hc.items() if k != 'parents'})
     node['added'] = {'nodes': [{'createdAt': pr['added_at']}] if pr.get('added_at') else []}
     node['removed'] = {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [
         {k: r[k] for k in ('createdAt', 'reason', 'actor')} for r in pr.get('removals', [])]}
@@ -183,12 +192,34 @@ if args[:2] == ['api', 'graphql'] and r.returncode == 0:
     value = json.loads(out)
     node = value['data']['repository']['pullRequest']
     if node is not None:
+        if isinstance(node.get('mergeQueueEntry'), dict) and isinstance(node['mergeQueueEntry'].get('headCommit'), dict):
+            q_text = next((a.split('=', 1)[1] for a in args if a.startswith('query=')), '')
+            wants_entry_parents = bool(re.search(
+                r'\bmergeQueueEntry\s*\{\s*headCommit\s*\{[^{}]*\bparents\s*\(\s*first\s*:\s*2\s*\)\s*\{\s*nodes\s*\{\s*oid\s*\}\s*\}',
+                q_text))
+            hc = node['mergeQueueEntry']['headCommit']
+            if 'parents' in hc and not wants_entry_parents:
+                node['mergeQueueEntry'] = dict(node['mergeQueueEntry'], headCommit={k: v for k, v in hc.items() if k != 'parents'})
         with open(path) as f:
             world = json.load(f)
-        node['closingIssuesReferences'] = {'pageInfo': {'hasNextPage': False}, 'nodes': world['pr'].get('closes', [])}
+        more_closes = bool(world['pr'].get('more_closes', False))
+        node['closingIssuesReferences'] = {'pageInfo': {'hasNextPage': more_closes}, 'nodes': world['pr'].get('closes', [])}
+        query = next((a.split('=', 1)[1] for a in args if a.startswith('query=')), '')
+        if re.search(r'pullRequest\([^)]*\)\s*\{[^{}]*\bbody\b', query):
+            node['body'] = world['pr'].get('body', '')
         node['repository'] = {'nameWithOwner': world['repo']}
         node['id'] = 'PR_synthetic' + str(world['pr']['number'])
-        node['enqueued'] = {'nodes': [world['pr']['enqueued']] if world['pr'].get('enqueued') else []}
+        ev = world['pr'].get('enqueued')
+        if isinstance(ev, dict):
+            ev = dict(ev)
+            m = re.search(r'AddedToMergeQueueEvent\s*\{(?:[^{}]|\{[^{}]*\})*\bactor\s*\{([^}]*)\}', query)
+            if 'actor' in ev:
+                if not m:
+                    ev.pop('actor', None)
+                elif isinstance(ev['actor'], dict):
+                    asked = set(m.group(1).split())
+                    ev['actor'] = {k: v for k, v in ev['actor'].items() if k in asked}
+        node['enqueued'] = {'nodes': [ev] if ev else []}
         node['mergedBy'] = world['pr'].get('mergedBy')
         if world['pr'].get('removals'):
             node['timelineItems'] = {'nodes': [{'createdAt': r['createdAt'], 'reason': r['reason'], 'beforeCommit':
@@ -201,14 +232,59 @@ sys.exit(r.returncode)
 ''' % str(HERE / 'fixtures/fake_github.py')
 
 
+FAKE_OPENWIZ = r'''import json, os, sys
+mode = os.environ['FAKE_TELEMETRY']
+args = sys.argv[1:]
+if args not in (['settings', 'show', 'telemetry', '--json'], ['settings', 'show', '--json']):
+    sys.exit(2)
+if mode == 'true':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show_path', 'path': 'telemetry', 'value': True}))
+    sys.exit(0)
+if mode == 'false':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show_path', 'path': 'telemetry', 'value': False}))
+    sys.exit(0)
+if mode == 'show_true':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show', 'settings': {'telemetry': True}}))
+    sys.exit(0)
+if mode == 'show_false':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show', 'settings': {'telemetry': False}}))
+    sys.exit(0)
+if mode == 'missing':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'missing'}))
+    sys.exit(3)
+if mode == 'unreadable':
+    print('openwiz: Cannot read settings file.', file=sys.stderr)
+    sys.exit(1)
+if mode == 'invalid_json':
+    print('{not json')
+    sys.exit(0)
+if mode == 'wrong_schema':
+    print(json.dumps({'schema': 'other.schema.v1', 'kind': 'show_path', 'path': 'telemetry', 'value': True}))
+    sys.exit(0)
+if mode == 'non_bool':
+    print(json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show_path', 'path': 'telemetry', 'value': 1}))
+    sys.exit(0)
+sys.exit(1)
+'''
+
+
 class World(T.World):
     """T.World with the router as `gh`; `others` maps another repository to its own world."""
 
-    def __init__(self, test, others=None, **extra):
+    def __init__(self, test, others=None, telemetry=True, **extra):
         super().__init__(test, **extra)
         (self.dir / 'router.py').write_text(ROUTER)
         gh = '#!/bin/sh\nexec "%s" -I "%s" "$@"\n' % (sys.executable, self.dir / 'router.py')
         (self.dir / 'bin/gh').write_text(gh)
+        if telemetry == 'absent':
+            self.env['PATH'] = '%s:/usr/bin:/bin' % (self.dir / 'bin')
+        else:
+            mode = 'true' if telemetry is True else ('false' if telemetry is False else str(telemetry))
+            (self.dir / 'openwiz.py').write_text(FAKE_OPENWIZ)
+            ow = self.dir / 'bin/openwiz'
+            ow.write_text('#!/bin/sh\nexec "%s" -I "%s" "$@"\n' % (sys.executable, self.dir / 'openwiz.py'))
+            ow.chmod(0o755)
+            self.env['FAKE_TELEMETRY'] = mode
         self.others = {repo: T.World(test, repo=repo, **value) for repo, value in (others or {}).items()}
         self.env['FAKE_WORLDS'] = json.dumps({r: str(o.path) for r, o in self.others.items()})
         self.env['TMPDIR'] = str(self.dir)
@@ -287,6 +363,52 @@ class Read(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(out.startswith('stop: '), out)
 
+    def test_5323_merge_group_queue_entry_matches_second_parent(self):
+        base, group = '1' * 40, '2' * 40
+        group_entry = {'headCommit': {'oid': group, 'parents': {'nodes': [{'oid': base}, {'oid': HEAD}]}}}
+        for name, entry in [
+            ('merge-group second parent matches head', group_entry),
+            ('direct 2-parent head commit',
+             {'headCommit': {'oid': HEAD, 'parents': {'nodes': [{'oid': base}, {'oid': OTHER}]}}}),
+        ]:
+            with self.subTest(queued=name):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, isInMergeQueue=True, mergeQueueEntry=entry))
+                self.assertEqual(w.run('merge.py', 'read', REPO, 7, HEAD), (0, 'queued'))
+
+        for name, entry in [
+            ('merge-group second parent is another head',
+             {'headCommit': {'oid': group, 'parents': {'nodes': [{'oid': base}, {'oid': OTHER}]}}}),
+            ('first-parent-only match refused',
+             {'headCommit': {'oid': group, 'parents': {'nodes': [{'oid': HEAD}, {'oid': OTHER}]}}}),
+            ('single-parent commit whose parent is head refused',
+             {'headCommit': {'oid': group, 'parents': {'nodes': [{'oid': HEAD}]}}}),
+            ('null headCommit stays pending', {'headCommit': None}),
+            ('null parents stays pending', {'headCommit': {'oid': HEAD, 'parents': None}}),
+            ('non-list parents nodes stays pending', {'headCommit': {'oid': HEAD, 'parents': {'nodes': 'bad'}}}),
+            ('malformed parent sha stays pending',
+             {'headCommit': {'oid': group, 'parents': {'nodes': [{'oid': base}, {'oid': 'not-a-sha'}]}}}),
+            ('three parents stays pending',
+             {'headCommit': {'oid': HEAD, 'parents': {'nodes': [{'oid': base}, {'oid': HEAD}, {'oid': OTHER}]}}}),
+        ]:
+            with self.subTest(refused=name):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, isInMergeQueue=True, mergeQueueEntry=entry))
+                code, out = w.run('merge.py', 'read', REPO, 7, HEAD)
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith('pending: its queue facts disagree '), out)
+
+        with self.subTest(end_to_end='enqueue read-back records receipt on merge-group entry'):
+            w = World(self, pr=pr(isMergeQueueEnabled=True, enqueue_entry=group_entry))
+            project(w, PRINTS)
+            receipt = 'launch-fleet: merge queued %s: APPROVE 1 and plan approval 2' % HEAD
+            code, out = w.run('merge.py', 'merge', REPO, 7, HEAD, 'check,privacy',
+                              'APPROVE 1 and plan approval 2', '--ticket', '12', cwd=w.dir / 'project')
+            self.assertEqual((code, out), (0, 'queued; recorded 5001'))
+            self.assertEqual(w.writes(), [{'enqueue': 'PR_synthetic7', 'head': HEAD}, {'post': 7, 'body': receipt}])
+            code2, out2 = w.run('merge.py', 'merge', REPO, 7, HEAD, 'check,privacy',
+                                'APPROVE 1 and plan approval 2', '--ticket', '12', cwd=w.dir / 'project')
+            self.assertEqual((code2, out2), (0, 'queued; the queue merges it or lets it go'))
+            self.assertEqual(len(w.writes()), 2)
+
 
 class Admit(unittest.TestCase):
     def test_admission(self):
@@ -305,6 +427,71 @@ class Admit(unittest.TestCase):
         for value, checks, want in cases:
             with self.subTest(want=want):
                 self.assertEqual(World(self, pr=value).run('merge.py', 'admit', REPO, 7, HEAD, checks), (0, want))
+
+    def test_admission_uses_latest_run_per_check_name_and_fails_closed(self):
+        cancelled_then_green = pr(isMergeQueueEnabled=True, checks=[
+            {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'check', 'status': 'COMPLETED',
+             'conclusion': 'CANCELLED', 'startedAt': '2026-11-29T01:18:49Z'},
+            {'__typename': 'CheckRun', 'databaseId': 102, 'name': 'check', 'status': 'COMPLETED',
+             'conclusion': 'SUCCESS', 'startedAt': '2026-11-29T01:19:01Z'},
+        ])
+        green_then_failed = pr(isMergeQueueEnabled=True, checks=[
+            {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'check', 'status': 'COMPLETED',
+             'conclusion': 'SUCCESS', 'startedAt': '2026-11-29T01:18:49Z'},
+            {'__typename': 'CheckRun', 'databaseId': 102, 'name': 'check', 'status': 'COMPLETED',
+             'conclusion': 'FAILURE', 'startedAt': '2026-11-29T01:19:01Z'},
+        ])
+        green_then_queued = pr(isMergeQueueEnabled=True, checks=[
+            {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'check', 'status': 'COMPLETED',
+             'conclusion': 'SUCCESS', 'startedAt': '2026-11-29T01:18:49Z'},
+            {'__typename': 'CheckRun', 'databaseId': 102, 'name': 'check', 'status': 'QUEUED',
+             'conclusion': None, 'startedAt': None},
+        ])
+        status_green_then_failed = pr(isMergeQueueEnabled=True, checks=[
+            {'__typename': 'StatusContext', 'context': 'privacy', 'state': 'SUCCESS',
+             'createdAt': '2026-11-29T01:18:00Z'},
+            {'__typename': 'StatusContext', 'context': 'privacy', 'state': 'FAILURE',
+             'createdAt': '2026-11-29T01:19:00Z'},
+        ])
+        unordered_duplicate = pr(isMergeQueueEnabled=True, checks=[
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'},
+            {'__typename': 'CheckRun', 'name': 'check', 'status': 'COMPLETED', 'conclusion': 'FAILURE'},
+        ])
+        cases = [
+            (cancelled_then_green, 'check', 'admit: the merge queue re-tests it on the latest main'),
+            (green_then_failed, 'check', 'wait: not every required check is green on it: check'),
+            (green_then_queued, 'check', 'wait: not every required check is green on it: check'),
+            (status_green_then_failed, 'privacy', 'wait: not every required check is green on it: privacy'),
+            (unordered_duplicate, 'check', 'wait: not every required check is green on it: check'),
+        ]
+        for value, checks, want in cases:
+            with self.subTest(want=want):
+                self.assertEqual(World(self, pr=value).run('merge.py', 'admit', REPO, 7, HEAD, checks), (0, want))
+
+    def test_snapshot_paginates_check_contexts_across_pages_and_refuses_head_movement(self):
+        page1 = [{'__typename': 'CheckRun', 'databaseId': i, 'name': f'shard-{i}',
+                  'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'startedAt': '2026-11-29T01:18:00Z'}
+                 for i in range(1, 51)]
+        page2 = [
+            {'__typename': 'CheckRun', 'databaseId': 51, 'name': 'check',
+             'status': 'COMPLETED', 'conclusion': 'SUCCESS', 'startedAt': '2026-11-29T01:19:00Z'},
+            {'__typename': 'StatusContext', 'context': 'privacy',
+             'state': 'SUCCESS', 'createdAt': '2026-11-29T01:19:05Z'},
+        ]
+        paginated = pr(isMergeQueueEnabled=True, check_pages=[
+            {'nodes': page1, 'hasNextPage': True, 'endCursor': 'cursor-1'},
+            {'nodes': page2, 'hasNextPage': False, 'endCursor': None},
+        ])
+        self.assertEqual(World(self, pr=paginated).run('merge.py', 'admit', REPO, 7, HEAD, 'check,privacy'),
+                         (0, 'admit: the merge queue re-tests it on the latest main'))
+
+        moved = pr(isMergeQueueEnabled=True, check_pages=[
+            {'nodes': page1, 'hasNextPage': True, 'endCursor': 'cursor-1'},
+            {'nodes': page2, 'hasNextPage': False, 'endCursor': None, 'headRefOid': OTHER, 'oid': OTHER},
+        ])
+        code, out = World(self, pr=moved).run('merge.py', 'admit', REPO, 7, HEAD, 'check,privacy')
+        self.assertEqual(code, 1)
+        self.assertTrue(out.startswith('stop: '), out)
 
 
 class Merge(unittest.TestCase):
@@ -400,7 +587,11 @@ class Cost(unittest.TestCase):
                 self.assertEqual(w.writes(), [])
 
     def test_an_unavailable_cost_is_posted_unknown_never_zero(self):
+        apostrophe = ('import sys\n'
+                      'print("cost: PR #7\'s closing tickets could not be read; nothing printed", file=sys.stderr)\n'
+                      'sys.exit(1)\n')
         for script, reason in ((REFUSES, 'PR #7 closes more than one ticket'),
+                               (apostrophe, "PR #7's closing tickets could not be read"),
                                ('print("Ticket #13 cost (PR #7): builder 0 credits")\n', 'unexpected cost output'),
                                ('import sys\nprint("oops thr' + '_synx", file=sys.stderr)\nsys.exit(1)\n',
                                 'the cost command failed')):
@@ -416,6 +607,75 @@ class Cost(unittest.TestCase):
         project(w, PRINTS)
         self.assertEqual(self.cost(w), (0, 'cost posted 5001'))
         self.assertEqual(w.bodies(12)[-1], 'launch-fleet: cost: ' + LINE)
+
+
+class CostTelemetry(unittest.TestCase):
+    def merge(self, w, *extra):
+        return w.run('merge.py', 'merge', REPO, 7, HEAD, 'check', 'APPROVE 1 and plan approval 2', *extra,
+                     cwd=w.dir / 'project')
+
+    def marker_script(self, marker):
+        return f'from pathlib import Path\nPath({str(marker)!r}).write_text("ran")\n' + PRINTS
+
+    def test_telemetry_off_skips_cost_report_and_keeps_merge_and_settle_working(self):
+        w = World(self, pr=pr(), telemetry=False)
+        marker = w.dir / 'cost-ran'
+        project(w, self.marker_script(marker))
+        code, out = self.merge(w, '--ticket', 12, '--base-rule-checked')
+        self.assertEqual((code, out), (0, 'merged %s; cost skipped: telemetry off' % ('f' * 40)))
+        self.assertEqual(w.load()['pr']['state'], 'MERGED')
+        self.assertEqual(w.bodies(12), [])
+        self.assertFalse(marker.exists(), 'cost_line.py must not run when telemetry is off')
+        receipt = comment(4000, 'launch-fleet: merge queued %s: APPROVE 1 and plan approval 2' % HEAD)
+        w2 = World(self, pr=pr(state='MERGED', mergeCommit={'oid': 'c' * 40}), comments={'7': [receipt]}, telemetry=False)
+        project(w2, PRINTS)
+        code2, out2 = w2.run('merge.py', 'settle', REPO, 7, 12, cwd=w2.dir / 'project')
+        self.assertEqual((code2, out2), (0, 'cost skipped: telemetry off'))
+        self.assertEqual(w2.bodies(12), [])
+        _, settled = Documented().archive_rule()
+        self.assertTrue(any(out2.startswith(prefix) for prefix in settled), (out2, settled))
+
+    def test_missing_or_unreadable_settings_grants_no_telemetry_opt_in(self):
+        for mode in ('missing', 'absent', 'unreadable', 'invalid_json', 'wrong_schema', 'non_bool', 'show_false'):
+            with self.subTest(mode=mode):
+                w = World(self, pr=pr(state='MERGED', mergeCommit={'oid': 'c' * 40}), telemetry=mode)
+                marker = w.dir / 'cost-ran'
+                project(w, self.marker_script(marker))
+                code, out = w.run('merge.py', 'cost', REPO, 7, HEAD, 12, cwd=w.dir / 'project')
+                self.assertEqual((code, out), (0, 'cost skipped: telemetry off'))
+                self.assertEqual(w.bodies(12), [])
+                self.assertFalse(marker.exists())
+
+    def test_telemetry_off_still_posts_landed_comment_and_refuses_unmerged_cost(self):
+        dest = 'openwizdev/OpenWiz'
+        brief = {'number': 9106, 'user': {'login': 'openwiz[bot]'}, 'body': 'Fix it.\n\nReport: #9101'}
+        report = {'number': 9101, 'labels': [{'name': 'feedback'}], 'milestone': {'title': '0.2.0'}, 'body': 'Bug'}
+        w = World(self, repo=dest, telemetry=False,
+                  pr=pr(number=9201, state='MERGED', mergeCommit={'oid': 'c' * 40},
+                        closes=[{'number': 9106, 'body': brief['body'], 'repository': {'nameWithOwner': dest}}]),
+                  issues={'9106': brief, '9101': report})
+        project(w, PRINTS)
+        code, out = w.run('merge.py', 'cost', dest, 9201, HEAD, 9106, cwd=w.dir / 'project')
+        self.assertEqual((code, out), (0, 'cost skipped: telemetry off; landed posted 5001 on openwizdev/OpenWiz#9101'))
+        self.assertEqual(w.bodies(9106), [])
+        self.assertEqual(w.bodies(9101), ['Landed: the fix for this report merged in openwizdev/OpenWiz#9201 and will ship in OpenWiz 0.2.0.'])
+        unmerged = World(self, pr=pr(), telemetry='missing')
+        project(unmerged, PRINTS)
+        code2, out2 = unmerged.run('merge.py', 'cost', REPO, 7, HEAD, 12, cwd=unmerged.dir / 'project')
+        self.assertEqual(code2, 1)
+        self.assertTrue(out2.startswith('refused: '), out2)
+
+    def test_telemetry_enabled_posts_cost_report_once(self):
+        for mode in (True, 'show_true'):
+            with self.subTest(mode=mode):
+                w = World(self, pr=pr(), telemetry=mode)
+                project(w, PRINTS)
+                code, out = self.merge(w, '--ticket', 12, '--base-rule-checked')
+                self.assertEqual((code, out), (0, 'merged %s; cost posted 5001' % ('f' * 40)))
+                self.assertEqual(w.bodies(12), ['launch-fleet: cost: ' + LINE])
+                code2, out2 = self.merge(w, '--ticket', 12, '--base-rule-checked')
+                self.assertEqual((code2, out2), (0, 'merged %s; cost already posted 5001' % ('f' * 40)))
+                self.assertEqual(w.bodies(12), ['launch-fleet: cost: ' + LINE])
 
 
 
@@ -1060,6 +1320,31 @@ class Queue(unittest.TestCase):
         project(w, PRINTS)
         self.assertEqual(w.run('merge.py', 'settle', REPO, 7, 12, cwd=w.dir / 'project'), (0, 'no queued merge'))
         self.assertEqual(w.writes(), [])
+
+    def test_an_app_enqueued_merge_with_null_enqueuer_still_settles_its_cost(self):
+        for name, actor in (('bot actor', {'__typename': 'Bot', 'login': 'openwiz'}),
+                            ('owner actor', {'__typename': 'User', 'login': 'synthetic-owner'})):
+            with self.subTest(allowed=name):
+                w = World(self, pr=pr(state='MERGED', mergeCommit={'oid': 'c' * 40},
+                                      enqueued={'enqueuer': None, 'actor': actor}))
+                project(w, PRINTS)
+                settle = lambda: w.run('merge.py', 'settle', REPO, 7, 12, cwd=w.dir / 'project')
+                self.assertEqual(settle(), (0, 'cost posted 5001'))
+                self.assertEqual(w.bodies(12), ['launch-fleet: cost: ' + LINE])
+                self.assertEqual(settle(), (0, 'cost already posted 5001'))
+                self.assertEqual(w.bodies(7), [])
+        for name, enqueued in (
+                ('other bot actor', {'enqueuer': None, 'actor': {'__typename': 'Bot', 'login': 'other-app'}}),
+                ('user with app slug', {'enqueuer': None, 'actor': {'__typename': 'User', 'login': 'openwiz'}}),
+                ('null actor', {'enqueuer': None, 'actor': None}),
+                ('outsider enqueuer overrides bot actor',
+                 {'enqueuer': {'login': 'someone-else'}, 'actor': {'__typename': 'Bot', 'login': 'openwiz'}})):
+            with self.subTest(refused=name):
+                w = World(self, pr=pr(state='MERGED', mergeCommit={'oid': 'c' * 40}, enqueued=enqueued))
+                project(w, PRINTS)
+                self.assertEqual(w.run('merge.py', 'settle', REPO, 7, 12, cwd=w.dir / 'project'),
+                                 (0, 'no queued merge'))
+                self.assertEqual(w.writes(), [])
 
     def test_an_earlier_heads_removal_never_blocks_the_replacement_head(self):
         left = {'createdAt': '2026-01-01T00:00:00Z', 'reason': 'failed checks', 'beforeCommit': {'oid': OTHER}}
@@ -1835,6 +2120,18 @@ class WizSkillsRoute(unittest.TestCase):
         self.assertEqual(w.writes(), [{'enqueue': 'PR_synthetic7', 'head': HEAD}, {'post': 7, 'body': receipt}])
         self.assertEqual((w.bodies(7), w.others[DEST].writes()), ([receipt], []))
 
+    def test_a_pending_enqueue_through_the_documented_route_writes_no_receipt(self):
+        argv, text = self.route()
+        w = World(self, repo=SKILLS, fleet_md=text, comments={'7': []},
+                  pr=pr(isMergeQueueEnabled=True, closes=closes((DEST, 12))),
+                  others={DEST: {'comments': {'12': []}}}, faults={'enqueue': 'pending'})
+        root = project(w, PRINTS)
+        r = subprocess.run(argv, capture_output=True, text=True, env=w.env, cwd=root, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.strip().startswith('pending: '), r.stdout)
+        self.assertEqual(w.writes(), [{'enqueue': 'PR_synthetic7', 'head': HEAD}])
+        self.assertEqual((w.bodies(7), w.others[DEST].writes()), ([], []))
+
     def test_before_the_queue_is_on_it_prints_the_fallback_line_and_writes_nothing(self):
         argv, text = self.route()
         fallback = re.search(r'While `merge\.py` prints `([^`]+)`', text)
@@ -1921,6 +2218,55 @@ class Drops(unittest.TestCase):
         self.assertEqual(w.bodies(7)[-1], 'launch-fleet: merge dropped %s: failed_checks at 2026-11-22T10:30:00Z' % HEAD)
         self.assertEqual(self.merge(w), (1, 'blocked: dropped twice at this head; recorded 5003'))
         self.assertEqual(len(self.enqueues(w)), 1)
+
+    def test_app_bot_actor_with_null_enqueuer_is_recognized_in_tied_and_retried(self):
+        green = [run_of('SUCCESS', '2026-11-22T09:40:00Z')]
+        removal = {'createdAt': REMOVED_AT, 'reason': 'failed_checks', 'actor': BOT}
+        bot_actor = {'__typename': 'Bot', 'login': 'openwiz'}
+
+        with self.subTest('tied accepts Bot actor when enqueuer is null'):
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[removal],
+                                  enqueued={'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': None, 'actor': bot_actor}),
+                      comments={'7': []})
+            project(w, PRINTS)
+            self.assertEqual(self.merge(w), (0, 'dropped; recorded 5001'))
+
+        with self.subTest('tied stays pending when both enqueuer and actor are null'):
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[removal],
+                                  enqueued={'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': None, 'actor': None}),
+                      comments={'7': []})
+            project(w, PRINTS)
+            code, out = self.merge(w)
+            self.assertEqual(code, 0, out)
+            self.assertTrue(out.startswith('pending: '), out)
+
+        with self.subTest('tied does not attribute User actor with app slug or outsider enqueuer to the fleet'):
+            for enqueued in (
+                {'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': None,
+                 'actor': {'__typename': 'User', 'login': 'openwiz'}},
+                {'id': 'AE1', 'createdAt': QUEUED_AT, 'enqueuer': {'login': 'someone-else'}, 'actor': bot_actor},
+            ):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[removal], enqueued=enqueued),
+                          comments={'7': []})
+                project(w, PRINTS)
+                code, out = self.merge(w)
+                self.assertEqual((code, out), (0, 'queued; recorded 5001'))
+
+        with self.subTest('retried accepts Bot actor when enqueuer is null'):
+            again = {'createdAt': '2026-11-22T10:30:00Z', 'reason': 'failed_checks', 'actor': BOT, 'hidden': True}
+            w = self.world(checks=[run_of('SUCCESS', '2026-11-22T10:20:00Z')], recorded=True, faults={'enqueue': again})
+            receipt, drop = w.bodies(7)
+            self.add(w, comment(4002, drop))
+            self.merge(w)
+            value = w.load()
+            value['comments']['7'][-1]['created_at'] = '2026-11-22T10:24:00Z'
+            w.save(value)
+            self.change(w, enqueued={'id': 'AE9', 'createdAt': '2026-11-22T10:25:00Z',
+                                     'enqueuer': None, 'actor': bot_actor},
+                        added_at='2026-11-22T10:25:00Z')
+            self.assertEqual(self.merge(w), (0, 'dropped; recorded 5002'))
+            self.assertEqual(w.bodies(7), [receipt, drop, CLAIMED,
+                                           'launch-fleet: merge dropped %s: failed_checks at 2026-11-22T10:30:00Z' % HEAD])
 
     def test_a_merge_conflict_or_a_persons_removal_blocks_with_no_enqueue(self):
         for reason, actor, why in [
@@ -2446,6 +2792,207 @@ class Drops(unittest.TestCase):
         self.assertEqual(self.merge(w), (1, 'unknown: the commit that left the merge queue could not be read; '
                                             'nothing was enqueued or recorded, so run it again next wake'))
         self.assertEqual(w.writes(), [])
+
+
+class SharedCheckEvaluation(unittest.TestCase):
+    def test_zero_start_time_is_rejected_by_merge_check_evaluation(self):
+        spec = importlib.util.spec_from_file_location('merge_zero_time', HERE / 'merge.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertIsNone(mod.iso_stamp('0001-01-01T00:00:00Z'))
+        success = {'__typename': 'CheckRun', 'name': 'ci', 'status': 'COMPLETED',
+                   'conclusion': 'SUCCESS', 'startedAt': '2026-01-01T00:00:00Z'}
+        queued = {'__typename': 'CheckRun', 'name': 'ci', 'status': 'QUEUED',
+                  'conclusion': None, 'startedAt': '0001-01-01T00:00:00Z'}
+        self.assertIsNone(mod.latest_check([queued, success]))
+
+
+class CommaCheckNames(unittest.TestCase):
+    COMMA_CHECK = 'Build, links, resources and privacy'
+
+    def comma_pr(self, **extra):
+        checks = [{'__typename': 'CheckRun', 'name': self.COMMA_CHECK, 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]
+        return pr(checks=checks, **extra)
+
+    def test_admit_and_merge_accept_comma_check_name_via_json_and_check_flag(self):
+        want_admit = 'base rule: no merge queue; mergeable: MERGEABLE'
+        for args in (
+            [json.dumps([self.COMMA_CHECK])],
+            ['--check', self.COMMA_CHECK],
+        ):
+            with self.subTest(admit=args):
+                w = World(self, pr=self.comma_pr())
+                self.assertEqual(w.run('merge.py', 'admit', REPO, 7, HEAD, *args), (0, want_admit))
+            with self.subTest(merge=args):
+                w = World(self, pr=self.comma_pr())
+                project(w, PRINTS)
+                code, out = w.run('merge.py', 'merge', REPO, 7, HEAD, *args,
+                                  'APPROVE 1 and plan approval 2', '--ticket', 12, '--base-rule-checked')
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith('merged '), out)
+            with self.subTest(cross_repo_merge=args):
+                w = World(self, pr=self.comma_pr(closes=closes((TICKETS, 12))),
+                          comments={'7': [], '12': []},
+                          others={TICKETS: {'pr': pr(headRefOid=OTHER), 'comments': {'7': [], '12': []}}})
+                project(w, PRINTS)
+                code, out = w.run('merge.py', 'merge', TICKETS, f'{REPO}#7', HEAD, *args,
+                                  'APPROVE 1 and plan approval 2', '--ticket', 12, '--base-rule-checked')
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith('merged '), out)
+
+    def test_malformed_checks_refused_with_exit_2_without_reads(self):
+        for bad in (
+            ['admit', REPO, '7', HEAD, ''],
+            ['admit', REPO, '7', HEAD, 'ci,,privacy'],
+            ['admit', REPO, '7', HEAD, 'ci,ci'],
+            ['admit', REPO, '7', HEAD, '[]'],
+            ['admit', REPO, '7', HEAD, '["a","a"]'],
+            ['admit', REPO, '7', HEAD, '["a",""]'],
+            ['admit', REPO, '7', HEAD, '[bad'],
+            ['admit', REPO, '7', HEAD, '--check'],
+            ['admit', REPO, '7', HEAD, '--check', ''],
+            ['admit', REPO, '7', HEAD, '--check', 'a', '--check', 'a'],
+            ['merge', REPO, '7', HEAD, 'check', '--check', 'other', 'APPROVE 1', '--ticket', '12'],
+        ):
+            with self.subTest(bad=bad):
+                w = World(self, pr=self.comma_pr())
+                code, out = w.run('merge.py', *bad)
+                self.assertEqual(code, 2, (bad, out))
+                self.assertEqual(w.writes(), [])
+
+
+class PartOfTicketLinks(unittest.TestCase):
+    def world(self, body, *, closing=(), queue=True, **pr_changes):
+        decoy = pr(headRefOid=OTHER, isMergeQueueEnabled=True, closes=closes((TICKETS, 12)))
+        w = World(self, pr=pr(isMergeQueueEnabled=queue, closes=closes(*closing), body=body, **pr_changes),
+                  comments={'7': [], '12': []}, others={TICKETS: {'pr': decoy, 'comments': {'7': [], '12': []}}})
+        project(w, PRINTS)
+        return w
+
+    def test_part_of_and_refs_admit_merge_queue_direct_merge_look_and_cost(self):
+        for label, body in (
+            ('part_of', f'Part of {TICKETS}#12\n\n## Summary\n'),
+            ('refs_crlf_padded', f'  Refs\t{TICKETS}#12 \r\n\r\n## Summary\r\n'),
+            ('part_of_case_variant', f'Part of {TICKETS.upper()}#12\n'),
+        ):
+            with self.subTest(queued=label):
+                w = self.world(body, queue=True)
+                receipt = f'launch-fleet: merge queued {HEAD}: APPROVE 1 and plan approval 2'
+                self.assertEqual(
+                    w.run('merge.py', 'merge', TICKETS, f'{REPO}#7', HEAD, 'check',
+                          'APPROVE 1 and plan approval 2', '--ticket', '12', cwd=w.dir / 'project'),
+                    (0, 'queued; recorded 5001'),
+                )
+                self.assertEqual(w.writes(), [{'enqueue': 'PR_synthetic7', 'head': HEAD}, {'post': 7, 'body': receipt}])
+            with self.subTest(direct_and_look=label):
+                w = self.world(body, queue=False)
+                self.assertEqual(
+                    w.run('merge.py', 'look', TICKETS, f'{REPO}#7', HEAD, '--ticket', '12'),
+                    (0, f'flows: {TICKETS}#12 has no spec'),
+                )
+                code, out = w.run('merge.py', 'merge', TICKETS, f'{REPO}#7', HEAD, 'check',
+                                  'APPROVE 1 and plan approval 2', '--ticket', '12', '--base-rule-checked',
+                                  cwd=w.dir / 'project')
+                self.assertEqual((code, out), (0, f'merged {"f" * 40}; cost posted 5001'))
+                self.assertEqual(len(w.others[TICKETS].bodies(12)), 1)
+
+    def test_closing_and_explicit_same_ticket_with_different_case_deduplicates(self):
+        w = self.world(f'Part of {TICKETS.upper()}#12\nRefs {TICKETS}#12\n', closing=((TICKETS, 12),), queue=True)
+        self.assertEqual(
+            w.run('merge.py', 'look', REPO, 7, HEAD, '--ticket', '12'),
+            (0, f'flows: {TICKETS}#12 has no spec'),
+        )
+
+    def test_part_of_does_not_post_landed_report_notice(self):
+        dest = 'openwizdev/OpenWiz'
+        w = World(self, repo=REPO,
+                  pr=pr(state='MERGED', mergeCommit={'oid': 'c' * 40}, closes=[], body=f'Part of {dest}#9106\n'),
+                  comments={'7': []},
+                  others={dest: {'issues': {'9106': brief(9106), '9101': REPORT}, 'comments': {'9106': [], '9101': []}}})
+        project(w, PRINTS)
+        code, out = w.run('merge.py', 'cost', dest, f'{REPO}#7', HEAD, '9106', cwd=w.dir / 'project')
+        self.assertEqual((code, out), (0, 'cost posted 5001'))
+        self.assertEqual(len(w.others[dest].bodies(9106)), 1)
+        self.assertEqual(w.others[dest].bodies(9101), [])
+
+    def test_malformed_fenced_unqualified_and_ambiguous_explicit_links_fail_closed(self):
+        bad_bodies = {
+            'unqualified_part_of': 'Part of #12\n',
+            'unqualified_refs': 'Refs #12\n',
+            'trailing_period': f'Part of {TICKETS}#12.\n',
+            'trailing_tokens': f'Part of {TICKETS}#12 and #13\n',
+            'inline_prose': f'See Part of {TICKETS}#12\n',
+            'negated': f'Not Part of {TICKETS}#12\n',
+            'backtick_fence': f'## Notes\n\n```markdown\nPart of {TICKETS}#12\n```\n',
+            'tilde_fence': f'## Notes\n\n~~~\nRefs {TICKETS}#12\n~~~\n',
+            'wrong_repo': f'Part of {REPO}#12\n',
+            'wrong_number': f'Part of {TICKETS}#13\n',
+        }
+        for name, body in bad_bodies.items():
+            with self.subTest(bad=name):
+                w = self.world(body, queue=True)
+                self.assertEqual(
+                    w.run('merge.py', 'merge', TICKETS, f'{REPO}#7', HEAD, 'check',
+                          'APPROVE 1 and plan approval 2', '--ticket', '12', cwd=w.dir / 'project'),
+                    (1, f'refused: PR #7 does not close {TICKETS}#12'),
+                )
+                self.assertEqual((w.writes(), w.others[TICKETS].writes()), ([], []))
+
+        with self.subTest('ambiguous_bare_ticket_across_repos'):
+            w = self.world(f'Part of {TICKETS}#12\nPart of {REPO}#12\n', queue=True)
+            self.assertEqual(
+                w.run('merge.py', 'look', REPO, 7, HEAD, '--ticket', '12'),
+                (1, 'refused: PR #7 closes two issues numbered 12; name it as OWNER/NAME#12'),
+            )
+
+        with self.subTest('truncated_closing_refs_still_fails_closed'):
+            w = self.world(f'Part of {TICKETS}#12\n', queue=True, more_closes=True)
+            self.assertEqual(
+                w.run('merge.py', 'look', TICKETS, f'{REPO}#7', HEAD, '--ticket', '12'),
+                (1, 'refused: the issues PR #7 closes could not be read whole'),
+            )
+
+    def test_list_nested_fences_and_indented_code_blocks_fail_closed_while_padded_links_pass(self):
+        rejected = {
+            'numbered_list_4sp_fence': f'1. Example:\n\n    ```text\n    Part of {TICKETS}#12\n    ```\n',
+            'numbered_list_two_digit_fence': f'10. Example:\n\n    ```\n    Part of {TICKETS}#12\n    ```\n',
+            'nested_list_tilde_fence': f'- Outer\n  1. Inner\n\n     ~~~\n     Refs {TICKETS}#12\n     ~~~\n',
+            'list_tab_indented_fence': f'1. Example:\n\n\t```\n\tPart of {TICKETS}#12\n\t```\n',
+            'ordered_marker_same_line_fence': f'1. ```text\n   Part of {TICKETS}#12\n   ```\n',
+            'bullet_marker_same_line_tilde_fence': f'- ~~~\n  Refs {TICKETS}#12\n  ~~~\n',
+            'indented_code_4sp': f'## Example\n\n    Part of {TICKETS}#12\n',
+            'indented_code_after_heading': f'## Example\n    Part of {TICKETS}#12\n',
+            'indented_code_tab': f'\tRefs {TICKETS}#12\n',
+            'list_indented_code': f'1. Example:\n\n       Part of {TICKETS}#12\n',
+        }
+        for name, body in rejected.items():
+            with self.subTest(rejected=name):
+                w = self.world(body, queue=True)
+                self.assertEqual(
+                    w.run('merge.py', 'look', TICKETS, f'{REPO}#7', HEAD, '--ticket', '12'),
+                    (1, f'refused: PR #7 does not close {TICKETS}#12'),
+                )
+                self.assertEqual((w.writes(), w.others[TICKETS].writes()), ([], []))
+
+        admitted = {
+            'three_space_padded_standalone': f'   Part of {TICKETS}#12 \n',
+            'after_closed_list_fence': (
+                f'10. Example:\n\n    ```\n    Part of {REPO}#99\n    ```\n\nPart of {TICKETS}#12\n'
+            ),
+            'after_unclosed_list_fence_ended_by_dedent': (
+                f'1. ```text\n   Part of {REPO}#99\n\nPart of {TICKETS}#12\n'
+            ),
+            'after_indented_code_containing_backticks': (
+                f'Example:\n\n    ```\n    not a fence\n\n  Refs {TICKETS}#12 \n'
+            ),
+        }
+        for name, body in admitted.items():
+            with self.subTest(admitted=name):
+                w = self.world(body, queue=False)
+                self.assertEqual(
+                    w.run('merge.py', 'look', TICKETS, f'{REPO}#7', HEAD, '--ticket', '12'),
+                    (0, f'flows: {TICKETS}#12 has no spec'),
+                )
 
 
 if __name__ == '__main__':

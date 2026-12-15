@@ -1,0 +1,3 @@
+interface:
+  display_name: "Home"
+  short_description: "Boot Wiz, check the home machine and read loop status"

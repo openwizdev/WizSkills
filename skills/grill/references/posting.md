@@ -1,6 +1,9 @@
 # Post one grill question
 
-The host posts. Nothing in this skill calls Slack. The channel and the mentions live in [channel.json](../../role-call/channel.json). Read them from there.
+From the project root, run `python3 -I "<installed-role-call>/scripts/channel.py" role-call` before the first question.
+On success with empty output, ask the first question directly in the current conversation, or to the fleet counterpart. Keep this check silent and use the same path for later questions and the alignment summary.
+On a read error, ask to fix the project settings before posting.
+On success with a payload, follow [role-call](../../role-call/SKILL.md) from its posting step using that payload, then use the steps below for Slack. Run the formatter from the same project root each time.
 
 1. Write the one saved question to a private file. It has one `➡️` line.
 2. Run `python3 -I "<installed-role-call>/scripts/channel.py" question --id <ID> --body-file <file>`.

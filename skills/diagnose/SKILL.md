@@ -1,7 +1,7 @@
 ---
 name: diagnose
 description: Find the cause of a hard bug or regression. Use when stuck on a known bug, unexplained test failure, flaky CI or performance regression.
-version: 0.2.3
+version: 0.2.4
 ---
 
 # Diagnose

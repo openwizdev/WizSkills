@@ -1,7 +1,7 @@
 ---
 name: son-of-anton
 description: Attack your own factory through huntr's attack mode and file proven issues. Use when the Son of Anton loop fires or someone asks to attack or red-team their factory.
-version: 0.1.0
+version: 0.2.0
 ---
 
 # son-of-anton

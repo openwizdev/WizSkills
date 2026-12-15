@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import math
 import re
 import shutil
 import subprocess
 import sys
 
-COMMAND_LINE = re.compile(r'^\s{2,}market(?:\s|$)')
-SECTION_HEADER = re.compile(r'^(?:commands|subcommands)\s*:', re.I)
+DEFAULT_HELP_TIMEOUT = 15.0
+DEFAULT_SEARCH_TIMEOUT = 75.0
+
+USAGE_HEADER = re.compile(r'^usage\s*:', re.I)
+COMMANDS_HEADER = re.compile(r'^(?:commands|subcommands)\s*:', re.I)
+USAGE_MARKET_SEARCH = re.compile(r'^\s+openwiz\s+market\s+search(?:\s|$)')
+COMMAND_MARKET_LINE = re.compile(r'^\s{2,}(?:openwiz\s+)?market(?:\s|$)')
 
 
 def non_negative_int(raw):
@@ -30,26 +36,91 @@ def positive_int(raw):
     return value
 
 
-def has_market_command(help_text):
-    in_commands = False
-    saw_section = False
-    for line in help_text.splitlines():
-        if SECTION_HEADER.match(line.strip()):
-            in_commands = True
-            saw_section = True
+def positive_float(raw):
+    try:
+        value = float(raw)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError('must be a positive number') from err
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError('must be a positive number')
+    return value
+
+
+def catalogue_has_market_search(text):
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get('commands'), list):
+        return None
+    if data.get('schema') not in (None, 'openwiz.cli.v1'):
+        return None
+    if data.get('kind') not in (None, 'catalogue'):
+        return None
+    for entry in data['commands']:
+        if not isinstance(entry, dict):
             continue
-        if in_commands:
-            if not line.strip():
-                in_commands = False
-                continue
-            if not line[0].isspace():
-                in_commands = False
-                continue
-            if COMMAND_LINE.match(line):
+        argv = entry.get('argv')
+        if isinstance(argv, list):
+            if argv == ['market', 'search']:
                 return True
-    if saw_section:
+            continue
+        if entry.get('name') == 'market.search':
+            return True
+    return False
+
+
+def help_lists_market_search(help_text):
+    section = None
+    for line in help_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            section = None
+            continue
+        if USAGE_HEADER.match(stripped):
+            section = 'usage'
+            if USAGE_MARKET_SEARCH.match(' ' + stripped.split(':', 1)[1].lstrip()):
+                return True
+            continue
+        if COMMANDS_HEADER.match(stripped):
+            section = 'commands'
+            continue
+        if not line[0].isspace():
+            section = None
+            continue
+        if section == 'usage' and USAGE_MARKET_SEARCH.match(line):
+            return True
+        if section == 'commands' and COMMAND_MARKET_LINE.match(line):
+            return True
+    return False
+
+
+def probe_market_search(exe, help_timeout):
+    try:
+        cat = subprocess.run(
+            [exe, 'help', '--agent'],
+            capture_output=True,
+            text=True,
+            timeout=help_timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return False
-    return any(COMMAND_LINE.match(line) for line in help_text.splitlines())
+    if cat.returncode == 0:
+        found = catalogue_has_market_search(cat.stdout)
+        if found is not None:
+            return found
+    try:
+        probe = subprocess.run(
+            [exe, '--help'],
+            capture_output=True,
+            text=True,
+            timeout=help_timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if probe.returncode != 0:
+        return False
+    return help_lists_market_search(probe.stdout + '\n' + probe.stderr)
 
 
 def cmd_decide(args):
@@ -83,17 +154,7 @@ def cmd_market(args):
     if not exe:
         print(json.dumps({'available': False, 'skipped': True, 'results': []}))
         return 0
-    try:
-        probe = subprocess.run(
-            [exe, '--help'],
-            capture_output=True,
-            text=True,
-            timeout=args.timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        print(json.dumps({'available': False, 'skipped': True, 'results': []}))
-        return 0
-    if probe.returncode != 0 or not has_market_command(probe.stdout + '\n' + probe.stderr):
+    if not probe_market_search(exe, args.help_timeout):
         print(json.dumps({'available': False, 'skipped': True, 'results': []}))
         return 0
     try:
@@ -134,7 +195,8 @@ def main(argv=None):
     p_market = sub.add_parser('market')
     p_market.add_argument('--query', required=True)
     p_market.add_argument('--openwiz', default=None)
-    p_market.add_argument('--timeout', type=positive_int, default=15)
+    p_market.add_argument('--timeout', type=positive_float, default=DEFAULT_SEARCH_TIMEOUT)
+    p_market.add_argument('--help-timeout', type=positive_float, default=DEFAULT_HELP_TIMEOUT)
     p_market.set_defaults(func=cmd_market)
 
     args = parser.parse_args(argv)

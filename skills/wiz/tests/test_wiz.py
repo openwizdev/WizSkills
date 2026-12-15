@@ -156,7 +156,7 @@ class WizSkillTests(unittest.TestCase):
             self.assertEqual(proc.stderr, '')
             self.assertEqual(json.loads(proc.stdout), {'available': False, 'skipped': True, 'results': []})
             calls = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
-            self.assertEqual(calls, [['--help']])
+            self.assertEqual(calls, [['help', '--agent'], ['--help']])
 
             prose_log = root / 'prose-calls.jsonl'
             prose_dir = root / 'prose'
@@ -171,7 +171,7 @@ class WizSkillTests(unittest.TestCase):
             self.assertEqual(prose_proc.returncode, 0, prose_proc.stderr)
             self.assertEqual(json.loads(prose_proc.stdout), {'available': False, 'skipped': True, 'results': []})
             prose_calls = [json.loads(line) for line in prose_log.read_text(encoding='utf-8').splitlines()]
-            self.assertEqual(prose_calls, [['--help']])
+            self.assertEqual(prose_calls, [['help', '--agent'], ['--help']])
 
             missing = run_wiz('market', '--openwiz', str(root / 'absent-openwiz'), '--query', 'linear')
             self.assertEqual(missing.returncode, 0, missing.stderr)
@@ -197,8 +197,10 @@ class WizSkillTests(unittest.TestCase):
                     })
             calls = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()]
             self.assertEqual(calls, [
+                ['help', '--agent'],
                 ['--help'],
                 ['market', 'search', '--json', '--', 'github review'],
+                ['help', '--agent'],
                 ['--help'],
                 ['market', 'search', '--json', '--', "-x 'quoted' query"],
             ])

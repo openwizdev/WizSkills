@@ -220,6 +220,7 @@ TICKET='number
               nodes {
                 commit {
                   oid message committedDate
+                  parents(first: 2) { totalCount nodes { oid message } }
                   statusCheckRollup {
                     state
                     contexts(first: 20) {
@@ -247,7 +248,7 @@ COMMENT_PAGE='pageInfo { hasPreviousPage startCursor }
         nodes { fullDatabaseId createdAt updatedAt body author { __typename login } }'
 ISSUE_FACTS='number id title state stateReason body updatedAt
       labels(first: 20) { pageInfo { hasNextPage } nodes { name } }
-      blockedBy(first: 20) { pageInfo { hasNextPage } nodes { number id state } }
+      blockedBy(first: 100) { pageInfo { hasNextPage } nodes { number id state } }
       comments(last: 100) {'"$COMMENT_PAGE"'}'
 FACTS_QUERY=''
 
@@ -1106,10 +1107,11 @@ specs() {
 # moving the spec's key (Sol R1 on #248).
 quiet() {
   [ -n "$CACHE" ] || return 0
-  jqw 'def settled: any(records[]; .r | test("^archived\\b"))
-         or ((.comments.pageInfo.hasPreviousPage | not) and (records | length) == 0
-             and (.closedByPullRequestsReferences.pageInfo.hasNextPage | not)
-             and all(.closedByPullRequestsReferences.nodes[]; (.comments.pageInfo.hasPreviousPage | not) and (records | length) == 0));
+  jqw 'def settled: (has_open_pr | not) and ([reopen_due] | length) == 0
+         and (any(records[]; .r | test("^archived\\b"))
+           or ((.comments.pageInfo.hasPreviousPage | not) and (records | length) == 0
+               and (.closedByPullRequestsReferences.pageInfo.hasNextPage | not)
+               and all(.closedByPullRequestsReferences.nodes[]; (.comments.pageInfo.hasPreviousPage | not) and (records | length) == 0)));
        $W.specs[] | select((latest(.) == null or planned_done(.)) and all(.subIssues.nodes[]; .state == "CLOSED" and settled) and ([spec_lines] | length) == 0) | .number' \
     > "$TMP/quiet.txt" || die "can't list the quiet specs"
   while read -r s total closed updated; do
@@ -1212,7 +1214,8 @@ wake_world() {
         partial: true, subIssues: {pageInfo: {hasNextPage: false}, nodes: (map(del(.parent)) | unique_by(.number))}})' \
     "$TMP/items.txt" > "$TMP/partial.json" || die "can't read the tickets named"
   jq -s --arg l "$label" '[.[] | select(.parent == null and .subIssuesSummary.total == 0 and (any(.labels.nodes[]; .name == $l or .name == "held")
-        or any(.comments.nodes[]; (.body | split("\n")[0]) | test("^launch-fleet: release starting "))))]
+        or any(.comments.nodes[]; (.body | split("\n")[0]) | test("^launch-fleet: release starting "))
+        or any(.comments.nodes[]; (.body | gsub("\r"; "") | split("\n")) | any(.[]; test("^\\s*\\*\\*Approved on its own by ")))))]
     | unique_by(.number)' "$TMP/items.txt" > "$TMP/singles.json" || die "can't read the issues named"
   # The specs of the tickets named that could start.
   cp "$TMP/partial.json" "$TMP/specs.json" && printf '[]' > "$TMP/followups.json" || die "can't write"
@@ -1256,6 +1259,8 @@ singles() {
     search "repo:$REPO is:issue label:\"$single_label\" no:parent-issue" "$TMP/search-items.txt" \
       "issues outside specs" "issues outside specs, so a start or an archive could be missed"
   done
+  search "repo:$REPO is:issue is:open linked:pr no:parent-issue" "$TMP/search-items.txt" \
+    "issues outside specs" "issues outside specs, so a start or an archive could be missed"
   sort -u "$TMP/search-items.txt" > "$TMP/search-items.sorted" \
     && mv "$TMP/search-items.sorted" "$TMP/search-items.txt" || die "can't deduplicate the issues outside specs"
   # All search pages share one pool; a slow page cannot strand readers.
@@ -1383,6 +1388,20 @@ def short: gsub(long_ref; if (.o | ascii_downcase) == $W.repo then "#\(.n)" else
 def foreign: [scan(long_ref) | select((.[0] | ascii_downcase) != $W.repo) | "\(.[0])#\(.[1])"] | unique;
 def first_text: ([lines[] | select(test("\\S"))] | first) // "";
 def first_line: first_text | short;
+def unfenced_lines:
+  foreach lines[] as $line
+    (null;
+     . as $open
+     | ([$line | capture("^ {0,3}(?<fence>`{3,}|~{3,})(?<tail>.*)$")] | first) as $mark
+     | if $open == null then $mark.fence
+       elif ($mark.fence // "" | startswith($open)) and ($mark.tail | test("^\\s*$")) then null
+       else $open end;
+     if . == null then $line else empty end);
+def has_head_verdict($head):
+  test("VERDICT:"; "i") and any(
+    unfenced_lines
+    | capture("^ {0,3}(?:[-*] +)?(?:\\*\\*|`)?VERDICT:(?:\\*\\*)? +(?:APPROVE|CHANGES)(?:\\*\\*)? +at +`?(?<commit>[0-9a-f]{7,40})`?(?:\\*\\*|`)?\\s*$"; "i");
+    (.commit | ascii_downcase) as $prefix | $head | ascii_downcase | startswith($prefix));
 def rec: (first_line | sub("^\\s+"; "")) as $l
   | if ($l | startswith("launch-fleet:")) then ($l | ltrimstr("launch-fleet:") | sub("^\\s+"; "") | sub("\\s+$"; "")) else null end;
 def review_retry_claim:
@@ -1391,6 +1410,8 @@ def review_retry_claim:
 # In a claim ($W.claim: {n, id}), the claimed issue'"'"'s records are those older
 # than the claim: the state the claim was made against.
 def item_repo: (.repository.nameWithOwner // $W.repo) | ascii_downcase;
+def pr_ref: (.repository.nameWithOwner // "") as $o
+  | if $o == "" or ($o | ascii_downcase) == $W.repo then "#\(.number)" else "\($o)#\(.number)" end;
 def records: .number as $n | item_repo as $repo
   | [.comments.nodes[] | (.body | rec) as $r | select($r != null)
     | {id: .databaseId, at: .createdAt, edited: (.updatedAt // .createdAt), thread: .resolvedThread, archiveThread: .archiveThread, error: .recordError, closed: (.reviewClosed // false), givenUp: (.givenUp // false), r: $r,
@@ -1416,19 +1437,27 @@ def latest_check:
     group_by(.createdAt) | last | unique | if length == 1 then .[0] else null end
   else null end;
 def ci_failed: among(["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
-def required_ci:
-  . as $r
-  | [$W.checks[] as $n
-     | [$r.contexts.nodes[]? | select((.name // .context) == $n)] | latest_check
-     | if . == null then "pending"
-       elif .__typename == "CheckRun" and .status != "COMPLETED" then "pending"
-       else (.conclusion // .state) as $s
-         | if $s == "SUCCESS" then "green"
-           elif ($s | ci_failed) then "failed"
-           else "pending" end end] as $states
-  | if any($states[]; . == "failed") then "failed"
-    elif all($states[]; . == "green") then "green"
-    else "pending" end;
+def repo_checks($p):
+  ($p | item_repo) as $r
+  | if $r == $W.repo then $W.checks
+    elif ($W.checksIn // {}) | has($r) then $W.checksIn[$r]
+    else null end;
+def required_ci($checks):
+  if $checks == null or ($checks | length) == 0 then "unreadable"
+  else
+    . as $r
+    | [$checks[] as $n
+       | [$r.contexts.nodes[]? | select((.name // .context) == $n)] | latest_check
+       | if . == null then "pending"
+         elif .__typename == "CheckRun" and .status != "COMPLETED" then "pending"
+         else (.conclusion // .state) as $s
+           | if $s == "SUCCESS" then "green"
+             elif ($s | ci_failed) then "failed"
+             else "pending" end end] as $states
+    | if any($states[]; . == "failed") then "failed"
+      elif all($states[]; . == "green") then "green"
+      else "pending" end
+  end;
 
 # A start or review CloudRoom refused is tried again 10 minutes after the
 # refusal, not sooner (ClosedWiz#259): the refusal'"'"'s record is itself one of
@@ -1440,6 +1469,19 @@ def required_ci:
 # being tried, and waits the same 10 minutes, so the batch retries together.
 def refused_lately($last; $k): $last != null and ($last.r | test("^" + $k + " (refused|not tried)\\b"))
   and ($W.now - ($last.edited | fromdateiso8601)) < 600;
+def refusal_usage_family:
+  if . == null then null
+  else
+    ([.r | capture("^review refused [0-9a-f]{40}: (?<f>[A-Za-z0-9._-]+) usage limit\\s*$"; "i") | .f | ascii_downcase] | first) as $f
+    | if $f == null then null
+      elif $f == "codex" or $f == "gpt" then "gpt"
+      elif $f == "claude" or $f == "claude-code" then "claude"
+      elif $f == "gemini" or $f == "antigravity" then "gemini"
+      else $f end
+  end;
+def usage_limit_fallback_due($here; $last):
+  ($last | refusal_usage_family) as $fam
+  | $fam != null and (any($here[]; .id < $last.id and (. | refusal_usage_family) == $fam) | not);
 # A "look" line for #$n, unless one was raised already (its record "look: <why>").
 def look($n; $rs; $why): ($why | gsub("\\bthr_[A-Za-z0-9][A-Za-z0-9_-]*"; "[private thread]")) as $why | if any($rs[]; (.r | gsub("\\bthr_[A-Za-z0-9][A-Za-z0-9_-]*"; "[private thread]")) == "look: \($why)") then empty else "look #\($n): \($why)" end;
 
@@ -1546,8 +1588,24 @@ def follow_up($s): any(labels[]; . == "polish")
       | test("^Follow-up of #[0-9]+ \\(spec #\($s.number)\\)"));
 # The fleet contract'"'"'s (contracts/fleet.v1.md) "held" label: a held ticket never starts.
 def labelled_held: any(labels[]; . == "held");
-def verified_merge: any(.closedByPullRequestsReferences.nodes[]?; .merged == true and .baseRefName == $W.default);
+def scope_tickets: [$W.specs[].subIssues.nodes[], $W.singles[], ($W.active // [])[]];
+def open_prs: [.closedByPullRequestsReferences.nodes[]? | select(.state == "OPEN")];
+def has_open_pr: any(.closedByPullRequestsReferences.nodes[]?; .state == "OPEN");
+def reopen_due: . as $t
+  | .closedByPullRequestsReferences.nodes[]?
+  | select(.state == "CLOSED" and (.headRefOid | type) == "string" and (.comments.nodes | type) == "array") | . as $q
+  | select(($t | open_prs | any(item_repo == ($q | item_repo))) | not)
+  | ([records[] | select(.r | test("^re-test (starting|sent|failed) " + $q.headRefOid + "\\b"))] | max_by(.id)) as $cl
+  # Only an unfinished claim ("starting", not yet edited to sent or failed)
+  # owns a closure, and only one within 10 minutes of it: the loop
+  # closes right after claiming. Any other closure is someone'"'"'s choice.
+  | select($cl != null and ($cl.r | test("^re-test starting ")) and ($q.closedAt | type) == "string"
+           and $q.closedAt >= $cl.at and (($q.closedAt | fromdateiso8601) - ($cl.at | fromdateiso8601)) < 600)
+  | "reopen \($q | pr_ref) for #\($t.number) at \($q.headRefOid): closed by its re-test (comment \($cl.id)) and not reopened; reopen it";
+def any_merged: any(.closedByPullRequestsReferences.nodes[]?; .merged == true and .baseRefName == $W.default);
+def verified_merge: any_merged and (has_open_pr | not) and ([reopen_due] | length) == 0;
 def merged_ok: .state == "CLOSED" and verified_merge;
+def closed_continuing($s): .state == "CLOSED" and is_approved($s) and any_merged and (has_open_pr or ([reopen_due] | length) > 0);
 # A person can finish a blocker without a PR, with evidence on that ticket.
 # Agent tickets retain the verified-merge requirement, even with both labels.
 def person_labelled: .labels.pageInfo.hasNextPage == false
@@ -1557,7 +1615,11 @@ def completion_record: any(.comments.nodes[]?; (.body | rec // "") | test("^comp
 # #641: only a close as completed can complete person work. Not planned,
 # duplicate, or a reason that could not be read, completes nothing.
 def closed_completed: .state == "CLOSED" and .stateReason == "COMPLETED";
-def blocker_done: merged_ok or (closed_completed and person_labelled and completion_record);
+def blocker_has_open_pr:
+  . as $d
+  | has_open_pr or (([scope_tickets[] | select(.number == $d.number and (.id | type) == "string" and .id == $d.node_id)] | first) as $b
+                    | $b != null and (($b | has_open_pr) or ([$b | reopen_due] | length) > 0));
+def blocker_done: (merged_ok and (blocker_has_open_pr | not)) or (closed_completed and person_labelled and completion_record);
 def completion_request:
   if .state == "CLOSED" and person_labelled and (closed_completed | not) then
     records as $rs | look(.number; $rs; "closed person ticket was closed as \(.stateReason // "unknown" | ascii_downcase | gsub("_"; " ")), so it completes nothing")
@@ -1576,7 +1638,7 @@ def planned_done($s): latest($s) as $a
                else $r.label == $W.labels["ready-for-agent"] and verified_merge end)));
 def stall_why($s; $r): if any($s.subIssues.nodes[]; .number == $r.number) | not then "planned #\($r.number) is not a sub-issue of the spec"
   else $s.subIssues.nodes[] | select(.number == $r.number)
-    | if .state == "CLOSED" and (verified_merge | not) then "planned #\(.number) is closed without a verified merge"
+    | if .state == "CLOSED" and (any_merged | not) then "planned #\(.number) is closed without a verified merge"
       else empty end
   end;
 # A stalled planned row, once: only a "look: <the same reason>" record settles
@@ -1589,7 +1651,6 @@ def stall_lines($a): . as $s | records as $rs
     | "look #\($s.number): \(.)"
     end;
 
-def open_prs: [.closedByPullRequestsReferences.nodes[] | select(.state == "OPEN")];
 def start: records as $rs
   | [$rs[] | kind("started|start checked")] as $live
   | [$rs[] | kind("starting")] as $claims
@@ -1622,10 +1683,11 @@ def looks: [
   (records[] | select(.error != null) | .error),
   (if .comments.pageInfo.hasPreviousPage then history_why else empty end),
   (if .labels.pageInfo.hasNextPage then "more than 20 labels" else empty end),
-  (if .blockedBy.pageInfo.hasNextPage then "more than 20 blockers" else empty end),
+  (if .blockedBy.pageInfo.hasNextPage then "more than 100 blockers" else empty end),
   (if .closedByPullRequestsReferences.pageInfo.hasNextPage then "more than 5 linked pull requests" else empty end),
   (if start.state == "duplicate" then "more than one builder is recorded as started" else empty end),
-  (open_prs as $o | if ($o | length) > 1 then "more than one open pull request: \($o | map("#\(.number)") | join(", "))" else empty end)];
+  (open_prs | group_by(item_repo)[] | select(length > 1)
+   | "more than one open pull request: \(map(pr_ref) | join(", "))")];
 
 # Contracts: inline declarations and historical plan-graph heading sections.
 # Keep reading both forms until the orchestrator migrates the old tickets;
@@ -1714,10 +1776,14 @@ def release_due($s): release_candidate($s)
 # blocker is read here with owned paths, neither the blocker'"'"'s owned paths
 # nor the line'"'"'s files hold an input the ticket relies on, and the two
 # tickets'"'"' owned paths don'"'"'t clash. Anything else is hard.
-def scope_tickets: [$W.specs[].subIssues.nodes[], $W.singles[], ($W.active // [])[]];
+# #5832: a bullet in this repository whose only path is a bare `changes/` (or
+# `changes`) is that ticket'"'"'s own changelog line, so it reads as
+# `changes/<its number>.md` and keeps its `(shared` flag; every other bullet,
+# and one in another repository, reads as written.
 def owned_read:
   def drop_notes: gsub("(?<code>`[^`]*`)|\\((?:`[^`]*`|[^()`])*\\)"; .code // "");
-  ((.body // "") | split("\n")) as $l
+  .number as $num
+  | ((.body // "") | split("\n")) as $l
   | ([range(0; $l | length) | select($l[.] | rtrimstr("\r") | test("^## Owned paths\\s*$"))] | first) as $h
   | if $h == null then [] else
       ([$l[$h + 1:][] | rtrimstr("\r")] | (([to_entries[] | select(.value | startswith("## ")) | .key] | first) // length) as $e | .[:$e]
@@ -1733,8 +1799,11 @@ def owned_read:
                | if ($ps | length) == 0 then {bad: $b}
                  else $ps[] | (rtrimstr("/") | split("/")) as $parts
                    | if startswith("/") or any($parts[]; . == "" or . == "." or . == "..") or contains(" ") then {bad: $b}
-                     else {repo: (if $repo != null then $repo | ascii_downcase else $W.repo end),
-                           path: ., shared: ($b | contains("(shared"))} end end end] end end;
+                     else (if $repo != null then $repo | ascii_downcase else $W.repo end) as $r
+                       | {repo: $r,
+                          path: (if $r == $W.repo and ($ps | length) == 1 and (. == "changes/" or . == "changes")
+                                   and ($num | type) == "number" then "changes/\($num).md" else . end),
+                          shared: ($b | contains("(shared"))} end end end] end end;
 def owned_paths: owned_read | if any(.[]; has("bad")) then null else . end;
 def owned_unread: [owned_read[] | .bad // empty] | first;
 # fnmatch.fnmatchcase, as approve.py matches a path segment: * ? [seq] [!seq].
@@ -1815,7 +1884,7 @@ def unrefused_ready($s): ready($s) and (refused_lately(start.last; "start") | no
 # a builder, so it holds a colliding start as a running one does.
 def history_unread: .comments.pageInfo.hasPreviousPage == true;
 def running_clash: . as $t | owned_paths as $mine
-  | any(scope_tickets[] | select(.number != $t.number and .state == "OPEN" and (building or history_unread)); paths_clash($mine; owned_paths));
+  | any(scope_tickets[] | select(.number != $t.number and ((.state == "OPEN" and (building or history_unread)) or (.state == "CLOSED" and any_merged and (has_open_pr or ([reopen_due] | length) > 0)))); paths_clash($mine; owned_paths));
 def may_start($s): unrefused_ready($s) and (.number as $n | any(($W.selected // [])[]; . == $n));
 # A fleet thread'"'"'s takeover (ClosedWiz#192) starts a builder too, so it keeps
 # every gate of an ordinary start (Sol R1 on #1517): approved and current,
@@ -1915,12 +1984,11 @@ def clash($mine; $theirs):
     elif any($theirs[]; is_test) and any($mine[]; is_doc | not) then
       {files: [$theirs[] | select(is_test)], why: " (tests that may read its files)"}
     else null end;
-def pr_ref: (.repository.nameWithOwner // "") as $o
-  | if $o == "" or ($o | ascii_downcase) == $W.repo then "#\(.number)" else "\($o)#\(.number)" end;
 def guard($p; $at; $rs; $head; $c):
   # Each required check'"'"'s latest run, as required_ci picks it (latest_check).
-  [$W.checks[] as $n | [$c.statusCheckRollup.contexts.nodes[]? | select((.name // .context) == $n)] | latest_check] as $latest
-  | if any($latest[]; . == null or (.conclusion // .state) != "SUCCESS") then empty
+  (repo_checks($p) // []) as $checks
+  | [$checks[] as $n | [$c.statusCheckRollup.contexts.nodes[]? | select((.name // .context) == $n)] | latest_check] as $latest
+  | if ($checks | length) == 0 or any($latest[]; . == null or (.conclusion // .state) != "SUCCESS") then empty
     elif $p.isMergeQueueEnabled == true then "merge \($at): APPROVE and CI green"
     elif any($latest[]; (.checkSuite.workflowRun.createdAt | type) != "string") then
       look($p.number; $rs; "a required check on its head names no workflow run, so main'"'"'s moves since its CI can'"'"'t be checked")
@@ -2024,12 +2092,14 @@ def base_lines($at; $rs; $head; $c; $tell):
       "resume \($at): \($W.default) is green again at \($W.base.sha) (\($held | join(", "))); tell its builder to merge \($W.default) in and re-run CI\($tell); record resumed \($head), base green \($W.base.sha)"
     elif $paused and $only_held and all($fails[]; base_state(.name) != "green") then empty
     else "CI failed \($at): tell its builder\($tell)" end;
+def merge_ready: startswith("merge ") and endswith(": APPROVE and CI green");
+def merge_gate: merge_ready or startswith("guard ");
 def ticket_lines_now($s): . as $t
   | if .comments.pageInfo.hasPreviousPage then look(.number; []; history_why)
     elif .state == "CLOSED" and any(.closedByPullRequestsReferences.nodes[]; .comments.pageInfo.hasPreviousPage) then
       (.closedByPullRequestsReferences.nodes[] | select(.comments.pageInfo.hasPreviousPage)
        | look(.number; []; history_why))
-    elif .state == "CLOSED" then
+    elif .state == "CLOSED" and (closed_continuing($s) | not) then
       completion_request,
       ([(records[] | kind("started|start checked") | thread),
         (.closedByPullRequestsReferences.nodes[] | records[] | (kind("review started") | thread), (kind("review failed") | failed_thread), (select(.givenUp) | .archiveThread))]
@@ -2045,6 +2115,7 @@ def ticket_lines_now($s): . as $t
           and (any(records[]; .r | test("^told the user\\b")) | not)
        then "person #\(.number): \(.title) (spec #\($s.number)) is ready, and only the user can do it" else empty end)
     else
+      (if .state != "OPEN" then empty else
       ref_looks,
       ordering_lines($s),
       (if release_due($s) and (ordering_hold == null) then "release #\(.number): approved again since its hold; restore \($W.labels["ready-for-agent"]) and remove held" else empty end),
@@ -2094,8 +2165,10 @@ def ticket_lines_now($s): . as $t
                | ([plain[] | {id: .databaseId, at: (.updatedAt // .createdAt)}] | max_by([.at, .id])) as $act
                | look(.number; $rs; "blocked on scope \($st.rec.id)/\(if $act == null then "none" else "\($act.id)@\($act.at)" end): thread \($st.rec | thread) has no branch")
              else "check start #\(.number): thread \($st.rec | thread), no branch 30 minutes after the start" end
-         else empty end),
-      (open_prs | map(select(.isDraft | not)) | first // empty | . as $p | .headRefOid as $head
+         else empty end)
+      end),
+      ([open_prs[] | {draft: .isDraft, lines: (if .isDraft then [] else [
+       . as $p | .headRefOid as $head
        | records as $rs
        | "\(pr_ref) for #\($t.number) at \($head)" as $at
        | (.commits.nodes[0].commit // {}) as $c
@@ -2103,21 +2176,41 @@ def ticket_lines_now($s): . as $t
          elif .comments.pageInfo.hasPreviousPage then look(.number; $rs; history_why)
          elif any($rs[]; .error != null) then ([$rs[] | select(.error != null) | .error] | unique[] | look($p.number; $rs; .))
          elif $c.statusCheckRollup != null and $c.statusCheckRollup.contexts.pageInfo.hasNextPage != false then look(.number; $rs; "check contexts could not be read in full")
-         # GitHub shortens messageHeadline; the hand-back marker may be beyond
-         # its ellipsis. Read the full subject, never a green word in the body.
-         elif (($c.message // "" | split("\n")[0] // "") | test("\\bgreen\\b"; "i") | not) then empty
          else
-           ($c.statusCheckRollup | required_ci) as $ci
-           | ([$p.comments.nodes[] | select(.body | startswith("VERDICT: "))] | max_by(.databaseId)) as $v
+           ($c.statusCheckRollup | required_ci(repo_checks($p))) as $ci
+           # GitHub shortens messageHeadline; the hand-back marker may be beyond
+           # its ellipsis. Read the full subject, never a green word in the body.
+           | ([$p.comments.nodes[] | select(.body | startswith("VERDICT: "))
+                | select(.body | first_line | test("^VERDICT: (APPROVE|CHANGES) at [0-9a-f]{7,39}\\s*$"; "i") | not)]
+              | max_by(.databaseId)) as $v
            | ([$v.body // "" | first_line | capture("^VERDICT: (?<verdict>APPROVE|CHANGES) at (?<commit>[0-9a-f]{40})\\s*$")] | first) as $verdict
-           | if $ci != "green" then
+           | ($c.message // "" | split("\n")[0] // "") as $subject
+           | ($c.parents.nodes[0] // null) as $p0
+           | (($p0.message // "" | split("\n")[0] // "") | test("\\bgreen\\b"; "i")) as $p0_green
+           | ($verdict != null and $p0 != null and $verdict.commit == ($p0.oid // "")) as $p0_verdict
+           | ("Merge branch \u0027\($W.default)\u0027 into ") as $m1
+           | ("Merge remote-tracking branch \u0027origin/\($W.default)\u0027 into ") as $m2
+           | ("Merge origin/\($W.default) into ") as $m3
+           | (($c.parents.totalCount // 0) == 2 and $p0 != null
+              and ((($subject | startswith($m1)) and ($subject | length) > ($m1 | length))
+                   or (($subject | startswith($m2)) and ($subject | length) > ($m2 | length))
+                   or (($subject | startswith($m3)) and ($subject | length) > ($m3 | length)))
+              and ($p0_green or $p0_verdict)) as $default_merge_handback
+           | (($subject | test("\\bgreen\\b"; "i")) or $default_merge_handback) as $handback
+           | ($verdict != null and $verdict.verdict == "APPROVE" and $verdict.commit == $head) as $approved
+           | ($verdict != null and $verdict.verdict == "CHANGES" and $verdict.commit == $head) as $changes
+           | [$p.comments.nodes[] | select(.body | has_head_verdict($head)) | .databaseId] as $reported
+           | if ($handback | not) and ($approved | not) and ($changes | not) and $ci != "failed" then empty
+             elif $ci == "unreadable" then
+               look($p.number; $rs; "can'"'"'t read required CI checks for \($p.repository.nameWithOwner) from docs/agents/fleet.md")
+             elif $ci != "green" then
                (if $ci == "failed" and (any($rs[]; (.r | test("^CI failure sent\\b")) and (.r | names($head))) | not) then
                  # Another repository has another base: its builder is told, as before.
                  if ($p | pr_ref | startswith("#") | not) then "CI failed \($at): tell its builder\($t | bthread)"
                  elif $W.base == null then "base read"
                  else base_lines($at; $rs; $head; $c; $t | bthread) end
                 else empty end),
-               (if $p.isMergeQueueEnabled == true and $verdict.verdict == "APPROVE" and $verdict.commit == $head
+               (if $p.isMergeQueueEnabled == true and $approved
                    and any($p.comments.nodes[]; .body | split("\n")[0] | test("^launch-fleet: merge queued " + $head + "\\b"))
                    and (any($rs[]; kind("merge blocked") | .r | names($head)) | not) then
                   "merge \($at): exact-head queue receipt; run merge.py merge to read the drop, skipping merge.py admit"
@@ -2133,12 +2226,15 @@ def ticket_lines_now($s): . as $t
                      else guard($p; $at; $rs; $head; $c) end)
                 else
                   ([$p.comments.nodes[] | select([.body | first_line | capture("^\\*\\*Orchestrator decision:\\*\\* (?:fix once more|log and merge): R[0-9]+(?:(?:, R[0-9]+)* and R[0-9]+)? at (?<c>[0-9a-f]{40})\\. ") | .c] == [$head])] | max_by(.databaseId)) as $d
-                  | (if $d != null and $d.databaseId > $v.databaseId and all($rs[]; .id < $d.databaseId)
+                  | (if ($d.body // "" | startswith("**Orchestrator decision:** log and merge:"))
+                        and any($reported[]; . != $v.databaseId) then empty
+                     elif $d != null and $d.databaseId > $v.databaseId and all($rs[]; .id < $d.databaseId)
                         and ($v.body | test("(^|\n)Next: park [^\n]* as a decision for Jake\\.\\s*$")) then
                        decision_line($at; $d.databaseId) + "; act on it as references/reviews.md says"
                      elif any($rs[]; (.r | test("^findings sent\\b")) and (.r | names($head))) then
                        if $d != null and $d.databaseId > $v.databaseId then retry_parked_review($p.number; $at; $head; $v; $d; $rs) else empty end
                      else "findings \($at): tell its builder\($t | bthread)" end) end)
+             elif ($reported | length) > 0 then empty
              else
                [$rs[] | select(.r | names($head))] as $here
                | ([$here[] | kind("review started|re-check sent") | select(.closed | not)] | max_by(.id)) as $live
@@ -2158,12 +2254,12 @@ def ticket_lines_now($s): . as $t
                    ([$here[] | select(.r | test("^review starting\\b"))] | min_by(.id)) as $cl
                    | if ($cl | age) >= 600 then "reconcile review \($at): claimed at \($cl.at), no outcome after 10 minutes" else empty end
                  else
-                   [$rs[] | select(.givenUp or (.r | test("^review failed [0-9a-f]{40}, thread "))) | (.thread // failed_thread // "given up")] as $quiet
+                   [$rs[] | select(.givenUp or .closed or (.r | test("^review failed [0-9a-f]{40}, thread "))) | (.thread // failed_thread // "given up")] as $quiet
                    | ([$rs[] | kind("review started") | select(.closed | not) | select(thread | among($quiet) | not)] | max_by(.id)) as $first
                    | ([$here[] | kind("review refused|review failed|review given up")] | max_by(.id)) as $last
                    | (if $last == null then "" else " (retry after \"\($last.r)\")" end) as $retry
                    | fleet_of($s) as $f
-                   | if refused_lately($last; "review") then empty
+                   | if refused_lately($last; "review") and (($first == null and usage_limit_fallback_due($here; $last)) | not) then empty
                      elif $first != null and ($first | thread) != null and ($first | thread | startswith("run:") | not) and ($first | inherited($f)) then
                        out_of_reach($at; $first | thread; $f; $first)
                      elif $first != null then "re-check \($at): tell its reviewer, thread \($first | thread)\($retry)"
@@ -2171,16 +2267,12 @@ def ticket_lines_now($s): . as $t
                      else "review \($at): first review\($retry)" end
                  end
              end
-         end),
-      (if (open_prs | length) > 0 then empty else
-         .closedByPullRequestsReferences.nodes[] | select(.state == "CLOSED") | . as $q
-         | ([records[] | select(.r | test("^re-test (starting|sent|failed) " + $q.headRefOid + "\\b"))] | max_by(.id)) as $cl
-         # Only an unfinished claim ("starting", not yet edited to sent or failed)
-         # owns a closure, and only one within 10 minutes of it: the loop
-         # closes right after claiming. Any other closure is someone'"'"'s choice.
-         | select($cl != null and ($cl.r | test("^re-test starting ")) and ($q.closedAt | type) == "string"
-                  and $q.closedAt >= $cl.at and (($q.closedAt | fromdateiso8601) - ($cl.at | fromdateiso8601)) < 600)
-         | "reopen \($q | pr_ref) for #\($t.number) at \($q.headRefOid): closed by its re-test (comment \($cl.id)) and not reopened; reopen it" end)
+         end
+       ] end)}] as $prs
+       # Hold sibling merge lines until every open companion PR is merge-ready in the same pass.
+       | (([reopen_due] | length) == 0 and all($prs[]; (.draft | not) and any(.lines[]; merge_gate))) as $may_merge
+       | $prs[].lines[] | select($may_merge or (merge_gate | not))),
+      reopen_due
     end;
 
 # A builder from before the fleet thread (ClosedWiz#192): the fleet asks the
@@ -2370,9 +2462,9 @@ def claim: $W.claim.n as $n | $W.claim.id as $id | $W.claim.repo as $crepo
               # every open ready ticket of the repository; a clash with one
               # running, or claimed by an older claim, withdraws this one.
               owned_paths as $mine
-              | [scope_tickets[] | select(.number != $n and .state == "OPEN" and paths_clash($mine; owned_paths))] as $near
+              | [scope_tickets[] | select(.number != $n and (.state == "OPEN" or (.state == "CLOSED" and any_merged and (has_open_pr or ([reopen_due] | length) > 0))) and paths_clash($mine; owned_paths))] as $near
               | ([$near[] | select(history_unread) | .number] | unique | first) as $u
-              | ([$near[] | select((open_prs | length) > 0 or (start | .state != "queued" and (.state != "claimed" or .rec.id < $id)))
+              | ([$near[] | select((open_prs | length) > 0 or ([reopen_due] | length) > 0 or (start | .state != "queued" and (.state != "claimed" or .rec.id < $id)))
                   | .number] | unique | first) as $m
               | if $mine == null then (owned_unread as $b | if $b == true then "withdraw #\($n): its Owned paths section has no bullet"
                   else "withdraw #\($n): its owned-path bullet \"\($b)\" can'"'"'t be read" end)
@@ -2384,7 +2476,7 @@ def claim: $W.claim.n as $n | $W.claim.id as $id | $W.claim.repo as $crepo
                 else "go #\($n)" end
             else "withdraw #\($n): it is not on the frontier now" end end
     else
-      ([candidates | .s as $s | .t | select(.state == "OPEN" and is_approved($s)) | . as $t
+      ([candidates | .s as $s | .t | select((.state == "OPEN" or closed_continuing($s)) and is_approved($s)) | . as $t
         | .closedByPullRequestsReferences.nodes[]
         | select(.number == $n and .state == "OPEN" and item_repo == (($crepo // $W.repo) | ascii_downcase))
         | {p: ., t: $t, s: $s}] | first) as $x
@@ -2407,7 +2499,7 @@ def claim: $W.claim.n as $n | $W.claim.id as $id | $W.claim.repo as $crepo
                 else ([$x.p | records[] | select((.r | test("^(review starting|review started|re-check sent)\\b")) and (.closed | not) and (.r | names($sha)))]
                       | min_by(.id)) as $older
                   | if $older != null then "withdraw \($ref): an older review claim: \"\($older.r)\""
-                    else ($x.t | open_prs | map(select(.isDraft | not)) | first) as $first
+                    else ($x.t | open_prs | map(select((.isDraft | not) and item_repo == ($x.p | item_repo))) | first) as $first
                     | if $first != null and $first.number == $n and ($first | item_repo) == ($x.p | item_repo)
                          and any($x.t | ticket_lines($x.s);
                                  startswith("review \($due_ref) for #\($x.t.number) at \($sha)")
@@ -2437,7 +2529,7 @@ world() {
     '{now: $now, default: $default, repo: ($repo | ascii_downcase), specs: $specs[0], singles: $singles[0], checks: $checks[0], labels: $labels[0],
       followups: $followups[0], authors: $authors[0], writers: [], spec: (if $spec == "" then null else ($spec | tonumber) end),
       claim: (if $claim == "" then null else ($claim | split(" ") | {n: (.[0] | tonumber), id: (.[1] | tonumber), repo: (if $claim_repo == "" then null else $claim_repo end)}) end),
-      fingerprints: {}, branches: {}, merged: [], prfiles: {}, active: [], links: {}, selected: null}' > "$TMP/world.json" || die "can't build the world"
+      checksIn: {}, fingerprints: {}, branches: {}, merged: [], prfiles: {}, active: [], links: {}, selected: null}' > "$TMP/world.json" || die "can't build the world"
 }
 
 # writers: KN13 (#1448). The write access of each user writers_wanted names,
@@ -2803,6 +2895,45 @@ foreign_merges() {
     && mv "$TMP/w2.json" "$TMP/world.json"
 }
 
+foreign_checks() {
+  jq -r '[(.specs[]?.subIssues.nodes[]?, .singles[]?)
+          | .closedByPullRequestsReferences.nodes[]?
+          | select(.state == "OPEN" and (.isDraft | not))
+          | (.repository.nameWithOwner // "")
+          | select(. != "" and ascii_downcase != $repo)] | unique | .[]' \
+    --arg repo "$(jq -r .repo "$TMP/world.json")" "$TMP/world.json" > "$TMP/foreign-repos.txt" \
+    || die "can't list foreign repositories"
+  [ -s "$TMP/foreign-repos.txt" ] || return 0
+  while IFS= read -r home; do
+    case $home in
+      */*/* | /* | */ | *[!A-Za-z0-9._/-]*) continue ;;
+      ?*/?*) ;;
+      *) continue ;;
+    esac
+    key=$(printf '%s' "$home" | tr '[:upper:]' '[:lower:]')
+    rm -f "$TMP/foreign-fleet.md" "$TMP/foreign-fleet.md.http" "$TMP/foreign-fleet.err"
+    if rest "repos/$home/contents/docs/agents/fleet.md" "$TMP/foreign-fleet.md" application/vnd.github.raw+json 2> "$TMP/foreign-fleet.err"; then
+      awk '/^## /{on = ($0 == "## CI checks")} on && /^[|] *`[^`]+` *[|]/' "$TMP/foreign-fleet.md" \
+        | sed 's/^| *`\([^`]*\)`.*/\1/' > "$TMP/foreign-checks.txt" || die "can't read foreign CI checks"
+      if [ -s "$TMP/foreign-checks.txt" ]; then
+        jq -Rn '[inputs]' < "$TMP/foreign-checks.txt" > "$TMP/foreign-checks.json" || die "can't read foreign CI checks"
+        jq --arg k "$key" --slurpfile c "$TMP/foreign-checks.json" '.checksIn[$k] = $c[0]' "$TMP/world.json" > "$TMP/w2.json" \
+          && mv "$TMP/w2.json" "$TMP/world.json" || die "can't write"
+        continue
+      fi
+    else
+      foreign_status=''
+      [ ! -f "$TMP/foreign-fleet.md.http" ] || foreign_status=$(http_status "$TMP/foreign-fleet.md.http") || die "can't read foreign fleet.md HTTP status"
+      if [ "$foreign_status" != 404 ] || [ -e "$TMP/changed" ]; then
+        cat "$TMP/foreign-fleet.err" >&2
+        die "can't read docs/agents/fleet.md in $home"
+      fi
+    fi
+    jq --arg k "$key" '.checksIn[$k] = null' "$TMP/world.json" > "$TMP/w2.json" \
+      && mv "$TMP/w2.json" "$TMP/world.json" || die "can't write"
+  done < "$TMP/foreign-repos.txt"
+}
+
 base_read() {
   branch=$(jq -rn --arg b "$DEFAULT" '$b | @uri') || die "can't encode the default branch"
   endpoint="repos/$REPO/commits/$branch/check-runs?per_page=100"
@@ -3051,12 +3182,14 @@ if [ "$cmd" = claim ] && [ -n "${CLAIM_REPO:-}" ]; then
   fi
 fi
 
+CLAIM_IS_TICKET=''
 if [ "$cmd" = wake ] || { [ "$cmd" = claim ] && [ -z "${CLAIM_REPO:-}" ]; }; then
   items
   settings
   wake_world
   # A start claim on a ticket reads every fleet'"'"'s open work (F6, #1353).
   if [ "$cmd" = claim ] && jq -se --argjson n "$CLAIM_N" 'any(.[]; .number == $n and .subIssuesSummary != null)' "$TMP/items.txt" > /dev/null; then
+    CLAIM_IS_TICKET=1
     active
   fi
 elif [ "$cmd" = claim ] && [ -n "$CLAIM_TARGETED" ]; then
@@ -3101,10 +3234,13 @@ fi
 python3 "$(dirname "$0")/records.py" "$REPO" "$private" < "$TMP/world.json" > "$TMP/resolved.json" \
   && mv "$TMP/resolved.json" "$TMP/world.json" || die "can't resolve fleet records"
 case $cmd in check | wake | spec | every) branches; waits ;; claim) waits ;; esac
-merges
+if [ "$cmd" != claim ] || [ -n "$CLAIM_IS_TICKET" ]; then
+  merges
+fi
 [ "$cmd" = holds ] || { fingerprints; writers; }
 links_read
 selection
+foreign_checks
 jqw "$cmd" > "$TMP/out.txt" || die "can't work out what is due"
 case $(head -n 1 "$TMP/out.txt") in error\ *) die "$(head -n 1 "$TMP/out.txt" | cut -c7-)" ;; esac
 if grep -qx 'base read' "$TMP/out.txt"; then

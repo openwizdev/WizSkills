@@ -1,0 +1,3 @@
+interface:
+  display_name: "Settings"
+  short_description: "View, change, or undo OpenWiz factory settings from plain words in Wiz chat"

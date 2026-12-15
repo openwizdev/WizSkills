@@ -1,14 +1,14 @@
 ---
 name: install
 description: Install OpenWiz and guide first-fleet onboarding. Use when asked to install, repair, update or remove OpenWiz, or when starting or resuming a first fleet.
-version: 0.5.0
+version: 0.6.0
 ---
 
 # Install OpenWiz
 
 The user pasted one line into their agent:
 
-> Install OpenWiz from github.com/openwizdev/OpenWiz
+> Install OpenWiz
 
 Take them from that line to setup, then down the onboarding road to their first merged pull request if they want one. Every step reads before it writes and reuses what an earlier one recorded, so a repeat or a fresh session resumes at the first unfinished step. Tools: OpenWiz's installer (`tools/install/install`, over its `contracts/install.v1.md`) and installed runtime (`contracts/setup.v1.md`), the agent CLI ([cli.v1](https://github.com/openwizdev/WizSkills/blob/main/contracts/cli.v1.md)), and for the road `grill`, `to-spec`, `to-tickets` and `launch-fleet`, and this skill's [teach.md](teach.md) and [ideas.md](ideas.md). This skill adds no installer, engine, approval or planner, and never runs a fleet tick itself.
 
@@ -155,9 +155,9 @@ Done when `install` printed `"activated": true` with the version, target, `build
 python3 -I -B "$build"/runtime/setup/setup.py check --state-dir <state>
 ```
 
-It reads each connection and records only its own results in `<state>`. It prints one bare code per component and no next step, so read each code below. Run `check` again after each change.
+It reads each connection and records only its own results in `<state>`, printing one code and `next` line per component. Run `check` again after each change.
 
-**CloudRoom** (`cloudroom`), only if the user chose CloudRoom. Otherwise skip this table and ignore every `cloudroom_*` code `check` prints (the host-aware report reads `cloudroom_not_needed`): it never blocks this install. With CloudRoom, use `python3 -I -B "$build"/runtime/cloudroom/cloudroom.py status | install | sign-in --state-dir <state>`:
+**CloudRoom** (`cloudroom`), only if the user chose CloudRoom. Otherwise pass `--host <host>` when the build supports it so `check` reports `cloudroom_not_needed` before `prepare`, skip this table and ignore every `cloudroom_*` code `check` prints: it never blocks this install. With CloudRoom, use `python3 -I -B "$build"/runtime/cloudroom/cloudroom.py status | install | sign-in --state-dir <state>`:
 
 | Code | Next |
 | --- | --- |
@@ -340,7 +340,7 @@ Done when the machine plan approval is on the spec and `spec` saved it.
 
 Preview with `first_fleet.py launch --spec <N>`. It reads the spec's machine plan approval for this grill, the host the user chose (a driver host, this machine or boat.dev or another, only once its host setting is merged) and launch-fleet's own frontier, then prints the start's effects and one question that names the host and says it can cost money. Show the effects and ask that question as printed. This is the one yes before the fleet starts; never skip it, even though the cost was shown at **Where agents run**. On the yes, run it with `--yes --confirm <the digest it printed>`. It refuses if anything changed since the preview: preview again and ask again.
 
-- **This machine:** the yes hands the fleet to launch-fleet's session runner (`session.py run`, [Hosts without CloudRoom](../launch-fleet/references/launch.md#hosts-without-cloudroom)) in this chat, with no timer and no heartbeat. Say **The fleet starting** as `launch` prints it, then let the session run: its tick lines show here, and `launch` waits until it stops. It prints where the session stopped and, unless the spec is done, the session's own stop lines as they are, its `carry on:` command among them: show them to the user unchanged. After them it prints onboarding's carry on, `first_fleet.py launch --spec <N> --carry-on`: that is the one you run here. It runs the same session command again with the fleet's saved driver folder and GitHub-only, and saves where it stops, so `progress` shows the latest stop; never run the session's own `carry on:` command by hand in onboarding. The session merges nothing: at an approved, green pull request it stops with exit 3 and its lines say how to merge it and carry on; the user merges it (or launch-fleet's Merging steps do), then run `launch --spec <N> --carry-on`. On any other **needs you**, handle that line with launch-fleet, then run `launch --spec <N> --carry-on`. A refused carry-on keeps the fleet's start: run it again once the other session or heartbeat tick ends. If the session was refused (another session or a heartbeat already runs the spec), the yes is withdrawn: preview again and ask again.
+- **This machine:** the yes hands the fleet to launch-fleet's session runner (`session.py run`, [Hosts without CloudRoom](../launch-fleet/references/launch.md#hosts-without-cloudroom)) in this chat, with no timer and no heartbeat. Say **The fleet starting** as `launch` prints it, then let the session run: its tick lines show here, and `launch` waits until it stops. It prints where the session stopped and, unless the spec is done, the session's own stop lines as they are, its `carry on:` command among them: show them to the user unchanged. After them it prints onboarding's carry on, `first_fleet.py launch --spec <N> --carry-on`: that is the one you run here. It runs the same session command again with the fleet's saved driver folder and GitHub-only, and saves where it stops, so `progress` shows the latest stop; never run the session's own `carry on:` command by hand in onboarding. By default the session merges approved, green PRs after merge admission; pass `--no-merge` at preview and `--yes` to stop at merge-ready PRs (exit 3) without merging, then run `launch --spec <N> --carry-on`. On any other **needs you**, handle that line with launch-fleet, then run `launch --spec <N> --carry-on`. A refused carry-on keeps the fleet's start: run it again once the other session or heartbeat tick ends. If the session was refused (another session or a heartbeat already runs the spec), the yes is withdrawn: preview again and ask again.
 - **The heartbeat, the opt-in:** after a session that did not finish the spec, `launch` offers the heartbeat for keeping the fleet going after the chat closes. Ask only that, once. Only on the user's yes, run `first_fleet.py launch --spec <N> --heartbeat`, show its job preview and question, and on a second yes to that, run it with `--heartbeat --yes --confirm <its digest>`. Without their yes, install nothing.
 - **CloudRoom:** it starts nothing itself: it saves the yes and names launch-fleet's own start path. Follow launch-fleet's Launch section ([references/launch.md](../launch-fleet/references/launch.md)): the project's two loops, the GitHub messages question (a gate, in its own words), then "Starting one": the spec's loop, its private loop-map entry, read back, and the `launch-fleet: fleet active, loop fleet-<S>` record, read back. Then run `first_fleet.py launch --spec <N>` again: it says **The fleet starting** when the activation record reads back.
 - **Another driver host (boat.dev or another):** follow the local heartbeat handoff as `launch` printed it, including the heartbeat preview and approval. Then run `first_fleet.py launch --spec <N>` again: it confirms the active heartbeat.

@@ -258,7 +258,16 @@ def repo_id(w, r):
 
 
 def view(w, r):
-    return dict(w, repo=r, issues=each_opt(w.get('issues')) if r == w['repo'] else [],
+    files = dict(w.get('files') or {})
+    if r != w['repo']:
+        override = (w.get('filesIn') or {}).get(r)
+        if isinstance(override, dict):
+            for k, v in override.items():
+                if v is None:
+                    files.pop(k, None)
+                else:
+                    files[k] = v
+    return dict(w, repo=r, files=files, issues=each_opt(w.get('issues')) if r == w['repo'] else [],
                 pulls=[p for p in each_opt(w.get('pulls')) if pull_repo(w, p) == r])
 
 
@@ -602,6 +611,9 @@ def graphql(w, repo, o, ids, page, answer):
                                                   **({'message': p.get('message', get(p, 'headline'))}
                                                      if re.search(r'\bmessage\b', query) else {}),
                                                   'committedDate': get(p, 'committed'),  # K9 (#337)
+                                                  **({'parents': {'totalCount': len(p['parents']),
+                                                                  'nodes': p['parents']}}
+                                                     if 'parents' in p and re.search(r'\bparents\b', query) else {}),
                                                   'statusCheckRollup': rollup}}]},
                 'comments': comments(p),
                 **({'isMergeQueueEnabled': p['queue']} if 'queue' in p and 'isMergeQueueEnabled' in query else {})}
@@ -659,16 +671,18 @@ def graphql(w, repo, o, ids, page, answer):
                 return None
             deps = [{'number': get(d, 'number'), 'id': get(d, 'node_id'),
                      'state': get(d, 'state').upper() if isinstance(get(d, 'state'), str) else get(d, 'state')} for d in deps]
-        else:
+        m_blk = re.search(r'blockedBy\(first:\s*(\d+)\)', query)
+        blk_limit = int(m_blk.group(1)) if m_blk else 20
+        if tostring(n) not in responses:
             deps = [{'number': get(x, 'number'), 'id': sha_text(get(x, 'number')), 'state': get(x, 'state')}
                     for b in each_opt(get(i, 'blockedBy')) for x in issues if get(x, 'number') == b]
             if truthy(get(i, 'blockersTruncated')):
-                deps += [{'number': 900000 + k, 'id': 'I_unused', 'state': 'OPEN'} for k in range(1, 22)]
+                deps += [{'number': 900000 + k, 'id': 'I_unused', 'state': 'OPEN'} for k in range(1, blk_limit + 2)]
         labels = [{'name': l} for l in each_opt(get(i, 'labels'))]
         return {'number': n, 'id': sha_text(n), 'title': get(i, 'title'), 'state': get(i, 'state'),
                 'stateReason': state_reason(i, lambda r: r), 'body': alt(get(i, 'body'), ''), 'updatedAt': updated(i),
                 'labels': {'pageInfo': {'hasNextPage': len(labels) > 20}, 'nodes': labels[:20]},
-                'blockedBy': {'pageInfo': {'hasNextPage': len(deps) > 20}, 'nodes': deps[:20]},
+                'blockedBy': {'pageInfo': {'hasNextPage': len(deps) > blk_limit}, 'nodes': deps[:blk_limit]},
                 'comments': comment_page(i, '')}
 
     def find(n):
@@ -894,23 +908,40 @@ def rest(w, repo, path, page, paginate, include, accept, conditional, answer):
             path = 'repos/%s/%s' % (r, path[len(prefix):])
     home = ([r for r in foreign_repos(w) if path.startswith('repos/%s/' % r)] + [repo])[0]
     home_id = repo_id(w, home)
+    is_foreign = home != repo
     w, repo = view(w, home), home
     rest_page = path.rsplit('&page=', 1)[1] if '&page=' in path else '1'
     if not re.fullmatch(r'[0-9]+', rest_page):
         fail('bad REST page')
     rest_page = int(rest_page)
     out = []
-    try:
-        result = rest_read(w, repo, path, page, paginate, include, accept, answer, out)
-    except Fail as e:
-        sys.stderr.write('fake gh: %s\n' % e)
-        result = 1
-    except Status as e:
-        result = e.status
-    response = ''.join(out)
     http = '200'
     if '/actions/workflows/ci.yml/runs?' in path:
         http = env.get('FAKE_GH_NIGHTLY_HTTP') or '200'
+    try:
+        result = rest_read(w, repo, path, page, paginate, include, accept, answer, out)
+    except Fail as e:
+        if include == 'yes' and '/contents/' in path and str(e).startswith('HTTP 404: '):
+            http = '404'
+            out.append('{"message":"Not Found","status":"404"}\n')
+            sys.stderr.write('gh: %s\n' % e)
+            result = 1
+        else:
+            sys.stderr.write('fake gh: %s\n' % e)
+            result = 1
+    except Status as e:
+        result = e.status
+    if is_foreign and path.endswith('/contents/docs/agents/fleet.md'):
+        override = env.get('FAKE_GH_FOREIGN_FLEET_HTTP') or ''
+        if override == 'empty':
+            sys.stderr.write('gh: synthetic timeout\n')
+            return 1
+        if override and override != '200':
+            http = override
+            out = ['{"message":"Not Found","status":"404"}\n']
+            sys.stderr.write('gh: synthetic HTTP %s\n' % http)
+            result = 1
+    response = ''.join(out)
     if result != 0 and http == '200':
         sys.stdout.write(response)
         return result

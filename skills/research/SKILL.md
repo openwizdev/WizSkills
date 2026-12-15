@@ -1,7 +1,7 @@
 ---
 name: research
 description: Research a question and write a cited report. Use when asked for research or when a grill, plan or wayfind map needs facts from primary sources.
-version: 0.2.3
+version: 0.2.4
 ---
 
 The **asker** sends fresh workers to read primary sources, writes one cited report and lands it through a docs-only pull request in the private repository. A **worker** given a fixed brief follows only "Worker: return cited notes" and never dispatches another agent.

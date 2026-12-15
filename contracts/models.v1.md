@@ -16,6 +16,13 @@ fleet tick), MD4 (#1806, launch-fleet's starts), MD5 (#1807, setup and the
 first fleet) and MD6 (#1808, the app's Models page). WizSkills carries a
 byte-identical copy of this file and its schema.
 
+**A home settings file decides first.** When the owner's home settings
+file (`.openwiz/settings.json`, [settings v1](https://github.com/openwizdev/OpenWiz/blob/main/contracts/settings.v1.md), spec #3375) exists,
+every reader takes each role's choice from its `roles` section; a project
+with no home settings file reads the `## Models` table exactly as this
+contract says. The follow, fixer and cross-family rules below are
+unchanged, and settings v1 cites them.
+
 Every example below is synthetic, except the model ids and names of
 OpenWiz's current choices (J255: builders Opus 5.5 Medium, reviewers Codex
 Sol 6.2 Medium; Jake, 2026-11-19, recorded in `docs/agents/fleet.md`).
@@ -299,7 +306,7 @@ effect.
 
 | Form | Effects | Sources |
 | --- | --- | --- |
-| `models.show` | `source_read` (`docs/agents/fleet.md` only) | none |
+| `models.show` | `source_read` (`.openwiz/settings.json` when present, else `docs/agents/fleet.md`) | none |
 | `models.list` | `source_read`; with `--save`, `project_write` (`docs/agents/models-offered.json`) | `room-cli` |
 | `models.set` | `source_read`, `project_write` (`docs/agents/fleet.md`, `docs/agents/models-offered.json`) | `room-cli`, except `follows-builder` |
 
@@ -311,14 +318,18 @@ reads no stdin. `--help`/`-h` prints the form's help and exits 0.
 
 ### `openwiz models show [--json]`
 
-Reads `fleet.md` only: no `cloud status` read, no write. The report
-(`show_report`, `openwiz.models-show.v1`) has `read` (`models_table` or
+Reads the home `.openwiz/settings.json` when it exists, else `fleet.md`
+only: no `cloud status` read, no write. The report (`show_report`,
+`openwiz.models-show.v1`) has optional `source` (`settings` when read from
+`.openwiz/settings.json`, or `fleet.md` when read from
+`docs/agents/fleet.md`), `file` (`.openwiz/settings.json` or
+`docs/agents/fleet.md`), `read` (`settings`, `models_table` or
 `older_tables`), `older_tables_present` (true only when the Models table was
-read and older tables are also present), `roles` (each role's `follows`,
-`builder` or null, and its `choice`; a following role's choice is the
-Builder's), `reviews` and `fixers` (for each builder family, `from` the
-role or older table that serves it, with its choice, or `waits` with a null
-choice) and `warnings` (the same-family warning, then one
+read and older tables are also present; false for `settings`), `roles` (each
+role's `follows`, `builder` or null, and its `choice`; a following role's
+choice is the Builder's), `reviews` and `fixers` (for each builder family,
+`from` the role or older table that serves it, with its choice, or `waits`
+with a null choice) and `warnings` (the same-family warning, then one
 `older_table_kept` line per older row that differs, or none).
 
 Text, one line per role, then each family's review and fix round, then
@@ -331,9 +342,11 @@ Review of Claude-built work: Reviewer: Sol 6.2 Medium on Codex (codex gpt-6.2-so
 Fix round for a GPT builder: waits
 ```
 
-Exits: 0 shown; 1 `fleet.md` missing, unreadable or refused (no model
-settings, a broken Models table, broken older tables) or an output failure;
-2 usage. Fixtures: every `*/show.json` beside its `fleet.md` (`set-namespaced/show.json` reads its `after.md`).
+Exits: 0 shown; 1 the home settings file unreadable or invalid, or
+`fleet.md` missing, unreadable or refused (no model settings, a broken
+Models table, broken older tables) or an output failure; 2 usage. Fixtures:
+every `*/show.json` beside its `fleet.md` (`set-namespaced/show.json` reads
+its `after.md`).
 
 ### `openwiz models list [--save] [--json]`
 

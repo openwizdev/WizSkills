@@ -63,8 +63,10 @@ PROVIDERS = {'claude-code': 'claude', 'codex': 'codex', 'antigravity': 'gemini'}
 REVIEW_HARNESSES = ('claude', 'codex', 'gemini')
 
 
-def cli_harness(harness):
-    return 'antigravity' if harness == 'gemini' else harness
+def cli_harness(harness, host_name=None):
+    if harness == 'gemini':
+        return 'agy' if host_name == 'local' else 'antigravity'
+    return harness
 
 
 def driver(harness):
@@ -684,15 +686,17 @@ class Session:
         except host.Unreadable:
             return False
 
-    def remote_review_host(self, p, row, roster, picked):
+    def review_host_name(self, p, row, roster, picked):
         if roster is not None:
             entry, _ = (self.roster_assignment(roster, p, 'review-ticket', cli_harness(row[0]), row[1], picked)
                         if row else (None, None))
-            return self.driver_has_own_sandbox(entry['driver']) if entry else False
+            return entry['driver'] if entry else ''
         r = script('host.py', 'which')
         out = r.stdout.strip() if r.returncode == 0 else ''
-        host_name = out[len('host: '):] if out.startswith('host: ') and out != 'host: none' else ''
-        return self.driver_has_own_sandbox(host_name)
+        return out[len('host: '):] if out.startswith('host: ') and out != 'host: none' else ''
+
+    def remote_review_host(self, p, row, roster, picked):
+        return self.driver_has_own_sandbox(self.review_host_name(p, row, roster, picked))
 
     def review_row(self, built, choice, fallback_text=None):
         if choice is None or not self.other_family_ok(built, choice[0]):
@@ -720,22 +724,25 @@ class Session:
             if not self.other_family_ok(built, row[0]):
                 raise NeedsYou('the review of #%s waits: the models rule names no other-family reviewer' % p)
             picked = self.review_row(built, row, roster[0]) if roster is not None else None
-            remote = self.remote_review_host(p, row, roster, picked)
-            cli = cli_harness(row[0])
-            local_other = bool(row[0] in REVIEW_HARNESSES and shutil.which(cli))
+            host_name = self.review_host_name(p, row, roster, picked)
+            remote = self.driver_has_own_sandbox(host_name)
+            local_cli = cli_harness(row[0], host_name)
+            local_other = bool(row[0] in REVIEW_HARNESSES and shutil.which(local_cli))
             if remote or local_other:
                 if roster is None:
-                    return cli, row[1], 'other-family', []
+                    return local_cli, row[1], 'other-family', []
                 if picked is None:
                     raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
                                    % (p, row[0]))
-                return cli, row[1], 'other-family', ['--row', picked]
+                return cli_harness(row[0]), row[1], 'other-family', ['--row', picked]
             raise NeedsYou("#%s's reviewer harness %s is not installed, so its review waits"
                            % (n, row[0] or 'other-family'))
         picked = self.review_row(built, row) if roster is not None else None
-        remote = self.remote_review_host(p, row, roster, picked)
+        host_name = self.review_host_name(p, row, roster, picked)
+        remote = self.driver_has_own_sandbox(host_name)
+        local_cli = cli_harness(row[0], host_name) if row is not None else None
         local_other = bool(
-            (row is not None and self.other_family_ok(built, row[0]) and shutil.which(cli_harness(row[0])))
+            (row is not None and self.other_family_ok(built, row[0]) and shutil.which(local_cli))
             or (built in OTHER and shutil.which('claude') and shutil.which('codex'))
         )
         if remote or local_other:
@@ -744,13 +751,12 @@ class Session:
                                % (p, REVIEWS[built]))
             if not self.other_family_ok(built, row[0]):
                 raise NeedsYou('the review of #%s waits: the models rule names no other-family reviewer' % p)
-            cli = cli_harness(row[0])
             if roster is None:
-                return cli, row[1], 'other-family', []
+                return local_cli, row[1], 'other-family', []
             if picked is None:
                 raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
                                % (p, row[0]))
-            return cli, row[1], 'other-family', ['--row', picked]
+            return cli_harness(row[0]), row[1], 'other-family', ['--row', picked]
         if built not in OTHER:
             if row is None:
                 raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
@@ -837,8 +843,9 @@ class Session:
         r, = self.answers([self.detached("#%s's review start" % p, 'host.py', 'start', self.repo, p, harness, model,
                                          'review-ticket', *row)])
         if r.returncode:
+            usage_family = 'antigravity' if harness == 'agy' else harness
             raise NeedsYou(self.refusal(claim, 'launch-fleet: review refused %s: %%s%s' % (head, rest.replace('%', '%%')),
-                                        p, r, usage_family=harness))
+                                        p, r, usage_family=usage_family))
         self.live[('reviewer', p)] = (since, n)
         self.prs[p] = n
         ver = settings_version(r.stdout)

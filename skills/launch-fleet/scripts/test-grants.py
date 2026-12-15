@@ -387,5 +387,172 @@ class AuditProof(unittest.TestCase):
             self.assertEqual(json.loads((Path(tmp)/'cursor.json').read_text()), report['start'])
 
 
+PROTECTED_FLEET = (
+    "# Fleet (synthetic protected-paths fixture)\n\n"
+    "## Supporting edits\n\n"
+    "1. **Its own rows in shared registries:** `tools/registry/paths.json`.\n\n"
+    "## Protected paths\n\n"
+    "A protected grant is the bot's exact grant comment plus a live 👍 reaction from the owner's login "
+    "(with no edit to the comment after the reaction); nothing else counts.\n\n"
+    "- `tools/egress-audit/allowed.json`\n\n"
+    "## GitHub identity\n\n"
+    "| Setting | Value |\n"
+    "| --- | --- |\n"
+    "| Record authors | `fleet-app[bot]`, `owner-one` |\n"
+)
+
+
+def reaction_comment(cid, body, *, author_type='Bot', login='fleet-app', created='2026-12-15T10:00:00Z',
+                     edited=None, include_edited=True, nodes=(), has_next=False):
+    row = {
+        'id': cid,
+        'createdAt': created,
+        'author': {'__typename': author_type, 'login': login},
+        'body': body,
+        'reactions': {'pageInfo': {'hasNextPage': has_next, 'endCursor': 'c1' if has_next else None},
+                      'nodes': list(nodes)},
+    }
+    if include_edited:
+        row['lastEditedAt'] = edited
+    return row
+
+
+def rx(login='owner-one', content='THUMBS_UP', created='2026-12-15T10:01:00Z', user_type='User'):
+    return {'content': content, 'createdAt': created, 'user': {'__typename': user_type, 'login': login}}
+
+
+class ProtectedGrantProof(unittest.TestCase):
+    def test_protected_comment_grant_cases_match_owned_paths_fixtures(self):
+        path = 'tools/egress-audit/allowed.json'
+        grant_body = f'**F4 supporting edit granted:** `{path}`.'
+        cases = [
+            ('owner_thumbs_up_passes', [path], [reaction_comment('IC_valid_1', grant_body, nodes=[rx()])], True, [path], []),
+            ('edited_before_reaction_passes', [path],
+             [reaction_comment('IC_edit_before_1', grant_body, edited='2026-12-15T10:00:30Z', nodes=[rx()])],
+             True, [path], []),
+            ('no_reaction_refused', [path], [reaction_comment('IC_no_rx_1', grant_body)], False, [], [path]),
+            ('other_login_thumbs_up_refused', [path],
+             [reaction_comment('IC_other_rx_1', grant_body, nodes=[
+                 rx(login='stranger-two'),
+                 rx(login='fleet-app', created='2026-12-15T10:01:05Z', user_type='Bot'),
+                 rx(login='owner-one', created='2026-12-15T10:01:10Z', user_type='Bot'),
+             ])], False, [], [path]),
+            ('wrong_emoji_from_owner_refused', [path],
+             [reaction_comment('IC_heart_1', grant_body, nodes=[rx(content='HEART')])], False, [], [path]),
+            ('edited_after_reaction_refused', [path],
+             [reaction_comment('IC_edit_after_1', grant_body, edited='2026-12-15T10:02:00Z', nodes=[rx()])],
+             False, [], [path]),
+            ('edited_same_second_as_reaction_refused', [path],
+             [reaction_comment('IC_edit_same_1', grant_body, edited='2026-12-15T10:01:00Z', nodes=[rx()])],
+             False, [], [path]),
+            ('reaction_removed_before_check_refused', [path],
+             [reaction_comment('IC_removed_1', grant_body, nodes=[])], False, [], [path]),
+            ('deleted_and_reposted_comment_refused', [path], [
+                reaction_comment('IC_earlier_1', f'Status note on `{path}` without a grant marker.',
+                                 created='2026-12-15T09:50:00Z', nodes=[rx(created='2026-12-15T09:51:00Z')]),
+                reaction_comment('IC_reposted_2', grant_body, created='2026-12-15T10:05:00Z'),
+                reaction_comment('IC_reposted_predated_3', grant_body, created='2026-12-15T10:10:00Z',
+                                 nodes=[rx(created='2026-12-15T10:01:00Z')]),
+            ], False, [], [path]),
+            ('outsider_author_with_owner_thumbs_up_refused', [path],
+             [reaction_comment('IC_outsider_1', grant_body, author_type='User', login='stranger-two', nodes=[rx()])],
+             False, [], [path]),
+            ('owner_comment_without_thumbs_up_refused', [path],
+             [reaction_comment('IC_owner_plain_1', grant_body, author_type='User', login='owner-one')],
+             False, [], [path]),
+            ('folder_grant_cannot_bypass_protected_path', [path, 'tools/egress-audit/other.py'],
+             [reaction_comment('IC_folder_1', '**F4 supporting edit granted:** `tools/egress-audit/`.')],
+             False, ['tools/egress-audit/other.py'], [path]),
+            ('standalone_approval_protected_requires_thumbs_up', [path, 'notes/unprotected.md'],
+             [reaction_comment('IC_standalone_1',
+                               f'**Approved on its own by Owner, 2026-12-15:** widening.\n\n'
+                               f'Owned paths: plus `{path}` and `notes/unprotected.md`')],
+             False, ['notes/unprotected.md'], [path]),
+            ('missing_edit_metadata_fails_closed', [path],
+             [reaction_comment('IC_missing_meta_1', grant_body, include_edited=False, nodes=[rx()])],
+             False, [], [path]),
+            ('truncated_reactions_fail_closed', [path],
+             [reaction_comment('IC_trunc_1', grant_body, nodes=[rx()], has_next=True)],
+             False, [], [path]),
+        ]
+        for name, files, comments, ok, admitted, refused in cases:
+            with self.subTest(case=name):
+                got = g.check_comment_grants(comments, 'example/project', PROTECTED_FLEET, files)
+                self.assertEqual(got, {'ok': ok, 'admitted': admitted, 'refused': refused})
+
+    def test_protected_contract_grant_requires_live_unedited_owner_thumbs_up(self):
+        path = 'tools/egress-audit/allowed.json'
+
+        def protected_fixture():
+            args = fixture()
+            args[0]['paths'][0]['path'] = path
+            args[4]['purposes'][0]['path'] = path
+            args[4]['ownership'][0]['path'] = path
+            args[0]['material'] = g.material(args[4])
+            args[0]['rule']['revision'] = args[0]['material']['rule_digest']
+            args[3]['material'] = copy.deepcopy(args[0]['material'])
+            args[3]['rule'] = copy.deepcopy(args[0]['rule'])
+            args[6][0].update(path=path, resolved_path=path)
+            args[5].update(material=copy.deepcopy(args[0]['material']), diff_digest=digest(args[6]),
+                           paths=copy.deepcopy(args[0]['paths']))
+            return args
+
+        good_comment = reaction_comment('IC_good', f'**F4 supporting edit granted:** `{path}`.', nodes=[rx()])
+        self.assertEqual(
+            g.check_grant(*protected_fixture(), fleet_md=PROTECTED_FLEET, grant_comment=good_comment),
+            dict(purpose_current=True, diff_current=True, next='end', effects=[]),
+        )
+        edited_before = reaction_comment('IC_before', f'**F4 supporting edit granted:** `{path}`.',
+                                         edited='2026-12-15T10:00:30Z', nodes=[rx()])
+        self.assertTrue(
+            g.check_grant(*protected_fixture(), fleet_md=PROTECTED_FLEET, grant_comment=edited_before)['diff_current']
+        )
+        self.assertEqual(
+            g.check_grant(*fixture(), fleet_md=PROTECTED_FLEET),
+            dict(purpose_current=True, diff_current=True, next='end', effects=[]),
+        )
+        bad_comments = [
+            ('missing_comment', None),
+            ('no_reaction', reaction_comment('IC_no', f'**F4 supporting edit granted:** `{path}`.')),
+            ('other_login', reaction_comment('IC_other', f'**F4 supporting edit granted:** `{path}`.',
+                                             nodes=[rx(login='stranger-two')])),
+            ('edited_after', reaction_comment('IC_after', f'**F4 supporting edit granted:** `{path}`.',
+                                              edited='2026-12-15T10:02:00Z', nodes=[rx()])),
+            ('edited_same_second', reaction_comment('IC_same', f'**F4 supporting edit granted:** `{path}`.',
+                                                    edited='2026-12-15T10:01:00Z', nodes=[rx()])),
+            ('reposted_predated', reaction_comment('IC_repost', f'**F4 supporting edit granted:** `{path}`.',
+                                                   created='2026-12-15T10:05:00Z', nodes=[rx()])),
+            ('outsider_author', reaction_comment('IC_out', f'**F4 supporting edit granted:** `{path}`.',
+                                                 author_type='User', login='stranger-two', nodes=[rx()])),
+            ('truncated_page', reaction_comment('IC_trunc', f'**F4 supporting edit granted:** `{path}`.',
+                                                nodes=[rx()], has_next=True)),
+        ]
+        for label, bad in bad_comments:
+            with self.subTest(case=label):
+                self.assertEqual(
+                    g.check_grant(*protected_fixture(), fleet_md=PROTECTED_FLEET, grant_comment=bad),
+                    dict(purpose_current=False, diff_current=False, next='end', effects=[]),
+                )
+
+    def test_malformed_protected_paths_or_missing_owner_fails_closed(self):
+        for label, bad_fleet in (
+            ('empty', PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`\n', '')),
+            ('unbackticked', PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`',
+                                                     '- tools/egress-audit/allowed.json')),
+            ('duplicate_section', PROTECTED_FLEET + '\n## Protected paths\n\n- `tools/other.json`\n'),
+        ):
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                g.protected_paths(bad_fleet)
+        bot_only = PROTECTED_FLEET.replace('`fleet-app[bot]`, `owner-one`', '`fleet-app[bot]`')
+        with self.assertRaises(ValueError):
+            g.owner_login(bot_only)
+        comment = reaction_comment('IC_valid_1', '**F4 supporting edit granted:** `tools/egress-audit/allowed.json`.',
+                                   nodes=[rx()])
+        self.assertEqual(
+            g.check_comment_grants([comment], 'example/project', bot_only, ['tools/egress-audit/allowed.json']),
+            {'ok': False, 'admitted': [], 'refused': ['tools/egress-audit/allowed.json']},
+        )
+
+
 if __name__ == '__main__':
     unittest.main()

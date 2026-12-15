@@ -315,7 +315,8 @@ query() {
         number state
         closingIssuesReferences(first: $size, after: $cursor) {
           pageInfo { hasNextPage endCursor }
-          nodes {' "$PARENT" '
+          nodes {
+            repository { nameWithOwner }' "$PARENT" '
             subIssuesSummary { total }' "$TICKET" '}
         }
       }
@@ -434,6 +435,11 @@ gql() {
       jq 'del(.errors)' "$out" > "$out.found" && mv "$out.found" "$out" || die "can't read the GitHub query $query_name"
     elif [ "$op" = ClaimPull ] && [ -s "$out" ] && jq -e '.data.repository.pullRequest == null and (.errors | length) > 0
          and all(.errors[]; .type == "NOT_FOUND" and .path == ["repository", "pullRequest"])' "$out" > /dev/null 2>&1; then
+      jq 'del(.errors)' "$out" > "$out.found" && mv "$out.found" "$out" || die "can't read the GitHub query $query_name"
+    elif [ "$op" = Facts ] && [ "$cmd" = wake ] && [ -s "$out" ] && jq -e '(.data.repository | type) == "object" and (.errors | length) > 0
+         and all(.errors[]; .type == "NOT_FOUND" and (.path | type) == "array" and (.path | length) == 2
+           and .path[0] == "repository" and (.path[1] | type == "string") and (.path[1] | test("^i[0-9]+$"))
+           and .data.repository[.path[1]] == null)' "$out" > /dev/null 2>&1; then
       jq 'del(.errors)' "$out" > "$out.found" && mv "$out.found" "$out" || die "can't read the GitHub query $query_name"
     else
       die "the GitHub query $query_name failed: $(head -n 1 "$out.err" | head -c 300)"
@@ -723,6 +729,14 @@ facts_batch() {
   while read -r n kind; do
     case $kind in issue) a=i$k ;; *) a=c$k ;; esac
     k=$((k + 1))
+    if [ "$cmd" = wake ] && [ "$kind" = issue ] && jq -e --arg a "$a" '.data.repository[$a] == null' "$batch.json" > /dev/null 2>&1; then
+      ref="$repo#$n"
+      if ! grep -Fxq -- "$ref" "$TMP/not-found" 2> /dev/null; then
+        printf '%s\n' "$ref" >> "$TMP/not-found" || return 1
+        printf 'fleet.sh: skipping unreadable linked issue %s (not found)\n' "$ref" >&2
+      fi
+      continue
+    fi
     jq -e --arg a "$a" --arg kind "$kind" "$FACT_COMMENTS"'.data.repository[$a]
       | select(type == "object" and (if $kind == "issue" then true else .__typename | IN("Issue", "PullRequest") end)
         and (.comments | page_ok))' "$batch.json" > "$batch.item" || return 1
@@ -866,23 +880,25 @@ check_contexts() (
 hydrate() (
   source=$1 extra_comments=${2:-}
   check_contexts "$source" || exit 1
-  jq -r --arg repo "$REPO" "$PR_REPO"'[.. | objects | select(has("number"))
+  jq -r --arg repo "$REPO" "$PR_REPO"'def item_repo($r):
+      if has("commits") or has("repository") then pr_repo($r) else $r end;
+    [.. | objects | select(has("number"))
     | select(.closedByPullRequestsReferences.pageInfo != null or has("subIssues")
         or has("subIssuesSummary") or has("commits"))
     | {n: .number, k: (if has("commits") then "pr" else "issue" end)}
-      + (if has("commits") and pr_repo($repo) != $repo then {r: pr_repo($repo), id: .repository.databaseId} else {} end)]
-    | unique_by([.n, .k, .r])[] | "\(.n) \(.k)\(if .r then " \(.r) \(.id)" else "" end)"' "$source" > "$source.wanted" || exit 1
+      + (item_repo($repo) as $ir | if $ir != $repo then {r: $ir} else {} end)]
+    | unique_by([.n, .k, .r])[] | "\(.n) \(.k)\(if .r then " \(.r)" else "" end)"' "$source" > "$source.wanted" || exit 1
   # Validate every work item before launching any readers, then assemble
   # their facts once instead of spawning jq again for every issue.
-  : > "$source.requests" && : > "$source.keys" || exit 1
-  set --
-  while read -r n kind repo id; do
+  : > "$source.requests" || exit 1
+  while read -r n kind repo; do
     case $n in '' | *[!0-9]*) exit 1 ;; esac
     case $kind in issue | pr) ;; *) exit 1 ;; esac
     facts=$(item_file "facts-$kind" "$n" "$repo") || exit 1
-    set -- "$@" "$facts"
-    printf '%s\n' "${repo:+$repo#}$n" >> "$source.keys" || exit 1
     [ ! -f "$facts" ] || continue
+    if [ "$cmd" = wake ] && [ "$kind" = issue ] && grep -Fxq -- "${repo:-$REPO}#$n" "$TMP/not-found" 2> /dev/null; then
+      continue
+    fi
     printf '%s %s%s\n' "$n" "$kind" "${repo:+ $repo}" >> "$source.requests" || exit 1
   done < "$source.wanted"
   if [ -n "$extra_comments" ]; then
@@ -892,6 +908,19 @@ hydrate() (
     done < "$extra_comments"
   fi
   facts_read "$source.requests" || exit 1
+  : > "$source.keys" && : > "$source.missing" || exit 1
+  set --
+  while read -r n kind repo; do
+    facts=$(item_file "facts-$kind" "$n" "$repo") || exit 1
+    if [ -f "$facts" ]; then
+      set -- "$@" "$facts"
+      printf '%s\n' "${repo:+$repo#}$n" >> "$source.keys" || exit 1
+    elif [ "$cmd" = wake ] && [ "$kind" = issue ] && grep -Fxq -- "${repo:-$REPO}#$n" "$TMP/not-found" 2> /dev/null; then
+      printf '%s\n' "${repo:+$repo#}$n" >> "$source.missing" || exit 1
+    else
+      exit 1
+    fi
+  done < "$source.wanted"
   if [ $# -gt 0 ]; then
     jq -s --rawfile k "$source.keys" '[($k | split("\n") | .[:-1]), .] | transpose
       | map({key: .[0], value: .[1]}) | from_entries' "$@" > "$source.facts" || exit 1
@@ -914,11 +943,20 @@ hydrate() (
     (if has("blockedBy") then .blockedBy.nodes |= map(. +
       ($c[0][.node_id] // {closedByPullRequestsReferences: {nodes: []}})) else . end))' \
     "$source.facts" > "$source.next" && mv "$source.next" "$source.facts" || exit 1
-  jq --arg repo "$REPO" --slurpfile facts "$source.facts" "$PR_REPO"'walk(if type == "object" and has("number")
-    and (.closedByPullRequestsReferences.pageInfo != null or has("subIssues")
-      or has("subIssuesSummary") or has("commits"))
-    then . + $facts[0][if has("commits") and pr_repo($repo) != $repo then "\(pr_repo($repo))#\(.number)"
-      else .number | tostring end] else . end)' "$source" > "$source.next" \
+  jq --arg repo "$REPO" --slurpfile facts "$source.facts" --rawfile missing "$source.missing" "$PR_REPO"'
+    def item_repo($r): if has("commits") or has("repository") then pr_repo($r) else $r end;
+    def item_key($r): item_repo($r) as $ir | if $ir != $r then "\($ir)#\(.number)" else (.number | tostring) end;
+    ($missing | split("\n") | map(select(length > 0))) as $drop
+    | (if type == "object" and (.data.repository.issueOrPullRequest? | type == "object" and .__typename == "Issue")
+        and (.data.repository.issueOrPullRequest | item_key($repo) as $k | any($drop[]; . == $k))
+        then .data.repository.issueOrPullRequest = null else . end)
+    | walk(if type == "object" and has("closingIssuesReferences") and (.closingIssuesReferences.nodes | type) == "array"
+        then .closingIssuesReferences.nodes |= map(select((item_key($repo) as $k | any($drop[]; . == $k)) | not))
+        else . end)
+    | walk(if type == "object" and has("number")
+        and (.closedByPullRequestsReferences.pageInfo != null or has("subIssues")
+          or has("subIssuesSummary") or has("commits"))
+        then . + $facts[0][item_key($repo)] else . end)' "$source" > "$source.next" \
     && mv "$source.next" "$source"
 )
 

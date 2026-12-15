@@ -500,6 +500,7 @@ def app_identity_on(text):
 RUN_CARD_ROW = re.compile(r'\| *Run card *\| *(on|off) *\|')
 RUN_CARD_HEAD = ['', '| Setting | Value |', '| --- | --- |']
 RUN_CARD_FENCE = re.compile(r'[ \t>]*(`{3,}|~{3,})')
+RUN_CARD_CELLS = re.compile(r'\|[^|]*\|[^|]*\|')
 
 
 def run_card_hidden(lines, at):
@@ -534,13 +535,14 @@ def run_card(text):
     found = RUN_CARD_ROW.fullmatch(lines[rows[0]])
     if not found:
         return 'refused', 'Run card must be exactly on or off: ' + lines[rows[0]].strip()
-    if found[1] == 'off':
-        return 'off', 'the Run card row is off'
     at = [n for n, row in enumerate(lines) if row == '## Presence']
     if len(at) != 1 or lines[at[0] + 1:at[0] + 4] != RUN_CARD_HEAD:
-        return 'refused', 'Run card on needs one ## Presence table: | Setting | Value | then | --- | --- |'
-    if not (at[0] + 4 <= rows[0] and all(lines[at[0] + 4:rows[0] + 1])) or run_card_hidden(lines, rows[0]):
+        return 'refused', 'Run card needs one ## Presence table: | Setting | Value | then | --- | --- |'
+    if not (at[0] + 4 <= rows[0] and all(RUN_CARD_CELLS.fullmatch(row) for row in lines[at[0] + 4:rows[0] + 1])) \
+            or run_card_hidden(lines, rows[0]):
         return 'refused', 'the Run card row is not a visible row of the ## Presence table'
+    if found[1] == 'off':
+        return 'off', 'the Run card row is off'
     return 'on', 'one Run card on row in the ## Presence table'
 
 

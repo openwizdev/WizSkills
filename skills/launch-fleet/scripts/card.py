@@ -26,6 +26,7 @@ SKILLS = re.compile(r'%s(?:, %s)*' % (SKILL, SKILL))
 ROW = re.compile(r'\| *Run card *\| *(on|off) *\|')
 HEAD = ['', '| Setting | Value |', '| --- | --- |']
 FENCE = re.compile(r'[ \t>]*(`{3,}|~{3,})')
+CELLS = re.compile(r'\|[^|]*\|[^|]*\|')
 STARTED = 'launch-fleet: review started '
 FAMILY = re.compile(r'Driver review: (other|same)-family')
 PRIVATE = re.compile(r'\b(?:thr|loop)_[A-Za-z0-9]|\b(?:gh[opsur]_|github_pat_)[A-Za-z0-9_]')
@@ -123,13 +124,14 @@ def consent(text):
     found = ROW.fullmatch(lines[rows[0]])
     if not found:
         return 'refused', 'Run card must be exactly on or off: ' + lines[rows[0]].strip()
-    if found[1] == 'off':
-        return 'off', 'the Run card row is off'
     at = [n for n, row in enumerate(lines) if row == '## Presence']
     if len(at) != 1 or lines[at[0] + 1:at[0] + 4] != HEAD:
-        return 'refused', 'Run card on needs one ## Presence table: | Setting | Value | then | --- | --- |'
-    if not (at[0] + 4 <= rows[0] and all(lines[at[0] + 4:rows[0] + 1])) or hidden(lines, rows[0]):
+        return 'refused', 'Run card needs one ## Presence table: | Setting | Value | then | --- | --- |'
+    if not (at[0] + 4 <= rows[0] and all(CELLS.fullmatch(row) for row in lines[at[0] + 4:rows[0] + 1])) \
+            or hidden(lines, rows[0]):
         return 'refused', 'the Run card row is not a visible row of the ## Presence table'
+    if found[1] == 'off':
+        return 'off', 'the Run card row is off'
     return 'on', 'one Run card on row in the ## Presence table'
 
 
@@ -215,7 +217,7 @@ def read(repo, pr, ticket, spec, build_version, driver, merged=None):
 def post_card(repo, pr, ticket, spec, build_version, driver, merged=None):
     post, gitread = sibling('post'), sibling('gitread')
     try:
-        said, why = consent(gitread.show(repo, 'docs/agents/fleet.md'))
+        said, why = consent(gitread.show(repo, 'docs/agents/fleet.md', max_age=0))
     except gitread.Error:
         raise Stop('unknown: docs/agents/fleet.md could not be read; nothing was written')
     if said != 'on':

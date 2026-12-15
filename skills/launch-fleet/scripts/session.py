@@ -358,7 +358,9 @@ class Session:
         done = [key for key, (since, number) in sorted(self.live.items())
                 if (agent is None or key[0] == agent) and self.ended(*key, since, number)]
         for key in done:
-            del self.live[key]
+            _, number = self.live.pop(key)
+            if key[0] == 'reviewer':
+                self.run_card(key[1], number)
         return bool(done)
 
     def attempt_start(self, comments):

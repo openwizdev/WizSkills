@@ -928,6 +928,30 @@ class Launch(unittest.TestCase):
             self.assertIn(line, watch)
         self.assertEqual(stat.S_IMODE(j.state.stat().st_mode), 0o600, 'owner-only state')
 
+    def test_progress_links_to_verified_tasks_and_refuses_duplicate_task_rows(self):
+        j = Journey(self)
+        j.replay(until='watch')
+        before = j.state.read_bytes()
+        view = j.fleet_view(['building', 'in_review', 'ready', 'blocked', 'blocked'])
+        j.queue({'fleet': [{'exit': 0, 'stdout': view}]})
+        good = j.helper(['progress', '--spec', '900'])
+        self.assertEqual(good.returncode, 0, good.stdout)
+        self.assertIn('https://github.com/%s/issues/900' % REPO, good.stdout)
+        self.assertIn('https://github.com/%s/issues/902' % REPO, good.stdout)
+
+        view['data']['tickets'].append(view['data']['tickets'][0])
+        j.queue({'fleet': [{'exit': 0, 'stdout': view}]})
+        failed = j.helper(['progress', '--spec', '900'])
+        self.assertEqual(failed.returncode, 1, failed.stdout)
+        self.assertNotIn('/issues/902', failed.stdout)
+        self.assertEqual(j.state.read_bytes(), before)
+        view['data']['tickets'].pop()
+        j.queue({'fleet': [{'exit': 0, 'stdout': view}]})
+        retried = j.helper(['progress', '--spec', '900'])
+        self.assertEqual(retried.returncode, 0, retried.stdout)
+        self.assertIn('Activity: https://github.com/%s/issues/902' % REPO, retried.stdout)
+        self.assertEqual(j.state.read_bytes(), before)
+
     def test_local_progress_reads_github_only_and_never_cloudroom(self):
         j = Journey(self)
         j.replay(until='watch')
@@ -1367,6 +1391,8 @@ class LocalSession(unittest.TestCase):
         preview, yes = self.launched(road)
         self.assertIn('session', preview.stdout)
         self.assertIn('in this chat', preview.stdout)
+        self.assertIn('merges each pull request automatically', preview.stdout)
+        self.assertNotIn('It merges nothing', preview.stdout)
         self.assertNotIn('every 10 minutes', preview.stdout)
         self.assertIn('Start the fleet on this machine now? It can cost money: ', preview.stdout)
         self.assertEqual(yes.returncode, 0, yes.stdout + yes.stderr)
@@ -1380,11 +1406,10 @@ class LocalSession(unittest.TestCase):
         lines = yes.stdout.splitlines()
         for line in NEEDS_YOU.splitlines():
             self.assertIn(line, lines, "the session's own ticks and stop are shown in the chat")
-        self.assertLess(lines.index('The plan passed its checks, so the helpers started right here in this chat: 3 AI helpers, '
-                                    'each building one small task, and each next step starts as soon as one finishes. Watch '
-                                    'them here and at openwiz.dev/app, and keep this chat open: it stops here when it '
-                                    'needs you, for example to add a checked change to your project.'),
-                        lines.index(NEEDS_YOU.splitlines()[0]))
+        opening = next(line for line in lines if line.startswith('The plan passed its checks'))
+        self.assertIn('Keep this chat open', opening)
+        self.assertIn('when they need a decision', opening)
+        self.assertLess(lines.index(opening), lines.index(NEEDS_YOU.splitlines()[0]))
         self.assertNotIn("launch-fleet's Launch section", yes.stdout, 'no handoff for the orchestrator to follow')
         self.assertIn('launch --spec 900 --heartbeat', yes.stdout, 'the opt-in is offered after the session')
         self.assertEqual(road.spawns(), [])
@@ -1425,22 +1450,24 @@ class LocalSession(unittest.TestCase):
 
     def test_a_stop_at_an_approved_pull_request_shows_its_own_merge_lines_and_launch_merges_nothing(self):
         head = 'a' * 40
-        stop = ['session: stopped at tick 4: needs you: merge #911 for #901 at %s: APPROVE and CI green: merge it '
-                "with launch-fleet's Merging steps, then carry on" % head,
-                'synthetic copyable line: gh pr merge 911 --match-head-commit %s && carry on' % head,
+        stop = ['session: stopped at tick 4: needs you: build-and-review-only (--no-merge): merge-ready pull request '
+                '#911 for #901 at %s; merge it yourself, then carry on' % head,
                 'carry on: python3 -I /synthetic/launch-fleet/scripts/session.py run synthetic-owner/synthetic-notes '
-                '--spec 900 --harness claude --model syn-claude-model-01']
+                '--spec 900 --harness claude --model syn-claude-model-01 --no-merge']
         road = self.road(session=(3, 'session: tick 1: started #901, #902\n' + '\n'.join(stop) + '\n'))
-        preview, yes = self.launched(road)
+        preview = road.helper(['launch', '--spec', '900', '--no-merge'])
+        self.assertEqual(preview.returncode, 12, preview.stdout + preview.stderr)
         self.assertIn('merges nothing', preview.stdout)
-        self.assertIn('approved, green pull request', preview.stdout)
+        self.assertIn('merge-ready pull request', preview.stdout)
+        digest = re.findall(r'(?m)^Confirmation: ([0-9a-f]{64})$', preview.stdout)[0]
+        yes = road.helper(['launch', '--spec', '900', '--no-merge', '--yes', '--confirm', digest])
         self.assertEqual(yes.returncode, 0, yes.stdout + yes.stderr)
         lines = yes.stdout.splitlines()
         teach_line = next(line for line in lines if line.startswith('The plan passed its checks'))
         self.assertNotIn("there's nothing for you to do until the first piece is added to your project", teach_line)
         said = lines[lines.index("Spec #900's session in this chat stopped: it needs you. What it said, to show the "
                                  'user as it is:') + 1:]
-        self.assertEqual(said[:3], stop, "the session's own stop lines, every one, verbatim and in order")
+        self.assertEqual(said[:2], stop, "the session's own stop lines, every one, verbatim and in order")
         self.assertIn('launch --spec 900 --heartbeat', yes.stdout)
         self.assertNotIn('merged', yes.stdout.replace(stop[0], ''))
         argv = road.dir / 'gh-argv.log'
@@ -1453,7 +1480,70 @@ class LocalSession(unittest.TestCase):
         shown = watch.stdout.splitlines()
         at = shown.index("Spec #900's session in this chat stopped: it needs you. What it said, to show the user as "
                          'it is:')
-        self.assertEqual(shown[at + 1:at + 4], stop, 'progress shows the same saved lines')
+        self.assertEqual(shown[at + 1:at + 3], stop, 'progress shows the same saved lines')
+
+    def test_local_launch_merge_policy_preview_confirm_binding_and_carry_on(self):
+        road = self.road()
+        default_preview = road.helper(['launch', '--spec', '900'])
+        self.assertEqual(default_preview.returncode, 12, default_preview.stdout + default_preview.stderr)
+        self.assertIn('merges each pull request automatically', default_preview.stdout)
+        self.assertIn('exact-head approval', default_preview.stdout)
+        self.assertIn('--no-merge', default_preview.stdout)
+        default_digest = re.findall(r'(?m)^Confirmation: ([0-9a-f]{64})$', default_preview.stdout)[0]
+        wrong_mode = road.helper(['launch', '--spec', '900', '--no-merge', '--yes', '--confirm', default_digest])
+        self.assertEqual(wrong_mode.returncode, 5, wrong_mode.stdout + wrong_mode.stderr)
+        self.assertEqual(self.log(road, 'session.log'), [])
+        no_merge_preview = road.helper(['launch', '--spec', '900', '--no-merge'])
+        self.assertEqual(no_merge_preview.returncode, 12, no_merge_preview.stdout + no_merge_preview.stderr)
+        self.assertIn('Build-and-review-only (--no-merge)', no_merge_preview.stdout)
+        self.assertIn('--no-merge --yes --confirm', no_merge_preview.stdout)
+        no_merge_digest = re.findall(r'(?m)^Confirmation: ([0-9a-f]{64})$', no_merge_preview.stdout)[0]
+        self.assertNotEqual(default_digest, no_merge_digest)
+        wrong_default = road.helper(['launch', '--spec', '900', '--yes', '--confirm', no_merge_digest])
+        self.assertEqual(wrong_default.returncode, 5, wrong_default.stdout + wrong_default.stderr)
+        self.assertEqual(self.log(road, 'session.log'), [])
+        yes = road.helper(['launch', '--spec', '900', '--no-merge', '--yes', '--confirm', no_merge_digest])
+        self.assertEqual(yes.returncode, 0, yes.stdout + yes.stderr)
+        self.assertEqual(self.log(road, 'session.log')[0]['argv'],
+                         ['run', road.repo, '--spec', '900', '--harness', 'claude', '--model', 'syn-claude-model-01',
+                          '--no-merge'])
+        self.script(road, 0, 'session: tick 1: nothing due\nsession: done: spec #900: every ticket is closed\n')
+        carried = road.helper(['launch', '--spec', '900', '--carry-on'])
+        self.assertEqual(carried.returncode, 0, carried.stdout + carried.stderr)
+        self.assertEqual(self.log(road, 'session.log')[1]['argv'],
+                         ['run', road.repo, '--spec', '900', '--harness', 'claude', '--model', 'syn-claude-model-01',
+                          '--no-merge'])
+        self.assertEqual(road.helper(['launch', '--spec', '900', '--carry-on', '--no-merge']).returncode, 2)
+        self.assertEqual(road.helper(['launch', '--spec', '900', '--heartbeat', '--no-merge']).returncode, 2)
+        non_local = road.saved()
+        non_local['host']['agents'] = 'cloud'
+        non_local['choices']['agents'] = 'cloud'
+        non_local.pop('launch', None)
+        road.state.write_text(json.dumps(non_local))
+        refused = road.helper(['launch', '--spec', '900', '--no-merge'])
+        self.assertEqual(refused.returncode, 5, refused.stdout + refused.stderr)
+        self.assertIn('local session', refused.stdout)
+
+    def test_existing_saved_launch_record_without_no_merge_and_corrupt_no_merge_fail_safely(self):
+        road = self.road()
+        _, yes = self.launched(road)
+        self.assertEqual(yes.returncode, 0, yes.stdout + yes.stderr)
+        saved = road.saved()
+        saved['launch']['runner'].pop('no_merge', None)
+        road.state.write_text(json.dumps(saved))
+        self.script(road, 3, NEEDS_YOU)
+        carried = road.helper(['launch', '--spec', '900', '--carry-on'])
+        self.assertEqual(carried.returncode, 0, carried.stdout + carried.stderr)
+        self.assertNotIn('--no-merge', self.log(road, 'session.log')[-1]['argv'])
+        corrupt = road.saved()
+        corrupt['launch']['runner']['no_merge'] = 'yes'
+        raw = json.dumps(corrupt)
+        road.state.write_text(raw)
+        before_count = len(self.log(road, 'session.log'))
+        bad = road.helper(['launch', '--spec', '900', '--carry-on'])
+        self.assertEqual(bad.returncode, 5, bad.stdout + bad.stderr)
+        self.assertEqual(len(self.log(road, 'session.log')), before_count)
+        self.assertEqual(road.state.read_text(), raw)
 
     def test_the_heartbeat_is_installed_only_on_its_own_opt_in_yes(self):
         road = self.road()
@@ -2302,6 +2392,28 @@ class Resume(unittest.TestCase):
                 j.tool(turn)
         self.assertIn('progress --spec 900', self.next(j))
 
+    def test_the_detail_choice_resumes_without_changing_existing_fleet_state(self):
+        j = Journey(self)
+        j.replay(until='watch')
+        saved = json.loads(j.state.read_text())
+        before = j.state.read_bytes()
+        unset = j.helper(['detail'])
+        self.assertEqual(unset.returncode, 0, unset.stdout)
+        self.assertIn('Detail: not chosen.', unset.stdout)
+        self.assertEqual(j.state.read_bytes(), before)
+        writes = j.gh_creates()
+        for level in ('under-the-hood', 'results-first'):
+            changed = j.helper(['detail', '--level', level])
+            self.assertEqual(changed.returncode, 0, changed.stdout)
+            self.assertEqual(json.loads(j.state.read_text()), dict(saved, detail=level))
+            resumed = self.next(j)
+            self.assertIn('Next: watch.', resumed)
+            self.assertIn('Detail: %s.' % level, resumed)
+        invalid = j.helper(['detail', '--level', 'everything'])
+        self.assertEqual(invalid.returncode, 2, invalid.stdout)
+        self.assertEqual(json.loads(j.state.read_text()), dict(saved, detail='results-first'))
+        self.assertEqual(j.gh_creates(), writes)
+
     def test_an_interrupted_or_withdrawn_step_is_resumed_not_skipped(self):
         j = Journey(self)
         self.assertEqual(j.helper(['where', '--agents', 'cloud', '--yes']).returncode, 0)
@@ -2548,7 +2660,7 @@ class OneSetupPullRequest(unittest.TestCase):
     def setting(self, j, *more):
         return j.helper(['setting', '--setup-state', str(j.setup_dir), '--build', str(j.build), *more])
 
-    def test_the_defaults_are_one_block_and_one_yes_records_all_of_them(self):
+    def test_the_defaults_confirmation_saves_choices_without_applying_effects(self):
         j = self.road()
         shown = j.helper(['defaults', '--options', str(j.options)])
         self.assertEqual(shown.returncode, 12, shown.stdout + shown.stderr)
@@ -2564,7 +2676,12 @@ class OneSetupPullRequest(unittest.TestCase):
         self.assertEqual(sum('?' in line for line in lines), 1, 'one question for the whole block')
         self.assertNotIn('defaults', self.saved(j), 'the preview records nothing')
         self.assertNotRegex(shown.stdout, r'(?i)permission mode', 'the mode is never in the block')
-        self.yes(j)
+        self.issues(j)
+        existing_service = self.saved(j)['service']
+        picked = self.yes(j)
+        self.assertIn('ask before applying it', picked.stdout)
+        self.assertEqual(self.saved(j)['service'], existing_service)
+        self.assertEqual(self.opened(j), [])
         self.assertEqual(self.saved(j)['defaults'], {
             'operator': 'synthetic-owner', 'service_issue': 'new', 'harness': OPUS[0], 'model': OPUS[1],
             'effort': OPUS[2], 'reviewer': list(CODEX), 'identity': 'personal_login'},
@@ -2798,6 +2915,7 @@ class OneSetupPullRequest(unittest.TestCase):
         first = j.helper(['next', '--setup-state', str(j.setup_dir)])
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertEqual(first.stdout.splitlines()[0], 'Next: connect.', first.stdout)
+        self.assertIn('ask for a fresh yes', first.stdout)
         self.assertIn('service-issue --yes', first.stdout)
         refused = self.setting(j, '--yes')
         self.assertEqual(refused.returncode, 5, refused.stdout + refused.stderr)

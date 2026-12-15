@@ -93,3 +93,13 @@ Source: <linked source files, or decider, date and plain decision with a Markdow
 The App identity row stays `off` until the user turns it on with exactly `on` (OpenWiz #2835). Any other value, a second such row, or the table moved or wrapped in other markup reads as off, and `settings.py check` names it.
 
 Source: <the App's settings, and `gh api user` on the account the fleet runs as>.
+
+## Presence
+
+| Setting | Value |
+| --- | --- |
+| Run card | on |
+
+With `on`, the fleet's own script posts one visible comment on each pull request it sends to review: "Orchestrated by OpenWiz", with who built it, who reviewed it and through which driver, read from the status notes already on this repository. It edits that one comment in place and never posts a second. No model writes it, and the pull request's own text is never edited. On a public repository the comment is public like any other. Set the row to `off` to stop new cards (old ones stay); a project with no row gets none. `settings.py check` holds the row to exactly `on` or `off`.
+
+Source: the user's choice in this setup pull request; the format is OpenWiz's presence contract (`presence.v1`).

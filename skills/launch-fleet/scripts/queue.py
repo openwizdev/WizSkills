@@ -21,7 +21,7 @@ records = _load('launch_fleet_records', 'records.py')
 
 QUERY = '''query($owner: String!, $name: String!, $number: Int!, $removed: String, $checks: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    state headRefOid isInMergeQueue mergeCommit { oid } mergeQueueEntry { headCommit { oid } }
+    state headRefOid isInMergeQueue mergeCommit { oid } mergeQueueEntry { headCommit { oid parents(first: 2) { nodes { oid } } } }
     added: timelineItems(itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT], last: 1) {
       nodes { ... on AddedToMergeQueueEvent { createdAt } } }
     removed: timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], first: 100, after: $removed) {
@@ -115,9 +115,17 @@ def page(owner, name, number, removed, checks):
                            and SHA.fullmatch(merge['oid'])), 'its merge commit could not be read')
     entry = p['mergeQueueEntry']
     if entry is not None:
-        oid = exact(exact(entry, ['headCommit'], 'its queue entry could not be read')['headCommit'], ['oid'],
-                    'its queue entry could not be read')['oid']
-        need(isinstance(oid, str) and SHA.fullmatch(oid), 'its queue entry could not be read')
+        commit = exact(entry, ['headCommit'], 'its queue entry could not be read')['headCommit']
+        if isinstance(commit, dict) and 'parents' in commit:
+            commit = exact(commit, ['oid', 'parents'], 'its queue entry could not be read')
+            nodes = exact(commit['parents'], ['nodes'], 'its queue entry could not be read')['nodes']
+            need(isinstance(nodes, list) and len(nodes) <= 2, 'its queue entry could not be read')
+            for item in nodes:
+                poid = exact(item, ['oid'], 'its queue entry could not be read')['oid']
+                need(isinstance(poid, str) and SHA.fullmatch(poid), 'its queue entry could not be read')
+        else:
+            commit = exact(commit, ['oid'], 'its queue entry could not be read')
+        need(isinstance(commit['oid'], str) and SHA.fullmatch(commit['oid']), 'its queue entry could not be read')
     added = exact(p['added'], ['nodes'], 'its latest enqueue could not be read')['nodes']
     need(isinstance(added, list) and len(added) <= 1, 'its latest enqueue could not be read')
     for n in added:
@@ -249,6 +257,14 @@ def cause(head, removal, enqueued, runs, checks):
     return f"wait {head}: {reason} at {at} may still stand: {', '.join(stale)} last ran before it"
 
 
+def queue_entry_commits(entry):
+    if entry is None:
+        return None
+    commit = entry['headCommit']
+    nodes = (commit.get('parents') or {}).get('nodes') or []
+    return (commit['oid'], nodes[1]['oid'] if len(nodes) == 2 else None)
+
+
 def read(repo, number, head, checks):
     p, removals, runs = facts(repo, number)
     need(p['headRefOid'] == head, f"its head is {p['headRefOid']}, not {head}")
@@ -256,9 +272,10 @@ def read(repo, number, head, checks):
         need(p['mergeCommit'] is not None, 'it reads merged with no merge commit')
         return f"merged {p['mergeCommit']['oid']}", 0
     need(p['state'] == 'OPEN', f"it is {p['state']}")
-    entry = (p['mergeQueueEntry'] or {}).get('headCommit', {}).get('oid')
+    entry = queue_entry_commits(p['mergeQueueEntry'])
     if p['isInMergeQueue']:
-        need(entry == head, f'it is in the queue at {entry}, not {head}')
+        need(entry is not None and head in entry,
+             f"it is in the queue at {entry[0] if entry else None}, not {head}")
         return 'queued', 0
     need(entry is None, 'it reads out of the queue with a queue entry')
     receipts, drops = fleet_records(repo, number, head)
@@ -289,11 +306,48 @@ def read(repo, number, head, checks):
     return cause(head, removal, added[0] if added else None, runs, checks), 0
 
 
+def parse_checks(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    if raw.startswith('['):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(parsed, list) or not parsed or not all(isinstance(c, str) and c for c in parsed):
+            return None
+        checks = parsed
+    else:
+        checks = raw.split(',')
+        if not checks or not all(checks):
+            return None
+    return checks if len(set(checks)) == len(checks) else None
+
+
+def take_checks(rest):
+    if not rest:
+        return None, rest
+    if rest[0] == '--check':
+        checks, i = [], 0
+        while i < len(rest) and rest[i] == '--check':
+            if i + 1 >= len(rest) or not rest[i + 1]:
+                return None, rest
+            checks.append(rest[i + 1])
+            i += 2
+        if not checks or len(set(checks)) != len(checks) or '--check' in rest[i:]:
+            return None, rest
+        return checks, rest[i:]
+    if '--check' in rest:
+        return None, rest
+    checks = parse_checks(rest[0])
+    return (checks, rest[1:]) if checks is not None else (None, rest)
+
+
 def main(argv):
-    checks = argv[4].split(',') if len(argv) == 5 else []
-    if len(argv) != 5 or argv[0] != 'read' or not post.REPO.fullmatch(argv[1]) \
+    checks, tail = take_checks(argv[4:]) if len(argv) >= 5 else (None, [])
+    if len(argv) < 5 or tail or argv[0] != 'read' or not post.REPO.fullmatch(argv[1]) \
             or not re.fullmatch(r'[1-9][0-9]{0,11}', argv[2]) or not SHA.fullmatch(argv[3]) \
-            or not all(checks) or len(set(checks)) != len(checks):
+            or checks is None:
         print(USAGE, end='', file=sys.stderr)
         return 2
     try:

@@ -698,6 +698,16 @@ class Failures(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(out.startswith('%s: the local driver refused #7\'s start 3 times; next: %s; unknown: the ticket\'s '
                                        'report is incomplete (' % (STOPPED, NEXT)), out)
+
+    def test_usage_limit_error_marks_stopped_line_without_leaking_error(self):
+        p = Project(self)
+        code, out, _ = p.host('start', REPO, 7, 'codex', 'm', FAKE_DRIVER_MODE='refuse',
+                              FAKE_DRIVER_ERROR='codex usage limit reached at /srv/synthetic/box',
+                              FAKE_DRIVER_NEXT='wait for window reset')
+        self.assertEqual((code, out), (1, "%s: the local driver refused #7's start 3 times (usage limit); "
+                                          "next: wait for window reset" % STOPPED))
+        self.assertNotIn('/srv/synthetic/box', out)
+        self.assertNotIn('/srv/synthetic/box', json.dumps(p.github()))
         self.assertEqual(p.host('start', REPO, 7, 'claude', 'm', FAKE_DRIVER_MODE='refuse')[0], 1)
         self.assertEqual((p.fleet_notes(), len(p.failures())), ([STOPPED], 1))
 
@@ -1193,6 +1203,434 @@ class SelectedRow(unittest.TestCase):
             with self.subTest(args):
                 self.assertEqual(p.host('start', REPO, n, *args), (1, line, ''))
         self.assertEqual((p.calls(), p.saved()), ([], None))
+
+    def antigravity_fleet(self):
+        return (
+            '# Fleet settings\n\n'
+            '## Models\n\n'
+            '| Role | Harness | Model | Effort | `room-cli thread spawn` flags |\n'
+            '| --- | --- | --- | --- | --- |\n'
+            '| Orchestrator | Claude Code | Opus 5.5 | High | '
+            '`--provider claude-code --model claude-opus-5-5 --reasoning-level high` |\n'
+            '| Builder | Claude Code | Opus 5.5 | Medium | '
+            '`--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |\n'
+            '| Reviewer | Codex | Sol 6.2 | Medium | '
+            '`--provider codex --model gpt-6.2-sol --reasoning-level medium` |\n'
+            '| Small builder | follows Builder | | | |\n'
+            '| Fixer | follows Builder | | | |\n'
+            '| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | '
+            '`--provider antigravity --model gemini-4-neon --reasoning-level high` |\n'
+            '| Reviewer fall-back 2 | Antigravity | Gemini 4 Flash | Low | '
+            '`--provider antigravity --model gemini-4-flash --reasoning-level low` |\n\n'
+            '## Roster\n\n'
+            '| Name | Kind | Driver | Roles | Writes as |\n'
+            '| --- | --- | --- | --- | --- |\n'
+            "| Claude Code | harness | takes-effort | builder | syn-owner's App |\n"
+            "| Codex | harness | takes-effort | reviewer | syn-owner's App |\n"
+            "| Antigravity | harness | takes-effort | reviewer | syn-owner's App |\n"
+        )
+
+    def test_antigravity_roster_entry_admits_configured_driver_review(self):
+        fleet = self.antigravity_fleet()
+        primary_neon = fleet.replace(
+            '| Reviewer | Codex | Sol 6.2 | Medium | '
+            '`--provider codex --model gpt-6.2-sol --reasoning-level medium` |',
+            '| Reviewer | Antigravity | Gemini 4 Neon | High | '
+            '`--provider antigravity --model gemini-4-neon --reasoning-level high` |',
+            1,
+        )
+        p = Project(self, hosts=())
+        effort_drivers(p, **{'takes-effort': 'takes'})
+        serve(p, primary_neon + FLEET_MD[len('# Fleet settings\n'):])
+        self.assertEqual(
+            p.host('start', REPO, 43, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer'),
+            (0, 'started #43 on takes-effort as Antigravity via syn-owner, Gemini 4 Neon high effort', ''),
+        )
+
+        serve(p, primary_neon.replace('| Antigravity | harness |', '| antigravity | harness |', 1)
+              + FLEET_MD[len('# Fleet settings\n'):])
+        self.assertEqual(
+            p.host('start', REPO, 44, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer'),
+            (0, 'started #44 on takes-effort as antigravity via syn-owner, Gemini 4 Neon high effort', ''),
+        )
+
+        no_antigravity = primary_neon.replace("| Antigravity | harness | takes-effort | reviewer | syn-owner's App |\n", '')
+        serve(p, no_antigravity + FLEET_MD[len('# Fleet settings\n'):])
+        self.assertEqual(
+            p.host('start', REPO, 45, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer'),
+            (1, 'roster: no entry may take the reviewer role with Antigravity', ''),
+        )
+
+    def test_reviewer_fallback_rows_admit_driver_reviews_and_refuse_invalid_rows(self):
+        fleet = self.antigravity_fleet()
+        p = Project(self, hosts=())
+        effort_drivers(p, **{'takes-effort': 'takes'})
+        serve(p, fleet + FLEET_MD[len('# Fleet settings\n'):])
+
+        self.assertEqual(
+            p.host('start', REPO, 41, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer fall-back 1'),
+            (0, 'started #41 on takes-effort as Antigravity via syn-owner, Gemini 4 Neon high effort', ''),
+        )
+        self.assertEqual(
+            p.host('start', REPO, 42, 'antigravity', 'gemini-4-flash', 'review-ticket', '--row', 'Reviewer fall-back 2'),
+            (0, 'started #42 on takes-effort as Antigravity via syn-owner, Gemini 4 Flash low effort', ''),
+        )
+        self.assertEqual(start_inputs(p), [
+            ('takes-effort', {'repository': REPO, 'ticket': 41, 'skill': 'review-ticket',
+                              'harness': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}),
+            ('takes-effort', {'repository': REPO, 'ticket': 42, 'skill': 'review-ticket',
+                              'harness': 'antigravity', 'model': 'gemini-4-flash', 'effort': 'low'}),
+        ])
+
+        order = subprocess.run(
+            [sys.executable, '-I', str(HERE / 'ops-starts.py'), 'reviewer-order', '--repo', REPO,
+             '--host', '--built', 'claude', '--refused', 'codex'],
+            cwd=p.dir / 'repo', env=p.env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual((order.returncode, order.stdout.splitlines(), order.stderr), (0, [
+            'antigravity gemini-4-neon Reviewer fall-back 1',
+            'antigravity gemini-4-flash Reviewer fall-back 2',
+        ], ''))
+
+        self.assertEqual(
+            p.host('start', REPO, 46, 'antigravity', 'gemini-4-neon', 'build-ticket', '--row', 'Reviewer fall-back 1'),
+            (1, "refused: --row Reviewer fall-back 1 is not one of the builder role's Models rows: "
+                'Builder, Small builder, Fixer, Reviewer', ''),
+        )
+        self.assertEqual(
+            p.host('start', REPO, 47, 'antigravity', 'gemini-4-neon', 'launch-fleet', '--row', 'Reviewer fall-back 1'),
+            (1, "refused: --row Reviewer fall-back 1 is not one of the orchestrator role's Models rows: "
+                'Orchestrator', ''),
+        )
+        self.assertEqual(
+            p.host('start', REPO, 48, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer fall-back 0')[0],
+            2,
+        )
+        self.assertEqual(
+            p.host('start', REPO, 49, 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer fall-back 3'),
+            (1, "refused: the Models table's Reviewer fall-back 3 row does not start antigravity gemini-4-neon", ''),
+        )
+
+        broken_cases = (
+            ('fallback follows builder', fleet.replace(
+                '| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | '
+                '`--provider antigravity --model gemini-4-neon --reasoning-level high` |',
+                '| Reviewer fall-back 1 | follows Builder | | | |', 1), 'Reviewer fall-back 1'),
+            ('skipped fallback index', fleet.replace(
+                '| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | '
+                '`--provider antigravity --model gemini-4-neon --reasoning-level high` |\n',
+                '', 1), 'Reviewer fall-back 2'),
+            ('duplicate fallback row', fleet.replace(
+                '| Reviewer fall-back 2 | Antigravity | Gemini 4 Flash | Low | '
+                '`--provider antigravity --model gemini-4-flash --reasoning-level low` |',
+                '| Reviewer fall-back 1 | Antigravity | Gemini 4 Neon | High | '
+                '`--provider antigravity --model gemini-4-neon --reasoning-level high` |', 1), 'Reviewer fall-back 1'),
+        )
+        for n, (name, broken, row_name) in enumerate(broken_cases, 50):
+            with self.subTest(name):
+                serve(p, broken + FLEET_MD[len('# Fleet settings\n'):])
+                model = 'gemini-4-flash' if row_name == 'Reviewer fall-back 2' else 'gemini-4-neon'
+                self.assertEqual(
+                    p.host('start', REPO, n, 'antigravity', model, 'review-ticket', '--row', row_name),
+                    (1, f"refused: the Models table's {row_name} row does not start antigravity {model}", ''),
+                )
+        self.assertEqual(len(start_inputs(p)), 2)
+
+
+SETTINGS_DRIVER = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+host = os.environ['FAKE_DRIVER_HOST']
+command = sys.argv[1] if len(sys.argv) > 1 else ''
+given = sys.stdin.read() if command in ('start', 'wake', 'stop') else ''
+watch = os.environ.get('FAKE_PROFILE_VARS', '').split(',')
+env_seen = {k: os.environ[k] for k in watch if k and k in os.environ}
+with open(os.environ['FAKE_DRIVER_LOG'], 'a', encoding='utf-8') as log:
+    log.write(json.dumps({
+        'host': host,
+        'command': command,
+        'input': json.loads(given) if given else None,
+        'profile_env': env_seen,
+        'account_env': {k: v for k, v in os.environ.items() if 'ACCOUNT' in k.upper()},
+    }) + '\n')
+if command == 'version':
+    print(json.dumps({'driver': host, 'records': ['openwiz:records v1'], 'can': ['start', 'wake', 'stop', 'effort']}))
+elif command == 'start':
+    print(json.dumps({'run': '%s-run-%d' % (host, json.loads(given)['ticket'])}))
+elif command == 'wake':
+    print(json.dumps({'run': json.loads(given)['run'], 'woke': True}))
+elif command == 'stop':
+    print(json.dumps({'run': json.loads(given)['run'], 'stopped': True}))
+else:
+    print(json.dumps({'error': 'unknown command', 'next': 'run version, start, wake or stop'}))
+    sys.exit(1)
+'''
+
+
+SETTINGS_OPENWIZ = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+with open(os.environ['FAKE_OPENWIZ_LOG'], 'a', encoding='utf-8') as log:
+    log.write(json.dumps(sys.argv[1:]) + '\n')
+spec = json.loads(open(os.environ['FAKE_OPENWIZ_SPEC'], encoding='utf-8').read())
+sys.stdout.write(spec.get('stdout', ''))
+sys.stderr.write(spec.get('stderr', ''))
+sys.exit(spec.get('exit', 0))
+'''
+
+
+class Settings(unittest.TestCase):
+    def sample_settings(self, version=3):
+        return {
+            'schema': 'openwiz.settings.v1',
+            'roles': {
+                'orchestrator': {
+                    'harness': 'claude-code',
+                    'model': 'claude-opus-5-5',
+                    'effort': 'high',
+                    'account': 'work',
+                    'fallback': [],
+                },
+                'builder': {
+                    'harness': 'claude-code',
+                    'model': 'claude-opus-5-5',
+                    'effort': 'medium',
+                    'account': 'work',
+                    'fallback': [],
+                },
+                'fixer': 'follows builder',
+                'reviewer': {
+                    'harness': 'codex',
+                    'model': 'gpt-6.2-sol',
+                    'effort': 'medium',
+                    'account': 'codex-work',
+                    'fallback': [],
+                },
+                'small_builder': 'follows builder',
+            },
+            'accounts': {
+                'work': {
+                    'harness': 'claude-code',
+                    'host': 'local',
+                    'reserved': False,
+                    'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-work'},
+                },
+                'personal': {
+                    'harness': 'claude-code',
+                    'host': 'local',
+                    'reserved': False,
+                    'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-personal'},
+                },
+                'codex-work': {
+                    'harness': 'codex',
+                    'host': 'local',
+                    'reserved': False,
+                },
+                'family': {
+                    'harness': 'claude-code',
+                    'host': 'local',
+                    'reserved': True,
+                    'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-family'},
+                },
+            },
+            'hosts': {
+                'home': {'orchestrator': 'local', 'builder': 'local', 'reviewer': 'local'},
+                'overflow': None,
+                'max_agents': None,
+                'projects': {},
+            },
+            'drivers': {'local': True},
+            'budgets': {},
+            'keys': {},
+            'channels': {'t3': True},
+            'telemetry': False,
+            'updates': 'ask',
+            'version': version,
+            'changed_at': '2026-11-28T09:30:00Z',
+            'changed_by': 'settings tab',
+            'history': [
+                {
+                    'roles': {
+                        'orchestrator': {'harness': 'claude-code', 'model': 'claude-opus-5-5', 'effort': 'high', 'account': 'work', 'fallback': []},
+                        'builder': {'harness': 'claude-code', 'model': 'claude-opus-5-5', 'effort': 'medium', 'account': 'work', 'fallback': []},
+                        'fixer': 'follows builder',
+                        'reviewer': {'harness': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'medium', 'account': 'codex-work', 'fallback': []},
+                        'small_builder': 'follows builder',
+                    },
+                    'accounts': {
+                        'work': {'harness': 'claude-code', 'host': 'local', 'reserved': False},
+                        'codex-work': {'harness': 'codex', 'host': 'local', 'reserved': False},
+                    },
+                    'hosts': {'home': {'orchestrator': 'local', 'builder': 'local', 'reviewer': 'local'}, 'overflow': None, 'max_agents': None, 'projects': {}},
+                    'drivers': {'local': True},
+                    'budgets': {},
+                    'keys': {},
+                    'channels': {'t3': True},
+                    'telemetry': False,
+                    'updates': 'ask',
+                    'version': v,
+                    'changed_at': '2026-11-28T08:00:00Z',
+                    'changed_by': 'fill',
+                }
+                for v in range(1, version)
+            ],
+        }
+
+    def project(self, hosts=('local', 'cloudroom')):
+        p = Project(self, hosts=())
+        p.home = p.dir / 'syn-home'
+        p.home.mkdir()
+        driver_script = p.dir / 'settings-driver.py'
+        driver_script.write_text(SETTINGS_DRIVER, encoding='utf-8')
+        for host in hosts:
+            folder = p.dir / 'adapters' / host
+            folder.mkdir(parents=True)
+            (folder / 'driver').write_text('#!/bin/sh\nFAKE_DRIVER_HOST=%s exec "%s" -I "%s" "$@"\n'
+                                           % (host, sys.executable, driver_script), encoding='utf-8')
+            (folder / 'driver').chmod(0o755)
+        p.openwiz_log = p.dir / 'openwiz.log'
+        p.openwiz_spec = p.dir / 'openwiz-spec.json'
+        (p.dir / 'openwiz.py').write_text(SETTINGS_OPENWIZ, encoding='utf-8')
+        openwiz_bin = p.dir / 'bin' / 'openwiz'
+        openwiz_bin.write_text('#!/bin/sh\nexec "%s" -I "%s" "$@"\n' % (sys.executable, p.dir / 'openwiz.py'),
+                               encoding='utf-8')
+        openwiz_bin.chmod(0o755)
+        p.env.update(
+            HOME=str(p.home),
+            FAKE_OPENWIZ_LOG=str(p.openwiz_log),
+            FAKE_OPENWIZ_SPEC=str(p.openwiz_spec),
+            FAKE_PROFILE_VARS='CLAUDE_CONFIG_DIR,CODEX_HOME',
+        )
+        p.env.pop('CLAUDE_CONFIG_DIR', None)
+        p.env.pop('CODEX_HOME', None)
+        return p
+
+    def set_reply(self, p, payload, code=0):
+        p.openwiz_spec.write_text(json.dumps({'stdout': json.dumps(payload) + '\n', 'exit': code}), encoding='utf-8')
+
+    def openwiz_calls(self, p):
+        if not p.openwiz_log.exists():
+            return []
+        return [json.loads(line) for line in p.openwiz_log.read_text(encoding='utf-8').splitlines()]
+
+    def test_start_reads_settings_once_sets_only_profile_var_and_prints_version(self):
+        p = self.project()
+        locked = p.home / '.claude-work'
+        locked.mkdir()
+        locked.chmod(0o000)
+        self.addCleanup(locked.chmod, 0o700)
+        self.set_reply(p, {'schema': 'openwiz.settings-cli.v1', 'kind': 'show', 'settings': self.sample_settings(3)})
+
+        code, out, err = p.host('start', REPO, 7, 'codex', 'ignored-model')
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(out.splitlines(), ['started #7 on local', 'settings: v3'])
+        self.assertEqual(self.openwiz_calls(p), [['settings', 'show', '--json']])
+        starts = [c for c in p.calls() if c['command'] == 'start']
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]['input'], {
+            'repository': REPO,
+            'ticket': 7,
+            'skill': 'build-ticket',
+            'harness': 'claude',
+            'model': 'claude-opus-5-5',
+            'effort': 'medium',
+        })
+        self.assertEqual(starts[0]['profile_env'], {'CLAUDE_CONFIG_DIR': str(locked)})
+        self.assertEqual(starts[0]['account_env'], {})
+        self.assertEqual(p.saved(), {
+            'repo': REPO,
+            'runs': {
+                '7': {
+                    'host': 'local',
+                    'run': 'local-run-7',
+                    'settings': 3,
+                    'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-work'},
+                }
+            },
+        })
+
+    def test_roles_without_profile_and_follows_builder_start_cleanly(self):
+        p = self.project()
+        self.set_reply(p, {'schema': 'openwiz.settings-cli.v1', 'kind': 'show', 'settings': self.sample_settings(3)})
+
+        code, out, err = p.host('start', REPO, 8, 'claude', 'ignored', 'review-ticket')
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(out.splitlines(), ['started #8 on local', 'settings: v3'])
+        starts = [c for c in p.calls() if c['command'] == 'start']
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]['input'], {
+            'repository': REPO,
+            'ticket': 8,
+            'skill': 'review-ticket',
+            'harness': 'codex',
+            'model': 'gpt-6.2-sol',
+            'effort': 'medium',
+        })
+        self.assertEqual(starts[0]['profile_env'], {})
+
+        code, out, err = p.host('start', REPO, 9, 'codex', 'ignored', 'build-ticket', '--row', 'Fixer')
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(out.splitlines(), ['started #9 on local', 'settings: v3'])
+        starts = [c for c in p.calls() if c['command'] == 'start']
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(starts[1]['input']['harness'], 'claude')
+        self.assertEqual(starts[1]['input']['model'], 'claude-opus-5-5')
+        self.assertEqual(starts[1]['profile_env'], {'CLAUDE_CONFIG_DIR': str(p.home / '.claude-work')})
+
+    def test_settings_change_between_start_and_wake_keeps_recorded_choice_and_never_rereads(self):
+        p = self.project()
+        self.set_reply(p, {'schema': 'openwiz.settings-cli.v1', 'kind': 'show', 'settings': self.sample_settings(3)})
+        code, out, err = p.host('start', REPO, 7, 'codex', 'ignored')
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(self.openwiz_calls(p), [['settings', 'show', '--json']])
+
+        changed = self.sample_settings(4)
+        changed['roles']['builder']['account'] = 'personal'
+        changed['roles']['builder']['model'] = 'claude-sonnet-5-5'
+        changed['roles']['builder']['effort'] = 'high'
+        self.set_reply(p, {'schema': 'openwiz.settings-cli.v1', 'kind': 'show', 'settings': changed})
+
+        code, out, err = p.host('wake', REPO, 7)
+        self.assertEqual((code, out, err), (0, 'woke #7 on local', ''))
+        self.assertEqual(self.openwiz_calls(p), [['settings', 'show', '--json']])
+        wakes = [c for c in p.calls() if c['command'] == 'wake']
+        self.assertEqual(len(wakes), 1)
+        self.assertEqual(wakes[0]['input'], {'run': 'local-run-7'})
+        self.assertEqual(wakes[0]['profile_env'], {'CLAUDE_CONFIG_DIR': str(p.home / '.claude-work')})
+
+        self.set_reply(p, {'schema': 'openwiz.cli-error.v1', 'code': 'read_failed', 'message': 'broken'}, code=1)
+        self.assertEqual(p.host('wake', REPO, 7), (0, 'woke #7 on local', ''))
+        self.assertEqual(self.openwiz_calls(p), [['settings', 'show', '--json']])
+
+    def test_reserved_account_is_refused_naming_the_setting_and_starts_nothing(self):
+        p = self.project()
+        doc = self.sample_settings(3)
+        doc['roles']['builder']['account'] = 'family'
+        self.set_reply(p, {'schema': 'openwiz.settings-cli.v1', 'kind': 'show', 'settings': doc})
+
+        code, out, err = p.host('start', REPO, 7, 'claude', 'claude-opus-5-5')
+        self.assertEqual((code, err), (1, ''))
+        self.assertTrue(out.startswith('refused: '), out)
+        self.assertIn('roles.builder.account', out)
+        self.assertIn('accounts.family.reserved', out)
+        self.assertEqual((p.calls(), p.saved()), ([], None))
+
+    def test_missing_settings_falls_back_to_models_or_roster_and_broken_settings_fails_closed(self):
+        p = self.project()
+        self.set_reply(p, {'schema': 'openwiz.settings-cli.v1', 'kind': 'missing'}, code=3)
+        code, out, err = p.host('start', REPO, 7, 'claude', 'claude-opus-5-5')
+        self.assertEqual((code, out, err), (0, 'started #7 on local', ''))
+        self.assertEqual(p.saved(), {'repo': REPO, 'runs': {'7': {'host': 'local', 'run': 'local-run-7'}}})
+
+        self.set_reply(p, {'schema': 'openwiz.cli-error.v1', 'code': 'read_failed', 'message': 'corrupt'}, code=1)
+        code, out, err = p.host('start', REPO, 8, 'claude', 'claude-opus-5-5')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('host.py:', err)
+        self.assertNotIn('8', p.saved()['runs'])
 
 
 if __name__ == '__main__':

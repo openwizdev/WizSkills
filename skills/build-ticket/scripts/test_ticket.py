@@ -3,6 +3,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -137,7 +138,10 @@ class Case(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def commit(self, message='change', **extra):
+    def commit(self, message='change', trailer='Built-by: claude-opus-5-5', **extra):
+        if trailer and not re.search(r'^(?:Built-by|Fixed-by):', message, re.I | re.M):
+            sep = '\n' if '\n\n' in message else '\n\n'
+            message = f'{message}{sep}{trailer}'
         self.git('add', '-A')
         self.git('commit', '-q', '-m', message, **extra)
 
@@ -178,6 +182,37 @@ class Read(Case):
         self.assertIn('owned, check the bullet: tests/checks/skills.rs in example/project', lines)
         self.assertIn('bullet: the pin and its readers (shared: only what changes): '
                       '`pin.lock`; `tests/checks/skills.rs`, each where the lookup changes', lines)
+
+    def test_read_ignores_backticked_prose_inside_parenthetical_notes(self):
+        body = BODY.replace(
+            '- its suite in `example/project`\n',
+            '- `scripts/check.py` in `example/site` (shared: the `og:image` check)\n'
+            '- `profile/README.md` in `example/.github` (shared: only the line)\n'
+            '- `.changeset/` (one new note in `example/skills`)\n')
+        self.set_issue(41, issue(body=body))
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertIn('owned: scripts/check.py in example/site (shared: the `og:image` check)', lines)
+        self.assertNotIn('owned: og:image in example/site', lines)
+        self.assertIn('owned: profile/README.md in example/.github (shared: only the line)', lines)
+        self.assertIn('owned: .changeset/ in example/skills (one new note in `example/skills`)', lines)
+
+    def test_read_preserves_parentheses_in_owned_paths(self):
+        body = BODY.replace(
+            '- its suite in `example/project`\n',
+            '- `app/(marketing)/page.tsx`\n'
+            '- `app/(support)/page.tsx` in `example/site` '
+            '(shared: the `format(value)` check (one line))\n')
+        self.set_issue(41, issue(body=body))
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, err)
+        paths = [line for line in out.splitlines() if 'app/' in line]
+        self.assertEqual(paths, [
+            'owned: app/(marketing)/page.tsx in example/project',
+            'owned: app/(support)/page.tsx in example/site '
+            '(shared: the `format(value)` check (one line))',
+        ])
 
     def test_read_refuses_an_open_blocker(self):
         self.set_issue(41, issue(blockers=((39, 'CLOSED', 'COMPLETED'), (42, 'OPEN', None))))
@@ -928,6 +963,148 @@ class Identity(Case):
                 code, out, err = self.run_ticket('push', str(self.dir / 'ok.txt'), '--', *command)
                 self.assertEqual(code, 0, out + err)
 
+    def test_push_refuses_commit_message_with_non_allowlisted_email(self):
+        leaked = 'agent' + '@' + 'provider.invalid'
+        self.git('checkout', '-q', '-b', 'work-coauthor', 'main')
+        self.write('src/export/run.py', 'x = 20\n')
+        self.commit(f'merge branch\n\nCo-Authored-By: Synthetic Agent <{leaked}>')
+        sha = self.git('rev-parse', 'HEAD').strip()
+        receipt = self.dir / 'r-coauthor.txt'
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} message contains a '
+                                                'non-allowlisted email address; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-coauthor'), receipt.exists()), ('', False))
+        self.assertNotIn(leaked, out + err)
+
+        self.write('src/export/run.py', 'x = 21\n')
+        self.commit('clean follow-up')
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} message contains a '
+                                                'non-allowlisted email address; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-coauthor'), receipt.exists()), ('', False))
+
+        self.git('checkout', '-q', 'main')
+        self.write('src/other.py', 'y = 3\n')
+        self.commit(f'upstream trailer\n\nCo-Authored-By: Older <{leaked}>')
+        self.git('push', '-q', 'origin', 'main')
+
+        self.git('checkout', '-q', '-b', 'work-allowed', 'main')
+        self.write('src/export/run.py', 'x = 22\n')
+        allowed_msg = (
+            'allowlisted emails\n\n'
+            f'Co-Authored-By: Bot <{NOREPLY}>\n'
+            'Co-Authored-By: Upper <12345+SyntheticUser@users.noreply.github.com>\n'
+            'Refs: noreply@github.com person@example.com person@sub.example person@example.invalid'
+        )
+        self.commit(allowed_msg)
+        ok_receipt = self.dir / 'r-allowed.txt'
+        code, out, err = self.run_ticket('push', str(ok_receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.remote_work('work-allowed').split()[0], self.git('rev-parse', 'HEAD').strip())
+        self.assertTrue(ok_receipt.exists())
+
+        mixed_cases = (
+            ('mixed-example-com', 'person' + '@' + 'Example.com'),
+            ('upper-example-org', 'a' + '@' + 'EXAMPLE.ORG'),
+            ('upper-dot-example', 'a' + '@' + 'sub.EXAMPLE'),
+            ('mixed-github-noreply', 'NoReply' + '@' + 'GitHub.com'),
+            ('mixed-users-noreply', '12345+SyntheticUser' + '@' + 'Users.Noreply.GitHub.com'),
+        )
+        for idx, (branch, addr) in enumerate(mixed_cases, 1):
+            with self.subTest(case=branch):
+                self.git('checkout', '-q', '-b', f'work-{branch}', 'main')
+                self.write('src/export/run.py', f'x = {22 + idx}\n')
+                self.commit(f'mixed case trailer\n\nCo-Authored-By: Synthetic <{addr}>')
+                msha = self.git('rev-parse', 'HEAD').strip()
+                mreceipt = self.dir / f'r-{branch}.txt'
+                code, out, err = self.run_ticket('push', str(mreceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+                self.assertEqual((code, last(out)), (1, f'push refused: commit {msha[:12]} message contains a '
+                                                        'non-allowlisted email address; nothing pushed'), err)
+                self.assertEqual((self.remote_work(f'work-{branch}'), mreceipt.exists()), ('', False))
+                self.assertNotIn(addr, out + err)
+
+    def test_push_refuses_commit_message_with_non_synthetic_thread_id(self):
+        leaked_thread = 'thr_' + 'planted0001'
+        self.git('checkout', '-q', '-b', 'work-thread', 'main')
+        self.write('src/export/run.py', 'x = 30\n')
+        self.commit(f'fix bug from {leaked_thread}')
+        sha = self.git('rev-parse', 'HEAD').strip()
+        receipt = self.dir / 'r-thread.txt'
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} message contains a '
+                                                'thread id; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-thread'), receipt.exists()), ('', False))
+        self.assertNotIn(leaked_thread, out + err)
+
+        self.git('checkout', '-q', '-b', 'work-synth-thread', 'main')
+        self.write('src/export/run.py', 'x = 31\n')
+        self.commit('test synthetic ' + 'thr_' + 'synbuilder1 and ' + 'thr_' + 'webcase2')
+        ok_receipt = self.dir / 'r-synth-thread.txt'
+        code, out, err = self.run_ticket('push', str(ok_receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.remote_work('work-synth-thread').split()[0], self.git('rev-parse', 'HEAD').strip())
+        self.assertTrue(ok_receipt.exists())
+
+    def test_push_refuses_non_merge_commit_without_family_trailer(self):
+        self.git('checkout', '-q', '-b', 'work-no-trailer', 'main')
+        self.write('src/export/run.py', 'x = 40\n')
+        self.commit('#9999: red: trailerless commit', trailer=None)
+        sha = self.git('rev-parse', 'HEAD').strip()
+        receipt = self.dir / 'r-no-trailer.txt'
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} is missing a Built-by: or '
+                                                'Fixed-by: model-family trailer; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-no-trailer'), receipt.exists()), ('', False))
+
+        self.write('src/export/run.py', 'x = 41\n')
+        self.commit('#9999: green: follow-up with trailer', trailer='Built-by: gemini-4-neon')
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} is missing a Built-by: or '
+                                                'Fixed-by: model-family trailer; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-no-trailer'), receipt.exists()), ('', False))
+
+        self.git('checkout', '-q', '-b', 'work-unknown-family', 'main')
+        self.write('src/export/run.py', 'x = 42\n')
+        self.commit('#9999: green: unknown model', trailer='Built-by: unknown-bot')
+        usha = self.git('rev-parse', 'HEAD').strip()
+        ureceipt = self.dir / 'r-unknown-family.txt'
+        code, out, err = self.run_ticket('push', str(ureceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {usha[:12]} Built-by:/Fixed-by: trailer '
+                                                'names no recognized model family; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-unknown-family'), ureceipt.exists()), ('', False))
+
+        self.git('checkout', '-q', '-b', 'work-body-only-trailer', 'main')
+        self.write('src/export/run.py', 'x = 43\n')
+        self.commit('#9999: Built-by: claude-opus-5-5 in body only\n\nBody paragraph without trailer block.',
+                    trailer=None)
+        bsha = self.git('rev-parse', 'HEAD').strip()
+        breceipt = self.dir / 'r-body-only.txt'
+        code, out, err = self.run_ticket('push', str(breceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {bsha[:12]} is missing a Built-by: or '
+                                                'Fixed-by: model-family trailer; nothing pushed'), err)
+
+        for idx, trailer in enumerate(('Built-by: gemini-4-neon', 'Fixed-by: OpenAI Codex sol-medium'), 1):
+            with self.subTest(trailer=trailer):
+                branch = f'work-ok-trailer-{idx}'
+                self.git('checkout', '-q', '-b', branch, 'main')
+                self.write('src/export/run.py', f'x = {50 + idx}\n')
+                self.commit(f'#9999: green: ok {idx}', trailer=trailer)
+                ok_receipt = self.dir / f'r-ok-trailer-{idx}.txt'
+                code, out, err = self.run_ticket('push', str(ok_receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(self.remote_work(branch).split()[0], self.git('rev-parse', 'HEAD').strip())
+
+        self.git('checkout', '-q', 'main')
+        self.write('src/other.py', 'y = 44\n')
+        self.commit('upstream without trailer', trailer=None)
+        self.git('push', '-q', 'origin', 'main')
+        self.git('checkout', '-q', '-b', 'work-merge-no-trailer', 'work-ok-trailer-1')
+        self.git('merge', '-q', '--no-edit', 'main')
+        mreceipt = self.dir / 'r-merge-no-trailer.txt'
+        code, out, err = self.run_ticket('push', str(mreceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.remote_work('work-merge-no-trailer').split()[0], self.git('rev-parse', 'HEAD').strip())
+
 
 class Seed(Case):
     source = 'example/public-history'
@@ -1034,6 +1211,15 @@ class Seed(Case):
         code, out, err = self.seed()
         self.assertEqual((code, last(out)), (1, f'push refused: commit {head[:12]} author name is not '
                                                 "its noreply address's login; nothing pushed"), err)
+        self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
+
+    def test_seed_refuses_prefix_absent_from_pinned_commit(self):
+        self.split_source()
+        missing = self.seed_from.rsplit(':', 1)[0] + ':src/missing'
+        code, _, err = self.run_ticket('push', str(self.receipt), '--seed-from', missing,
+                                       '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual(code, 2, err)
+        self.assertIn('cannot read the public history split: nothing pushed', err)
         self.assertEqual((self.remote_refs(), self.receipt.exists()), ('', False))
 
 
@@ -1229,6 +1415,97 @@ class PaginatedLinks(Case):
         code, out, err = self.run_ticket('read', REPO, '41')
         self.assertEqual((code, out), (2, ''))
         self.assertIn('incomplete blocker data in blocking', err)
+
+
+class ChangelogMilestone(Case):
+    def test_read_reports_semver_non_semver_and_missing_milestone(self):
+        for ms, expected in (
+            ({'title': '0.2.0'}, 'milestone: 0.2.0'),
+            ({'title': '0.2.x'}, 'milestone: 0.2.x (not a version milestone)'),
+            (None, 'milestone: none'),
+        ):
+            with self.subTest(ms=ms):
+                value = issue()
+                value['milestone'] = ms
+                self.set_issue(41, value)
+                code, out, err = self.run_ticket('read', REPO, '41')
+                self.assertEqual(code, 0, err)
+                self.assertIn(expected, out.splitlines())
+
+        self.update(
+            graphql_rate_limit=True,
+            rest_issues={'41': {
+                'number': 41, 'title': 'Export refuses an existing destination', 'state': 'open',
+                'labels': [{'name': 'ready-for-agent'}], 'body': BODY, 'milestone': {'title': '0.2.x'},
+            }},
+            rest_blocked_by={'41': []},
+            rest_blocking={'41': [{'number': 44, 'state': 'open'}]},
+            rest_parent={'41': {'number': 40}},
+        )
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, err)
+        self.assertIn('milestone: 0.2.x (not a version milestone)', out.splitlines())
+
+    def test_scope_refuses_changelog_line_without_version_milestone_and_allows_semver_or_removal(self):
+        self.write('src/export/run.py', 'x = 2\n')
+        self.write('changes/41.md', 'kind: fixed\n\nSynthetic fix.\n')
+        self.commit()
+
+        for ms, label in ((None, 'none'), ({'title': '0.2.x'}, '0.2.x')):
+            with self.subTest(ms=ms):
+                value = issue()
+                value['milestone'] = ms
+                self.set_issue(41, value)
+                code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(f'ticket #41 has no version milestone (milestone: {label})', out)
+                self.assertNotIn('scope: ok', out.splitlines())
+
+        valid = issue()
+        valid['milestone'] = {'title': '0.2.0'}
+        self.set_issue(41, valid)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+
+        self.write('changes/42.md', 'kind: fixed\n\nSecond ticket fix.\n')
+        self.commit()
+        other = issue(number=42)
+        other['milestone'] = None
+        self.set_issue(42, other)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md',
+                                         '--supporting', 'changes/42.md')
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('changes/42.md: ticket #42 has no version milestone (milestone: none)', out)
+        self.assertNotIn('scope: ok', out.splitlines())
+
+        self.git('rm', '-q', 'changes/42.md')
+        self.commit()
+        other_unreadable = self.load()
+        del other_unreadable['issues']['42']
+        self.save(other_unreadable)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+
+        self.write('changes/42.md', 'kind: fixed\n\nMissing ticket.\n')
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md',
+                                         '--supporting', 'changes/42.md')
+        self.assertEqual(code, 2, out + err)
+        self.assertNotIn('scope: ok', out.splitlines())
+
+    def test_scope_allows_deleting_an_unversioned_changelog_line_from_base(self):
+        self.git('checkout', '-q', 'main')
+        self.write('changes/41.md', 'kind: fixed\n\nOld unversioned line.\n')
+        self.commit('add unversioned line on main')
+        self.git('push', '-q', 'origin', 'main')
+        self.git('fetch', '-q', 'origin')
+        self.git('checkout', '-q', '-b', 'cleanup')
+        self.git('rm', '-q', 'changes/41.md')
+        self.commit('remove unversioned line')
+        unversioned = issue()
+        unversioned['milestone'] = None
+        self.set_issue(41, unversioned)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
 
 
 if __name__ == '__main__':

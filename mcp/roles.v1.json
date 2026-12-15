@@ -1,0 +1,9 @@
+{
+  "contract": "openwiz.skills-roles.v1",
+  "roles": {
+    "orchestrator": ["launch-fleet", "to-spec", "to-tickets", "triage", "where-are-we", "handoff"],
+    "builder": ["build-ticket", "diagnose"],
+    "reviewer": ["review-ticket"],
+    "helper": ["research"]
+  }
+}

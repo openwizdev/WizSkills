@@ -1,7 +1,7 @@
 ---
 name: where-are-we
 description: Report what is happening and the next useful step. Use when asked for read-only status on a fleet, version, spec, grill, builder, issue or CI.
-version: 0.2.1
+version: 0.2.2
 ---
 
 # Where are we?

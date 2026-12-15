@@ -98,7 +98,7 @@ latest_check = checks.latest_check
 
 QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { defaultBranchRef { name } pullRequest(number: $number) {
-    id state baseRefName headRefOid isMergeQueueEnabled isInMergeQueue mergeable mergeCommit { oid }
+    id state body baseRefName headRefOid isMergeQueueEnabled isInMergeQueue mergeable mergeCommit { oid }
     mergedBy { login } mergeQueueEntry { headCommit { oid parents(first: 2) { nodes { oid } } } } repository { nameWithOwner }
     closingIssuesReferences(first: 50) { pageInfo { hasNextPage } nodes { number body repository { nameWithOwner } } }
     timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], last: 100) {
@@ -123,6 +123,10 @@ SHA = re.compile(r'[0-9a-f]{40}')
 TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
 SPENT = 'its claim was recorded and then its enqueue attempted, so its one re-queue is spent'
 TICKET = re.compile(r'(?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)#)?([1-9][0-9]{0,11})')
+EXPLICIT_LINK = re.compile(r' {0,3}(?:Part of|Refs)[ \t]+([A-Za-z0-9](?:-?[A-Za-z0-9])*/[A-Za-z0-9._-]+)#([1-9][0-9]{0,11})[ \t]*')
+LIST_MARKER = re.compile(r'( {0,3})([-+*]|[0-9]{1,9}[.)])(?:([ \t]+)(.*)|$)')
+THEMATIC_BREAK = re.compile(r' {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})')
+NON_PARA = re.compile(r' {0,3}(?:#{1,6}(?:[ \t]|$)|>)')
 QUEUED = re.compile(r'launch-fleet: merge queued ([0-9a-f]{40})\b')
 RERAN = 'every required check ran again after the removal and is green'
 CLAIMED = 'launch-fleet: merge re-queue claimed '
@@ -364,16 +368,109 @@ def enqueue(p, head):
     return None if r.returncode == 0 else why
 
 
+def _indent_cols(line, start=0):
+    col, i = start, 0
+    while i < len(line) and line[i] in (' ', '\t'):
+        col = col + 4 - (col % 4) if line[i] == '\t' else col + 1
+        i += 1
+    return col - start
+
+
+def _strip_cols(line, cols):
+    col, i = 0, 0
+    while i < len(line) and col < cols:
+        if line[i] == ' ':
+            col += 1
+            i += 1
+        elif line[i] == '\t':
+            step = 4 - (col % 4)
+            if col + step > cols:
+                return ' ' * (col + step - cols) + line[i + 1:]
+            col += step
+            i += 1
+        else:
+            break
+    return line[i:] if col >= cols else None
+
+
+def unfenced_lines(text):
+    lists, fence, in_para = [], None, False
+    for line in lines_of(text):
+        if not line.strip(' \t'):
+            in_para = False
+            if fence is None:
+                yield line
+            continue
+        col = _indent_cols(line)
+        if fence is not None:
+            char, length, base = fence
+            if col >= base:
+                inner = _strip_cols(line, base)
+                close = re.fullmatch(r' {0,3}(`+|~+)[ \t]*', inner)
+                if close and close.group(1)[0] == char and len(close.group(1)) >= length:
+                    fence, in_para = None, False
+                continue
+            while lists and col < lists[-1]:
+                lists.pop()
+            fence, in_para = None, False
+        while lists and col < lists[-1]:
+            lists.pop()
+        base = lists[-1] if lists else 0
+        inner = _strip_cols(line, base)
+        while True:
+            if THEMATIC_BREAK.fullmatch(inner):
+                inner, in_para = '', False
+                break
+            lm = LIST_MARKER.match(inner)
+            if not lm:
+                break
+            lead, marker, sep, rest = lm.groups()
+            after = base + len(lead) + len(marker)
+            if not rest or not rest.strip(' \t'):
+                lists.append(after + 1)
+                inner, in_para = '', False
+                break
+            sep_cols = _indent_cols(sep, after)
+            if sep_cols >= 5:
+                lists.append(after + 1)
+                inner, in_para = ' ' * (sep_cols - 1) + rest, False
+                break
+            base = after + sep_cols
+            lists.append(base)
+            inner, in_para = rest, False
+        if not inner:
+            continue
+        fm = re.match(r' {0,3}(`{3,}|~{3,})', inner)
+        if fm and not (fm.group(1)[0] == '`' and '`' in inner[fm.end():]):
+            fence, in_para = (fm.group(1)[0], len(fm.group(1)), base), False
+            continue
+        if _indent_cols(inner, base) >= 4 and not in_para:
+            continue
+        in_para = not bool(NON_PARA.match(inner))
+        yield line
+
+
 def ticket_of(repo, number, p, ticket):
     """The (repository, number) of the closing issue TICKET names, or a refusal."""
     named, n = TICKET.fullmatch(ticket).groups()
     refs = (p or {}).get('closingIssuesReferences') or {}
     if (refs.get('pageInfo') or {}).get('hasNextPage') is not False:
         raise Stop(f'refused: the issues PR #{number} closes could not be read whole')
-    found = {(r, i['number']) for i in refs.get('nodes') or []
-             if isinstance(i, dict) and type(i.get('number')) is int
-             and isinstance(r := (i.get('repository') or {}).get('nameWithOwner'), str)}
-    match = [(r, i) for r, i in found if i == int(n) and (named is None or r.casefold() == named.casefold())]
+    found = {}
+    for i in refs.get('nodes') or []:
+        if (isinstance(i, dict) and type(i.get('number')) is int
+                and isinstance(r := (i.get('repository') or {}).get('nameWithOwner'), str)):
+            found[(r.casefold(), i['number'])] = (r, i['number'])
+    body = (p or {}).get('body')
+    if isinstance(body, str):
+        for line in unfenced_lines(body):
+            m = EXPLICIT_LINK.fullmatch(line)
+            if m and post.REPO.fullmatch(m.group(1)):
+                r, num = m.group(1), int(m.group(2))
+                key = (r.casefold(), num)
+                if key not in found:
+                    found[key] = (named if named is not None and r.casefold() == named.casefold() else r, num)
+    match = [(r, i) for r, i in found.values() if i == int(n) and (named is None or r.casefold() == named.casefold())]
     if not match:
         raise Stop(f'refused: PR #{number} does not close {ticket}')
     if len(match) > 1:

@@ -3047,9 +3047,20 @@ REVIEW_REQUEST = ('{"repository": "synthetic-owner/synthetic-repo", "ticket": 12
                   '"harness": "codex", "model": "synthetic-table-reviewer"}')
 BRIEF_SHA256 = 'f2e043728af91cec59519bdf0b8ed7bfa224a919e26356440967a607fd201fe8'
 PRESENCE_WORDS = re.compile(r'orchestrated by|run card|run-card|openwiz:run|openwiz \d|presence', re.I)
-HARNESS_SETTINGS = ('.claude', '.claude.json', '.codex', '.gemini', '.cursor', '.antigravity', '.config/claude',
-                    '.config/codex', '.config/gemini', '.bashrc', '.bash_profile', '.zshrc', '.zprofile',
-                    '.profile', '.config/fish', 'CLAUDE.md', 'AGENTS.md', 'GEMINI.md', '.mcp.json')
+HARNESS_BINS = ('claude', 'codex', 'gemini', 'opencode', 'cursor', 'agy')
+HARNESS_RECORDER = (
+    'import json, os, sys\n'
+    "with open(os.environ['HARNESS_CALL_LOG'], 'a', encoding='utf-8') as log:\n"
+    "    log.write(json.dumps({'bin': os.path.basename(sys.argv[0]), 'argv': sys.argv[1:]}) + '\\n')\n"
+    'sys.exit(0)\n'
+)
+EXPECTED_CARD_CLI_FILES = frozenset({'world.json', 'world.json.lock'})
+EXPECTED_CARD_CLI_PREFIXES = ('.local/state/launch-fleet/', 'git-origin/')
+EXPECTED_SESSION_FILES = frozenset({
+    'driver-raw.log', 'driver.log', 'fleet.log', 'merge.log', 'shared-pause.json.lock',
+    'world.json', 'world.json.lock',
+})
+EXPECTED_SESSION_PREFIXES = ('.local/state/launch-fleet/', '.local/state/openwiz-heartbeat/', 'git-origin/')
 RECORDER = r'''import json, os, subprocess, sys
 given = sys.stdin.buffer.read()
 with open(os.environ['RAW_DRIVER_LOG'], 'a') as log:
@@ -3177,6 +3188,14 @@ class Cards(Harness):
         self.env['OPENWIZ_ADAPTERS'] = str(build / 'runtime/adapters')
         self.raw = self.home / 'driver-raw.log'
         self.env['RAW_DRIVER_LOG'] = str(self.raw)
+        self.harness_log = self.home / 'harness-calls.log'
+        self.env['HARNESS_CALL_LOG'] = str(self.harness_log)
+        clean_path = [d for d in self.env['PATH'].split(os.pathsep)
+                      if d == str(self.home / 'bin')
+                      or not any(os.path.exists(os.path.join(d, name)) for name in HARNESS_BINS)]
+        self.env['PATH'] = os.pathsep.join(clean_path)
+        for name in HARNESS_BINS:
+            self.program(self.home / 'bin' / name, HARNESS_RECORDER)
         driver = self.home / 'adapters/local/driver'
         (driver.parent / 'recorder.py').write_text(RECORDER % str(HERE / 'fixtures/driver.py'))
         driver.write_text('#!/bin/sh\nFAKE_DRIVER_HOST=local exec "%s" -I "%s" "$@"\n'
@@ -3185,10 +3204,24 @@ class Cards(Harness):
     def fleet_md(self, text):
         self.change(lambda w: w.update(fleet_md=text))
 
+    def assert_no_harness_calls(self):
+        self.assertFalse(
+            self.harness_log.exists(),
+            'unexpected direct harness call(s): %s' % (
+                self.harness_log.read_text(encoding='utf-8') if self.harness_log.exists() else ''),
+        )
+
+    def assert_only_expected_home_writes(self, before, after, allowed_files, allowed_prefixes):
+        changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+        unexpected = [name for name in changed
+                      if name not in allowed_files and not name.startswith(allowed_prefixes)]
+        self.assertEqual(unexpected, [], f'unexpected writes in home: {unexpected}')
+        return changed
+
     def card(self, *args, harnesses=True):
         env = dict(self.env)
         if not harnesses:
-            for name in ('claude', 'codex'):
+            for name in HARNESS_BINS:
                 for file in (self.home / 'bin').glob(name + '*'):
                     file.unlink()
         return subprocess.run([sys.executable, '-I', str(HERE / 'card.py'), *args], cwd=self.home / 'checkout',
@@ -3227,15 +3260,18 @@ class Cards(Harness):
             '`Run card` row in `docs/agents/fleet.md`.',
             'openwiz:run-card v1', '</details>'])
 
-    @catches('catches: card.py line or show depending on an installed harness or varying across runs; '
-             'session tests always run with fake harnesses present and invoke drivers.')
+    @catches('catches: card.py line or show invoking an installed harness binary directly, depending on an '
+             'installed harness, or varying across runs; session tests always run with drivers active and '
+             'cannot isolate card.py direct harness calls.')
     def test_p2_the_line_and_the_card_are_exact_and_the_same_with_no_harness_installed(self):
         self.fleet_md(ON)
         self.built()
         self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
         with_harness = [self.card('line', REPO, SPEC), self.card('show', REPO, '12', '5', SPEC)]
+        self.assert_no_harness_calls()
         without = [self.card('line', REPO, SPEC, harnesses=False), self.card('show', REPO, '12', '5', SPEC)]
-        self.assertFalse(list((self.home / 'bin').glob('claude*')) + list((self.home / 'bin').glob('codex*')))
+        self.assert_no_harness_calls()
+        self.assertEqual([file.name for name in HARNESS_BINS for file in (self.home / 'bin').glob(name + '*')], [])
         for run in with_harness + without:
             self.assertEqual((run.returncode, run.stderr), (0, ''), run.stdout)
         self.assertEqual([r.stdout for r in with_harness], [r.stdout for r in without])
@@ -3363,14 +3399,16 @@ class Cards(Harness):
             self.assertEqual((run.returncode, run.stdout), (2, ''), args)
         self.assertEqual(self.comments(12), [])
 
-    @catches('catches: card.py line/show/post invoking a model driver, writing harness settings or mutating '
-             'checkout/origin Git state while posting and editing a card; full session tests include driver '
-             'starts so they cannot isolate card.py side effects with zero driver calls.')
+    @catches('catches: card.py line/show/post invoking a model driver or harness binary directly, overwriting '
+             'any existing harness settings file (including OpenCode) or writing outside expected fixture paths, '
+             'or mutating checkout/origin Git state while posting and editing a card; full session tests include '
+             'driver starts so they cannot isolate card.py side effects with zero driver calls.')
     def test_p2_p4_p5_card_cli_writes_no_harness_setting_calls_no_driver_and_leaves_git_untouched(self):
         self.fleet_md(ON)
         self.built()
         self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
         planted = {'.claude/settings.json': '{"statusLine": null}\n', '.codex/config.toml': '# synthetic\n',
+                   '.config/opencode/opencode.json': '{"synthetic": true}\n',
                    '.zshrc': '# synthetic\n', 'checkout/CLAUDE.md': '# synthetic\n'}
         for name, text in planted.items():
             (self.home / name).parent.mkdir(parents=True, exist_ok=True)
@@ -3379,7 +3417,7 @@ class Cards(Harness):
                    self.git('config', '--local', '--list')]
         origin = self.tree(self.home / 'origin.git')
         before = self.tree(self.home)
-        line_run = self.card('line', REPO, SPEC, harnesses=False)
+        line_run = self.card('line', REPO, SPEC)
         show_run = self.card('show', REPO, '12', '5', SPEC)
         post_run = self.card('post', REPO, '12', '5', SPEC)
         self.reviewed()
@@ -3394,13 +3432,9 @@ class Cards(Harness):
         self.assertEqual(made[0]['body'], self.expected(
             'Codex · Sol 6.2 · other family | driver `local` · review-ticket@0.5.1', 'waiting'))
         self.assertFalse(self.raw.exists())
+        self.assert_no_harness_calls()
         after = self.tree(self.home)
-        changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
-        for name in changed:
-            parts = Path(name).parts
-            self.assertFalse(any(name == s or name.startswith(s + '/') or '/' + s + '/' in '/' + name + '/'
-                                 or parts[-1] == s for s in HARNESS_SETTINGS), name)
-            self.assertFalse(name.startswith(('checkout/', 'origin.git/')), name)
+        self.assert_only_expected_home_writes(before, after, EXPECTED_CARD_CLI_FILES, EXPECTED_CARD_CLI_PREFIXES)
         for name, text in planted.items():
             self.assertEqual((self.home / name).read_text(), text)
         self.assertEqual([self.git('log', '--all', '--format=%H %an <%ae> %cn <%ce>%n%B'), self.git('for-each-ref'),
@@ -3410,7 +3444,7 @@ class Cards(Harness):
 
     def reset(self):
         self.change(lambda w: w.update(comments={}, prs={}, branches={}, tickets={}))
-        for log in (self.raw, self.home / 'merge.log'):
+        for log in (self.raw, self.harness_log, self.home / 'merge.log'):
             log.unlink(missing_ok=True)
         shutil.rmtree(self.home / '.local/state', ignore_errors=True)
 
@@ -3452,6 +3486,7 @@ class Cards(Harness):
         self.assertEqual([c for line in lines for c in line if unicodedata.category(c) in ('Cf', 'Cc')], [])
         self.assertEqual([c['body'].split('\n')[0] for c in self.comments(12) if not card.is_card(c['body'])],
                          ['launch-fleet: review started ' + HEAD, 'VERDICT: APPROVE at ' + HEAD])
+        self.assert_no_harness_calls()
 
     @catches('catches: session.py suppressing the presence line or posting a run card when Run card is off '
              'or absent in fleet.md; the main session test only runs with Run card on.')
@@ -3601,11 +3636,13 @@ class Cards(Harness):
         return subprocess.run(['git', '-C', str(self.home / 'checkout'), *args], capture_output=True, text=True,
                               env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')).stdout
 
-    @catches('catches: a fleet session writing harness settings/profiles, editing checkout or origin Git '
-             'commits/refs/config, or adding trailers to PR/issue comments; functional session tests do not '
-             'snapshot the home directory and Git history.')
+    @catches('catches: a fleet session overwriting any existing harness settings (including OpenCode) or '
+             'writing outside expected session/fixture paths, invoking harness binaries directly, editing '
+             'checkout or origin Git commits/refs/config, or adding trailers to PR/issue comments; functional '
+             'session tests do not snapshot the full home directory and Git history.')
     def test_p4_p5_a_session_writes_no_harness_setting_and_rewrites_no_commit(self):
         planted = {'.claude/settings.json': '{"statusLine": null}\n', '.codex/config.toml': '# synthetic\n',
+                   '.config/opencode/opencode.json': '{"synthetic": true}\n',
                    '.zshrc': '# synthetic\n', 'checkout/CLAUDE.md': '# synthetic\n'}
         for name, text in planted.items():
             (self.home / name).parent.mkdir(parents=True, exist_ok=True)
@@ -3616,14 +3653,10 @@ class Cards(Harness):
         before = self.tree(self.home)
         self.ended(self.flow(ON), 0)
         self.assertEqual(len(self.cards()), 1)
+        self.assert_no_harness_calls()
         after = self.tree(self.home)
-        changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+        changed = self.assert_only_expected_home_writes(before, after, EXPECTED_SESSION_FILES, EXPECTED_SESSION_PREFIXES)
         self.assertTrue(changed)
-        for name in changed:
-            parts = Path(name).parts
-            self.assertFalse(any(name == s or name.startswith(s + '/') or '/' + s + '/' in '/' + name + '/'
-                                 or parts[-1] == s for s in HARNESS_SETTINGS), name)
-            self.assertFalse(name.startswith(('checkout/', 'origin.git/')), name)
         for name, text in planted.items():
             self.assertEqual((self.home / name).read_text(), text)
         self.assertEqual([self.git('log', '--all', '--format=%H %an <%ae> %cn <%ce>%n%B'), self.git('for-each-ref'),

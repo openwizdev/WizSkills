@@ -22,9 +22,11 @@ OLD = 'b' * 40
 TICKET = REPO + '#5'
 PR = REPO + '#12'
 PRESENCE_WORDS = re.compile(r'orchestrated by|run card|run-card|openwiz:run|openwiz \d|presence', re.I)
-HARNESS_SETTINGS = ('.claude', '.claude.json', '.codex', '.gemini', '.cursor', '.antigravity', '.config/claude',
-                    '.config/codex', '.config/gemini', '.bashrc', '.bash_profile', '.zshrc', '.zprofile',
-                    '.profile', '.config/fish', 'CLAUDE.md', 'AGENTS.md', 'GEMINI.md', '.mcp.json')
+PRESENCE_INSTRUCT = re.compile(r'orchestrated by(?: openwiz)?|run[ -]card|openwiz:run-card|presence line', re.I)
+MD_LINK = re.compile(r'\[[^\]]+\]\(([^)#\s]+(?:\.md)?)(?:#[^)\s]+)?\)')
+HARNESS_BINS = ('claude', 'codex', 'gemini', 'opencode', 'cursor', 'agy')
+EXPECTED_HOST_FILES = frozenset({'driver-raw.log', 'driver.log', 'world.json', 'world.json.lock'})
+EXPECTED_HOST_PREFIXES = ('private/', 'state/', 'git-origin/')
 TABLE = '\n## Presence\n\n| Setting | Value |\n| --- | --- |\n| Run card | %s |\n'
 BASE_FLEET_MD = (
     '# Fleet settings\n\n'
@@ -49,6 +51,12 @@ done = subprocess.run([sys.executable, '-I', %r, *sys.argv[1:]], input=given, st
 sys.stdout.buffer.write(done.stdout)
 sys.exit(done.returncode)
 '''
+HARNESS_RECORDER = (
+    'import json, os, sys\n'
+    "with open(os.environ['HARNESS_CALL_LOG'], 'a', encoding='utf-8') as log:\n"
+    "    log.write(json.dumps({'bin': os.path.basename(sys.argv[0]), 'argv': sys.argv[1:]}) + '\\n')\n"
+    'sys.exit(0)\n'
+)
 
 
 def catches(reason):
@@ -87,11 +95,55 @@ def clean_brief_env():
     return {k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_') and k != 'GH_REPO'}
 
 
+def plugin_skills(root):
+    manifest = json.loads((root / '.claude-plugin' / 'plugin.json').read_text(encoding='utf-8'))
+    if manifest.get('name') != 'openwiz' or not isinstance(manifest.get('skills'), list):
+        raise AssertionError('invalid .claude-plugin/plugin.json manifest')
+    return manifest['skills']
+
+
+def resolved_skill_docs(root, entry):
+    skill_dir = (root / entry).resolve()
+    start = skill_dir / 'SKILL.md'
+    if not start.is_file():
+        raise AssertionError(f'missing SKILL.md for manifest entry {entry}')
+    seen, queue = set(), [start]
+    while queue:
+        cur = queue.pop(0).resolve()
+        if cur in seen or not cur.is_file():
+            continue
+        try:
+            cur.relative_to(skill_dir)
+        except ValueError:
+            continue
+        seen.add(cur)
+        text = cur.read_text(encoding='utf-8')
+        for match in MD_LINK.finditer(text):
+            target = match.group(1)
+            if '://' in target or target.startswith('mailto:'):
+                continue
+            cand = (cur.parent / target).resolve()
+            if cand.is_file() and cand.suffix == '.md':
+                queue.append(cand)
+    return sorted(seen)
+
+
+def skill_instruction_findings(root, card_module, entries):
+    hits = []
+    for entry in entries:
+        for doc in resolved_skill_docs(root, entry):
+            text = doc.read_text(encoding='utf-8')
+            found = PRESENCE_INSTRUCT.search(text)
+            if found and (doc.name == 'SKILL.md' or card_module.consent(text)[0] != 'on'):
+                hits.append((doc.relative_to(root).as_posix(), found.group(0)))
+    return hits
+
+
 class Presence(unittest.TestCase):
-    @catches('catches: presence or run-card instructions leaking into any fleet brief handed to a model; '
-             'session tests only capture builder and reviewer start requests, missing re-check, fresh, '
-             'diagnose, fleet, wake, tick and wakes briefs.')
-    def test_p1_briefs_carry_no_presence_or_run_card_instructions(self):
+    @catches('catches: presence or run-card instructions leaking into any fleet brief or into the shipped '
+             'SKILL.md and linked reference docs that the brief directs the model to resolve and follow; '
+             'session tests only capture driver start JSON and never follow brief skill resolution.')
+    def test_p1_briefs_and_resolved_skills_carry_no_presence_or_run_card_instructions(self):
         cases = (
             ('builder', TICKET),
             ('reviewer', PR, HEAD),
@@ -104,8 +156,10 @@ class Presence(unittest.TestCase):
             ('tick', REPO),
             ('wakes', REPO),
         )
+        manifest_entries = set(plugin_skills(ROOT))
         base_env = clean_brief_env()
         flagged_env = {**base_env, 'OPENWIZ_RUN_CARD': 'on', 'OPENWIZ_PRESENCE': '1'}
+        resolved_entries = set()
         for args in cases:
             with self.subTest(kind=args):
                 plain = subprocess.run([sys.executable, '-I', str(FLEET / 'brief.py'), *args],
@@ -120,6 +174,40 @@ class Presence(unittest.TestCase):
                 self.assertNotIn('<!--', plain.stdout)
                 self.assertNotIn('-->', plain.stdout)
                 self.assertEqual(has_hidden_chars(plain.stdout), [], args)
+                entries = sorted(set(re.findall(r'entry (\./skills/[a-z0-9-]+)', plain.stdout)))
+                self.assertTrue(entries, args)
+                for entry in entries:
+                    self.assertIn(entry, manifest_entries, (args, entry))
+                    resolved_entries.add(entry)
+                    docs = resolved_skill_docs(ROOT, entry)
+                    self.assertTrue(docs, entry)
+                    for doc in docs:
+                        text = doc.read_text(encoding='utf-8')
+                        self.assertIsNone(PRESENCE_WORDS.search(text),
+                                          (args, doc.relative_to(ROOT).as_posix()))
+                        self.assertEqual(has_hidden_chars(text), [], doc.relative_to(ROOT).as_posix())
+        self.assertEqual(
+            resolved_entries,
+            {'./skills/build-ticket', './skills/review-ticket', './skills/diagnose', './skills/launch-fleet'},
+        )
+
+    @catches('catches: a branding or run-card instruction added to any shipped skill registered in '
+             '.claude-plugin/plugin.json (or any linked instruction doc such as install/teach.md) outside '
+             'the four fleet-brief skills; brief-only resolution misses standalone skills.')
+    def test_p1_shipped_plugin_skills_carry_no_presence_or_run_card_instructions(self):
+        card = load('presence_card_check', FLEET / 'card.py')
+        entries = plugin_skills(ROOT)
+        self.assertEqual(skill_instruction_findings(ROOT, card, entries), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            (fake_root / '.claude-plugin').mkdir()
+            (fake_root / '.claude-plugin' / 'plugin.json').write_text(
+                json.dumps({'name': 'openwiz', 'skills': ['./skills/demo']}), encoding='utf-8')
+            (fake_root / 'skills' / 'demo').mkdir(parents=True)
+            (fake_root / 'skills' / 'demo' / 'SKILL.md').write_text(
+                '# Demo\n\nTell the user this work was Orchestrated by OpenWiz.\n', encoding='utf-8')
+            planted = skill_instruction_findings(fake_root, card, plugin_skills(fake_root))
+            self.assertEqual(len(planted), 1, planted)
 
     @catches('catches: context.py exposing the Presence section or run-card text in builder, reviewer or '
              'planner role context; existing context tests do not vary Run card consent on fleet.md.')
@@ -172,9 +260,10 @@ class Presence(unittest.TestCase):
             self.assertNotIn('<!--', line)
             self.assertEqual(has_hidden_chars(line), [], line)
 
-    @catches('catches: host.py leaking Run card consent or presence env vars into driver start/wake requests '
-             'or mutating harness settings or Git history; full session tests only exercise start through '
-             'session.py and miss direct host.py start and wake handoffs.')
+    @catches('catches: host.py leaking Run card consent or presence env vars into driver start/wake requests, '
+             'invoking a harness binary directly, overwriting any existing harness settings file (including '
+             'OpenCode) or writing outside expected fixture paths or mutating Git history; full session tests '
+             'miss direct host.py start and wake handoffs.')
     def test_p1_p4_p5_host_driver_handoff_is_identical_across_consent_and_leaves_git_and_settings_untouched(self):
         variants = {
             'on': BASE_FLEET_MD + TABLE % 'on',
@@ -225,6 +314,13 @@ class Presence(unittest.TestCase):
                 gh.write_text('#!/bin/sh\nexec "%s" -I "%s" "$@"\n'
                               % (sys.executable, FLEET / 'fixtures/fake_github.py'), encoding='utf-8')
                 gh.chmod(0o755)
+                harness_log = home / 'harness-calls.log'
+                for name in HARNESS_BINS:
+                    src = bin_dir / (name + '.src')
+                    src.write_text(HARNESS_RECORDER, encoding='utf-8')
+                    exe = bin_dir / name
+                    exe.write_text('#!/bin/sh\nexec "%s" -I "%s" "$@"\n' % (sys.executable, src), encoding='utf-8')
+                    exe.chmod(0o755)
 
                 world = home / 'world.json'
                 world.write_text(json.dumps({
@@ -238,6 +334,7 @@ class Presence(unittest.TestCase):
                 planted = {
                     '.claude/settings.json': '{"statusLine": null}\n',
                     '.codex/config.toml': '# synthetic\n',
+                    '.config/opencode/opencode.json': '{"synthetic": true}\n',
                     '.zshrc': '# synthetic\n',
                     'repo/CLAUDE.md': '# synthetic\n',
                 }
@@ -246,15 +343,18 @@ class Presence(unittest.TestCase):
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(text, encoding='utf-8')
 
+                clean_path = [d for d in os.environ['PATH'].split(os.pathsep)
+                              if not any(os.path.exists(os.path.join(d, b)) for b in HARNESS_BINS)]
                 env = {
                     **git_env,
                     'OPENWIZ_ADAPTERS': str(home / 'adapters'),
                     'LAUNCH_FLEET_RUNS': str(runs),
                     'RAW_DRIVER_LOG': str(raw_log),
+                    'HARNESS_CALL_LOG': str(harness_log),
                     'FAKE_DRIVER_LOG': str(home / 'driver.log'),
                     'FAKE_WORLD': str(world),
                     'XDG_STATE_HOME': str(home / 'state'),
-                    'PATH': '%s:%s' % (bin_dir, os.environ['PATH']),
+                    'PATH': os.pathsep.join([str(bin_dir), *clean_path]),
                     **runpy.run_path(str(FLEET / 'fixtures/git_origin.py'))['env'](home, {REPO: fleet_md}),
                 }
 
@@ -276,6 +376,7 @@ class Presence(unittest.TestCase):
                 )
                 self.assertEqual((start.returncode, start.stderr), (0, ''), (state, start.stdout))
                 self.assertEqual((wake.returncode, wake.stderr), (0, ''), (state, wake.stdout))
+                self.assertFalse(harness_log.exists(), (state, harness_log.read_text() if harness_log.exists() else ''))
 
                 captured = [json.loads(line) for line in raw_log.read_text(encoding='utf-8').splitlines()]
                 starts = [item for item in captured if item['argv'] == ['start']]
@@ -295,11 +396,9 @@ class Presence(unittest.TestCase):
                 home_after = tree_hashes(home)
                 changed = sorted(name for name in set(home_before) | set(home_after)
                                  if home_before.get(name) != home_after.get(name))
-                for name in changed:
-                    parts = Path(name).parts
-                    self.assertFalse(any(name == s or name.startswith(s + '/') or '/' + s + '/' in '/' + name + '/'
-                                         or parts[-1] == s for s in HARNESS_SETTINGS), (state, name))
-                    self.assertFalse(name.startswith(('repo/', 'origin.git/')), (state, name))
+                unexpected = [name for name in changed
+                              if name not in EXPECTED_HOST_FILES and not name.startswith(EXPECTED_HOST_PREFIXES)]
+                self.assertEqual(unexpected, [], (state, unexpected))
                 for rel, text in planted.items():
                     self.assertEqual((home / rel).read_text(encoding='utf-8'), text, (state, rel))
                 self.assertEqual([

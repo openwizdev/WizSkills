@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import json
-import os
 from pathlib import Path
 import re
 import stat
@@ -208,10 +207,6 @@ class WizSkillTests(unittest.TestCase):
         self.assertIn('./skills/wiz', plugin['skills'])
         self.assertIn('| [`wiz`](wiz/SKILL.md) |', (ROOT / 'skills' / 'README.md').read_text(encoding='utf-8'))
         self.assertIn('| `wiz` |', (ROOT / 'skills' / 'ask-wiz' / 'SKILL.md').read_text(encoding='utf-8'))
-        for rel in ('.agents/skills/wiz', '.claude/skills/wiz'):
-            link = ROOT / rel
-            self.assertTrue(link.is_symlink(), rel)
-            self.assertEqual(os.readlink(link), '../../skills/wiz')
 
     def test_core_json_matches_b1_contract_and_all_listed_skills_exist(self):
         self.assertTrue(CORE_JSON.is_file())

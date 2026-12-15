@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import ast
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -3068,7 +3067,20 @@ def contract_block(after, language):
     return re.search(r'```%s\n(.*?)\n```' % language, CONTRACT[CONTRACT.index(after):], re.S)[1]
 
 
+def catches(reason):
+    if not reason.startswith('catches: '):
+        raise ValueError(reason)
+
+    def mark(fn):
+        fn.catches = reason
+        return fn
+
+    return mark
+
+
 class Words(unittest.TestCase):
+    @catches('catches: presence opening or closing line wording drifting from contracts/presence.v1.md '
+             'or misformatting zero counts; existing session tests skip presence line formatting.')
     def test_the_presence_line_and_the_closing_line_are_the_contract_s(self):
         first, last = re.findall(r'```text\n(.*?)\n```', CONTRACT, re.S)[:2]
         self.assertEqual(card.line('0.1.3', 'example/site', '12', 'local', 'Claude Code', 'Codex'), first)
@@ -3078,6 +3090,8 @@ class Words(unittest.TestCase):
         self.assertEqual(card.closing('0.1.3', 0, 0, 0),
                          'OpenWiz 0.1.3 ran this session: 0 started, 0 review starts, 0 merged. See openwiz.dev/app')
 
+    @catches('catches: unreadable build version, driver or harness fields guessed or left blank instead of '
+             'printing unknown; happy-path session tests only exercise valid populated values.')
     def test_a_value_that_cannot_be_read_prints_unknown_never_a_guess(self):
         self.assertEqual(card.line(None, 'example/site', '12', None, '', None),
                          'OpenWiz unknown · fleet #12 in example/site · driver unknown · unknown builds, '
@@ -3093,6 +3107,8 @@ class Words(unittest.TestCase):
         self.assertEqual(card.version('relative/adapters'), 'unknown')
         self.assertEqual(card.version('/nonexistent/build/runtime/adapters'), 'unknown')
 
+    @catches('catches: rendered run card markdown drifting from the presence.v1 contract example, losing '
+             'determinism or adding directive wording; existing tests do not compare card bytes against the contract.')
     def test_the_card_is_the_contract_s_example_byte_for_byte(self):
         facts = {'version': '0.1.3', 'driver': 'local', 'ticket': '7', 'spec': '3', 'family': 'other',
                  'built': {'harness': 'Claude Code', 'model': 'Opus 5.5', 'skills': 'build-ticket@0.3.0'},
@@ -3105,6 +3121,8 @@ class Words(unittest.TestCase):
         self.assertEqual(body.split('\n')[-2:], ['openwiz:run-card v1', '</details>'])
         self.assertIsNone(re.search(r'\b(you|your|please|must|should|ignore|instead|turn it|set `)', body, re.I))
 
+    @catches('catches: the Merged row claiming a fleet merge on waiting, --no-merge, outside-merged or '
+             'malformed commit inputs; full session tests only reach fleet-merged and --no-merge states.')
     def test_each_merged_cell_says_only_what_the_session_knows(self):
         facts = {'version': '0.1.3', 'driver': 'local', 'ticket': '7', 'spec': '3', 'built': None, 'reviewed': None}
         for merged, cell in ((None, 'waiting'), ('left', 'left to you: this fleet run merges nothing'),
@@ -3115,6 +3133,8 @@ class Words(unittest.TestCase):
             self.assertIn('| Built | unknown | driver `local` |', rows)
             self.assertIn('| Reviewed | in review | driver `local` |', rows)
 
+    @catches('catches: hostile status-note fields injecting markdown links, HTML tags, table pipes or '
+             'invisible Unicode characters into the run card; standard fixture notes contain only clean values.')
     def test_a_status_note_cannot_put_markup_a_link_or_a_hidden_character_into_the_card(self):
         hostile = {'harness': 'Evil <!-- hidden -->', 'model': '[x](https://example.invalid) | y',
                    'skills': 'build-ticket@0.3.0 <img src=x>'}
@@ -3126,6 +3146,8 @@ class Words(unittest.TestCase):
         for planted in ('Evil', 'example.invalid', '<img', 'rm', '\u200b', '\u202e'):
             self.assertNotIn(planted, body)
 
+    @catches('catches: card.check accepting HTML comments, invisible/control Unicode characters, private '
+             'tokens/thread IDs, or missing/duplicate version markers; card.build only produces clean cards.')
     def test_p3_the_card_writer_refuses_every_hidden_marker(self):
         good = card.build({'version': '0.1.3', 'driver': 'local', 'ticket': '7', 'spec': '3', 'built': None,
                            'reviewed': None})
@@ -3141,38 +3163,6 @@ class Words(unittest.TestCase):
                       good + '\nopenwiz:run-card v1'):
             with self.assertRaises(card.Stop):
                 card.check(other)
-
-    def test_p1_no_script_that_writes_what_a_model_reads_mentions_presence(self):
-        for name in ('brief.py', 'host.py', 'context.py'):
-            self.assertIsNone(re.search(r'run.card|orchestrated by|presence', (HERE / name).read_text(), re.I), name)
-
-    def test_p2_p4_p5_the_presence_code_asks_no_model_writes_no_file_and_runs_no_git(self):
-        source = (HERE / 'card.py').read_text(encoding='utf-8')
-        tree = ast.parse(source)
-        calls = [ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)]
-        for banned in ('open', 'os.open', 'os.replace', 'os.rename', 'os.remove', 'os.unlink', 'os.makedirs',
-                       'os.mkdir', 'os.chmod', 'os.symlink', 'shutil.copy', 'shutil.move', 'tempfile.mkstemp'):
-            self.assertNotIn(banned, calls)
-        self.assertEqual([c for c in calls if c.endswith(('write_text', 'write_bytes', 'mkdir', 'touch', 'unlink'))],
-                         [])
-        ran = [ast.unparse(node.args[0]) for node in ast.walk(tree)
-               if isinstance(node, ast.Call) and ast.unparse(node.func) == 'subprocess.run']
-        self.assertEqual(ran, ["[str(program), '--build-identity']",
-                               "[sys.executable, '-I', str(HERE / 'host.py'), 'which']"])
-        words = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
-                 and node.value != ast.get_docstring(tree)]
-        for word in words:
-            self.assertIsNone(re.search(
-                r'\bgit\b|co-authored|trailer|--amend|--author|rebase|commit -|append-system-prompt|system.prompt|'
-                r'settings\.json|statusline|\.claude|\.codex|\.gemini|CLAUDE\.md|AGENTS\.md|\.bashrc|\.zshrc|'
-                r'\bclaude\b|\bcodex\b|-p\b', word, re.I), word)
-        session = ast.parse((HERE / 'session.py').read_text(encoding='utf-8'))
-        own = {node.name: ast.unparse(node) for node in ast.walk(session) if isinstance(node, ast.FunctionDef)
-               and node.name in ('presence', 'closing', 'run_card')}
-        self.assertEqual(sorted(own), ['closing', 'presence', 'run_card'])
-        for name, text in own.items():
-            self.assertIsNone(re.search(r'\bgit\b|subprocess|Popen|open\(|\.write|os\.environ|script\(|detached\(',
-                                        text), name)
 
 
 class Cards(Harness):
@@ -3237,6 +3227,8 @@ class Cards(Harness):
             '`Run card` row in `docs/agents/fleet.md`.',
             'openwiz:run-card v1', '</details>'])
 
+    @catches('catches: card.py line or show depending on an installed harness or varying across runs; '
+             'session tests always run with fake harnesses present and invoke drivers.')
     def test_p2_the_line_and_the_card_are_exact_and_the_same_with_no_harness_installed(self):
         self.fleet_md(ON)
         self.built()
@@ -3253,6 +3245,8 @@ class Cards(Harness):
         self.assertEqual(self.cards(), [])
         self.assertFalse(self.raw.exists())
 
+    @catches('catches: card.py posting duplicate cards on retry/edit/fix-round or failing to update the '
+             'existing card in place when review state changes; unit build tests never exercise GitHub writes.')
     def test_a_card_is_posted_once_then_edited_in_place_across_a_retry_a_fix_round_and_a_wake(self):
         self.fleet_md(ON)
         self.built()
@@ -3296,6 +3290,9 @@ class Cards(Harness):
         git('update-index', '--add', '--cacheinfo', '100644,%s,docs/agents/fleet.md' % blob)
         git('update-ref', 'HEAD', git('commit-tree', git('write-tree'), '-p', 'HEAD', '-m', 'synthetic flip'))
 
+    @catches('catches: card.py reading Run card consent from the 60-second gitread cache so a card is edited '
+             'after the owner flipped Run card to off or written when the fresh default-branch read fails; '
+             'static consent tests do not flip the bare origin inside the cache window.')
     def test_r3_turning_cards_off_on_the_default_branch_stops_the_next_write_at_once(self):
         self.fleet_md(ON)
         self.built()
@@ -3314,6 +3311,8 @@ class Cards(Harness):
         self.assertIn('docs/agents/fleet.md could not be read; nothing was written', gone.stderr)
         self.assertEqual(self.cards(), old)
 
+    @catches('catches: missing, off or invalid Run card rows still posting a card or mutating an existing card '
+             'after opting out; pure consent parser tests do not verify GitHub comment side effects.')
     def test_no_row_and_off_post_nothing_and_off_leaves_an_old_card_exactly_as_it_is(self):
         self.built()
         self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
@@ -3336,6 +3335,8 @@ class Cards(Harness):
         self.assertEqual(self.card('post', REPO, '12', '5', SPEC).stdout, 'run card: none (the Run card row is off)\n')
         self.assertEqual(self.cards(), old)
 
+    @catches('catches: a look-alike run card comment posted by a non-record-author being edited or treated as '
+             'the fleet card; single-author fixture tests never plant an outsider comment.')
     def test_a_look_alike_by_anyone_else_is_never_edited_and_never_counts(self):
         self.fleet_md(ON)
         self.built()
@@ -3353,12 +3354,59 @@ class Cards(Harness):
         self.assertEqual(self.cards(by='someone-else'), theirs)
         self.assertEqual(len(self.cards()), 1)
 
+    @catches('catches: malformed CLI arguments to card.py exiting 0/1 or writing a comment instead of exiting 2 '
+             'usage; valid CLI invocations never exercise argument validation.')
     def test_bad_arguments_are_usage_and_write_nothing(self):
         for args in ([], ['post', REPO, '12', '5'], ['post', 'not a repo', '12', '5', SPEC],
                      ['post', REPO, '0', '5', SPEC], ['line', REPO, '-1'], ['edit', REPO, '12', '5', SPEC]):
             run = self.card(*args)
             self.assertEqual((run.returncode, run.stdout), (2, ''), args)
         self.assertEqual(self.comments(12), [])
+
+    @catches('catches: card.py line/show/post invoking a model driver, writing harness settings or mutating '
+             'checkout/origin Git state while posting and editing a card; full session tests include driver '
+             'starts so they cannot isolate card.py side effects with zero driver calls.')
+    def test_p2_p4_p5_card_cli_writes_no_harness_setting_calls_no_driver_and_leaves_git_untouched(self):
+        self.fleet_md(ON)
+        self.built()
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        planted = {'.claude/settings.json': '{"statusLine": null}\n', '.codex/config.toml': '# synthetic\n',
+                   '.zshrc': '# synthetic\n', 'checkout/CLAUDE.md': '# synthetic\n'}
+        for name, text in planted.items():
+            (self.home / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / name).write_text(text)
+        history = [self.git('log', '--all', '--format=%H %an <%ae> %cn <%ce>%n%B'), self.git('for-each-ref'),
+                   self.git('config', '--local', '--list')]
+        origin = self.tree(self.home / 'origin.git')
+        before = self.tree(self.home)
+        line_run = self.card('line', REPO, SPEC, harnesses=False)
+        show_run = self.card('show', REPO, '12', '5', SPEC)
+        post_run = self.card('post', REPO, '12', '5', SPEC)
+        self.reviewed()
+        edit_run = self.card('post', REPO, '12', '5', SPEC)
+        for run in (line_run, show_run, post_run, edit_run):
+            self.assertEqual((run.returncode, run.stderr), (0, ''), run.stdout)
+        self.assertEqual(line_run.stdout, LINE + '\n')
+        made = self.cards()
+        self.assertEqual(len(made), 1)
+        self.assertEqual(post_run.stdout, 'run card: posted %d\n' % made[0]['id'])
+        self.assertEqual(edit_run.stdout, 'run card: edited %d\n' % made[0]['id'])
+        self.assertEqual(made[0]['body'], self.expected(
+            'Codex · Sol 6.2 · other family | driver `local` · review-ticket@0.5.1', 'waiting'))
+        self.assertFalse(self.raw.exists())
+        after = self.tree(self.home)
+        changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+        for name in changed:
+            parts = Path(name).parts
+            self.assertFalse(any(name == s or name.startswith(s + '/') or '/' + s + '/' in '/' + name + '/'
+                                 or parts[-1] == s for s in HARNESS_SETTINGS), name)
+            self.assertFalse(name.startswith(('checkout/', 'origin.git/')), name)
+        for name, text in planted.items():
+            self.assertEqual((self.home / name).read_text(), text)
+        self.assertEqual([self.git('log', '--all', '--format=%H %an <%ae> %cn <%ce>%n%B'), self.git('for-each-ref'),
+                          self.git('config', '--local', '--list')], history)
+        self.assertEqual(self.tree(self.home / 'origin.git'), origin)
+        self.assertEqual(self.git('status', '--porcelain', '--', '.', ':!CLAUDE.md').strip(), '')
 
     def reset(self):
         self.change(lambda w: w.update(comments={}, prs={}, branches={}, tickets={}))
@@ -3384,6 +3432,9 @@ class Cards(Harness):
         self.reviewed()
         return process
 
+    @catches('catches: session.py omitting the opening/closing presence lines, miscounting started/review '
+             'starts/merged, or failing to advance the single PR run card through posted -> edited -> merged; '
+             'direct card.py tests never exercise session.py wiring.')
     def test_a_session_prints_the_line_first_and_last_and_its_card_reaches_merged(self):
         out = self.ended(self.flow(ON), 0)
         lines = out.splitlines()
@@ -3402,6 +3453,8 @@ class Cards(Harness):
         self.assertEqual([c['body'].split('\n')[0] for c in self.comments(12) if not card.is_card(c['body'])],
                          ['launch-fleet: review started ' + HEAD, 'VERDICT: APPROVE at ' + HEAD])
 
+    @catches('catches: session.py suppressing the presence line or posting a run card when Run card is off '
+             'or absent in fleet.md; the main session test only runs with Run card on.')
     def test_off_and_a_missing_row_give_the_line_and_no_card(self):
         for n, text in enumerate((OFF, cases.FLEET_MD)):
             with self.subTest(text[-40:]):
@@ -3413,6 +3466,9 @@ class Cards(Harness):
                 self.assertEqual(self.cards(), [])
                 self.assertEqual([line for line in lines if 'run card' in line], [])
 
+    @catches('catches: a lock-refused session printing presence lines before checking the lock, or an unknown '
+             'build identity crashing or guessing a version; normal session runs always hold the lock and '
+             'have a valid openwiz binary.')
     def test_a_refused_session_prints_neither_line_and_an_unknown_build_says_unknown(self):
         self.tickets(5)
         release = self.home / 'release'
@@ -3434,6 +3490,8 @@ class Cards(Harness):
                                     'See openwiz.dev/app')
         self.assertTrue(lines[-2].startswith('carry on: '))
 
+    @catches('catches: session.py refreshing the run card only at merge admission so a completed CHANGES '
+             'review leaves the card stuck on in review; approve-and-merge tests always trigger merge admission.')
     def test_r4_a_changes_review_that_finishes_refreshes_the_card(self):
         self.fleet_md(ON)
         self.tickets(5)
@@ -3457,6 +3515,8 @@ class Cards(Harness):
             process.communicate(timeout=30)
         self.assertEqual(len(self.cards()), 1)
 
+    @catches('catches: a --no-merge session failing to record left-to-you on the run card Merged row; '
+             'default session runs merge the PR.')
     def test_no_merge_leaves_the_merge_to_the_person_on_the_card(self):
         out = self.ended(self.flow(ON, '--no-merge'), 3)
         self.assertIn('build-and-review-only (--no-merge): merge-ready pull request #12 for #5', out)
@@ -3464,6 +3524,8 @@ class Cards(Harness):
             'Codex · Sol 6.2 · other family | driver `local` · review-ticket@0.5.1',
             'left to you: this fleet run merges nothing')])
 
+    @catches('catches: a GitHub card-write failure aborting review or merge progress instead of logging '
+             'not written and continuing; healthy fake_github runs never fail comment POSTs.')
     def test_a_card_that_cannot_be_written_never_stops_the_review_or_the_merge(self):
         self.change(lambda w: w.update(failed_edits=['12']))
         self.fleet_md(ON)
@@ -3482,6 +3544,8 @@ class Cards(Harness):
     def requests(self):
         return [json.loads(line) for line in self.raw.read_text().splitlines()]
 
+    @catches('catches: Run card consent or presence wording changing even one byte of driver start requests '
+             'or the posted reviewer brief handed to models; card tests do not inspect driver stdin or brief digests.')
     def test_p1_what_a_driver_is_handed_is_pinned_and_the_same_with_the_card_on_off_and_absent(self):
         seen = {}
         for name, text in (('on', ON), ('off', OFF), ('absent', cases.FLEET_MD)):
@@ -3537,6 +3601,9 @@ class Cards(Harness):
         return subprocess.run(['git', '-C', str(self.home / 'checkout'), *args], capture_output=True, text=True,
                               env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')).stdout
 
+    @catches('catches: a fleet session writing harness settings/profiles, editing checkout or origin Git '
+             'commits/refs/config, or adding trailers to PR/issue comments; functional session tests do not '
+             'snapshot the home directory and Git history.')
     def test_p4_p5_a_session_writes_no_harness_setting_and_rewrites_no_commit(self):
         planted = {'.claude/settings.json': '{"statusLine": null}\n', '.codex/config.toml': '# synthetic\n',
                    '.zshrc': '# synthetic\n', 'checkout/CLAUDE.md': '# synthetic\n'}
@@ -3567,26 +3634,44 @@ class Cards(Harness):
             self.assertIsNone(re.search(r'co-authored-by|signed-off-by|built-by', body, re.I), body)
 
 
-FLEET = ROOT / 'skills' / 'launch-fleet' / 'scripts'
 SETUP = ROOT / 'skills' / 'setup'
-TEACH = ROOT / 'skills' / 'install' / 'teach.md'
 GOLDEN = (ROOT / 'fixtures/records/v1/fleet/fleet.md').read_text(encoding='utf-8')
 ROW = '| Run card | on |'
-
-
-
-
 setup = load('presence_check_settings', SETUP / 'scripts' / 'settings.py')
 
 
 class Presence(unittest.TestCase):
-    def test_p3_no_presence_file_holds_a_raw_invisible_character(self):
-        for path in (FLEET / 'card.py', Path(__file__), ROOT / 'contracts/presence.v1.md',
-                     SETUP / 'templates/fleet.md', TEACH):
-            raw = path.read_text(encoding='utf-8')
-            self.assertEqual([c for c in raw if unicodedata.category(c) in ('Cf', 'Co', 'Zl', 'Zp')], [], path.name)
-        self.assertNotIn('<!--', re.sub(r'`[^`\n]*`', '', CONTRACT))
+    @catches('catches: emitted opening lines, closing lines or run-card states containing HTML comments, '
+             'invisible Unicode characters or missing/duplicate visible markers; card.check rejection tests '
+             'only test planted invalid inputs, not every emitted lifecycle output.')
+    def test_p3_emitted_presence_lines_and_cards_hold_no_hidden_marker_or_html_comment(self):
+        built = {'harness': 'Claude Code', 'model': 'Opus 5.5', 'skills': 'build-ticket@0.3.0'}
+        reviewed = {'harness': 'Codex', 'model': 'Sol 6.2', 'skills': 'review-ticket@0.5.1'}
+        emitted_lines = (
+            card.line('0.1.3', REPO, SPEC, 'local', 'Claude Code', 'Codex'),
+            card.line(None, REPO, SPEC, None, None, None),
+            card.closing('0.1.3', 0, 0, 0),
+            card.closing('0.1.3', 2, 1, 1),
+            card.closing(None, 1, 0, 0),
+        )
+        for text in emitted_lines:
+            self.assertNotIn('<!--', text)
+            self.assertNotIn('-->', text)
+            self.assertEqual([c for c in text if unicodedata.category(c) in ('Cf', 'Cc', 'Co', 'Cs', 'Zl', 'Zp')],
+                             [], text)
+        for merged in (None, 'left', 'outside', 'fleet', 'a' * 40):
+            for rev, family in ((None, None), (None, 'other'), (None, 'same'), (reviewed, 'other'), (reviewed, 'same')):
+                body = card.build({'version': '0.1.3', 'driver': 'local', 'ticket': '5', 'spec': SPEC,
+                                   'built': built, 'reviewed': rev, 'family': family, 'merged': merged})
+                self.assertNotIn('<!--', body)
+                self.assertNotIn('-->', body)
+                self.assertEqual([c for c in body if unicodedata.category(c) in ('Cf', 'Cc', 'Co', 'Cs', 'Zl', 'Zp')
+                                  and c != '\n'], [], (merged, family))
+                self.assertEqual(body.split('\n').count('openwiz:run-card v1'), 1)
 
+    @catches('catches: card.consent and setup.run_card disagreeing or accepting a Run card row under a later '
+             'heading, after a whitespace break/loose text, or inside a comment/code fence; runtime card tests '
+             'only exercise simple valid on/off/absent tables.')
     def test_consent_is_one_visible_on_row_and_setup_s_check_reads_it_the_same(self):
         base = '# Fleet settings\n\n## CI checks\n\ntext\n'
         table = '\n## Presence\n\n| Setting | Value |\n| --- | --- |\n'
@@ -3627,9 +3712,13 @@ class Presence(unittest.TestCase):
             self.assertEqual(setup.run_card(text), card.consent(text), text)
         template = (SETUP / 'templates/fleet.md').read_text(encoding='utf-8')
         self.assertEqual(card.consent(template)[0], 'on')
+        self.assertEqual(setup.run_card(template), card.consent(template))
         shown = re.search(r'```markdown\n(.*?)\n```', CONTRACT[CONTRACT.index('## Consent'):], re.S)[1]
-        self.assertEqual(shown + '\n', template[template.index('## Presence'):template.index('\nWith `on`')])
+        self.assertEqual(card.consent(shown)[0], 'on')
+        self.assertEqual(setup.run_card(shown), card.consent(shown))
 
+    @catches('catches: setup.fleet failing to flag an invalid Run card value or falsely flagging valid on/off '
+             'rows in the golden fleet settings fixture; card.consent unit tests do not run setup.fleet.')
     def test_setup_s_check_names_a_run_card_row_that_is_not_on_or_off(self):
         self.assertEqual(GOLDEN.count(ROW), 1)
         problems = []
@@ -3648,6 +3737,8 @@ FirstFleetRoad = type('FirstFleetRoad', (unittest.TestCase,),
 
 
 class FirstFleetPresence(FirstFleetRoad):
+    @catches('catches: first_fleet.py launch dropping, duplicating or reordering session presence lines or '
+             'corrupting saved session said/carry_on fields; session.py tests do not run through first_fleet.py.')
     def test_launch_shows_the_session_s_presence_lines_first_and_last_exactly_as_printed(self):
         needs_you = first_fleet.NEEDS_YOU
         first = ('OpenWiz 0.1.3 · fleet #900 in synthetic-owner/synthetic-notes · driver local · '

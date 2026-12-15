@@ -21,7 +21,7 @@ records = _load('launch_fleet_records', 'records.py')
 
 QUERY = '''query($owner: String!, $name: String!, $number: Int!, $removed: String, $checks: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    state headRefOid isInMergeQueue mergeCommit { oid } mergeQueueEntry { headCommit { oid } }
+    state headRefOid isInMergeQueue mergeCommit { oid } mergeQueueEntry { headCommit { oid parents(first: 2) { nodes { oid } } } }
     added: timelineItems(itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT], last: 1) {
       nodes { ... on AddedToMergeQueueEvent { createdAt } } }
     removed: timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], first: 100, after: $removed) {
@@ -115,9 +115,17 @@ def page(owner, name, number, removed, checks):
                            and SHA.fullmatch(merge['oid'])), 'its merge commit could not be read')
     entry = p['mergeQueueEntry']
     if entry is not None:
-        oid = exact(exact(entry, ['headCommit'], 'its queue entry could not be read')['headCommit'], ['oid'],
-                    'its queue entry could not be read')['oid']
-        need(isinstance(oid, str) and SHA.fullmatch(oid), 'its queue entry could not be read')
+        commit = exact(entry, ['headCommit'], 'its queue entry could not be read')['headCommit']
+        if isinstance(commit, dict) and 'parents' in commit:
+            commit = exact(commit, ['oid', 'parents'], 'its queue entry could not be read')
+            nodes = exact(commit['parents'], ['nodes'], 'its queue entry could not be read')['nodes']
+            need(isinstance(nodes, list) and len(nodes) <= 2, 'its queue entry could not be read')
+            for item in nodes:
+                poid = exact(item, ['oid'], 'its queue entry could not be read')['oid']
+                need(isinstance(poid, str) and SHA.fullmatch(poid), 'its queue entry could not be read')
+        else:
+            commit = exact(commit, ['oid'], 'its queue entry could not be read')
+        need(isinstance(commit['oid'], str) and SHA.fullmatch(commit['oid']), 'its queue entry could not be read')
     added = exact(p['added'], ['nodes'], 'its latest enqueue could not be read')['nodes']
     need(isinstance(added, list) and len(added) <= 1, 'its latest enqueue could not be read')
     for n in added:
@@ -249,6 +257,14 @@ def cause(head, removal, enqueued, runs, checks):
     return f"wait {head}: {reason} at {at} may still stand: {', '.join(stale)} last ran before it"
 
 
+def queue_entry_commits(entry):
+    if entry is None:
+        return None
+    commit = entry['headCommit']
+    nodes = (commit.get('parents') or {}).get('nodes') or []
+    return (commit['oid'], nodes[1]['oid'] if len(nodes) == 2 else None)
+
+
 def read(repo, number, head, checks):
     p, removals, runs = facts(repo, number)
     need(p['headRefOid'] == head, f"its head is {p['headRefOid']}, not {head}")
@@ -256,9 +272,10 @@ def read(repo, number, head, checks):
         need(p['mergeCommit'] is not None, 'it reads merged with no merge commit')
         return f"merged {p['mergeCommit']['oid']}", 0
     need(p['state'] == 'OPEN', f"it is {p['state']}")
-    entry = (p['mergeQueueEntry'] or {}).get('headCommit', {}).get('oid')
+    entry = queue_entry_commits(p['mergeQueueEntry'])
     if p['isInMergeQueue']:
-        need(entry == head, f'it is in the queue at {entry}, not {head}')
+        need(entry is not None and head in entry,
+             f"it is in the queue at {entry[0] if entry else None}, not {head}")
         return 'queued', 0
     need(entry is None, 'it reads out of the queue with a queue entry')
     receipts, drops = fleet_records(repo, number, head)

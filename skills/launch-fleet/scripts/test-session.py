@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import ast
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -6,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import select
 import shlex
@@ -17,6 +19,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+import unicodedata
 import unittest
 from unittest import mock
 
@@ -198,7 +201,10 @@ with open(os.path.join(os.environ['HOME'], 'merge.log'), 'a') as log:
 with world() as w:
     pr = w['prs'][args[2]]
     if args[0] == 'admit':
-        print('admit: the merge queue re-tests it' if w['queue'] else 'base rule: no merge queue; mergeable: MERGEABLE')
+        if pr.get('admit_wait'):
+            print('wait: ' + pr['admit_wait'])
+        else:
+            print('admit: the merge queue re-tests it' if w['queue'] else 'base rule: no merge queue; mergeable: MERGEABLE')
     elif args[0] == 'read' and args[3] != pr['head']:
         print('stop: #%s is at %s, not %s' % (args[2], pr['head'], args[3]))
     elif args[0] == 'read' and w.get('read_pending'):
@@ -207,8 +213,12 @@ with world() as w:
     elif args[0] == 'read':
         print('merged ' + 'f' * 40 if pr['state'] == 'MERGED' else 'queued' if pr.get('queued') else
               'open, the merge queue is on; it left the queue at 2026-01-01T00:00:00Z: synthetic')
-    elif w.get('held'):
+    elif w.get('held') or pr.get('held'):
         print('held: ask-due: post the evidence ask on #7 with merge.py ask'); sys.exit(1)
+    elif pr.get('outcomes'):
+        said = pr['outcomes'].pop(0)
+        pr['queued'] = pr.get('queued') or said.startswith('re-queued')
+        print(said)
     elif w.get('outcomes'):
         said = w['outcomes'].pop(0)
         pr['queued'] = pr.get('queued') or said.startswith('re-queued')
@@ -258,6 +268,12 @@ def stamp():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def first_session_line(out):
+    lines = out.splitlines()
+    assert lines[0].startswith('OpenWiz ') and ' · fleet #' in lines[0], out
+    return lines[1]
+
+
 class Session(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='session proof ')
@@ -283,7 +299,7 @@ class Session(unittest.TestCase):
         self.scripts.mkdir(parents=True)
         shutil.copyfile(HERE / 'session.py', self.scripts / 'session.py')
         for name in ('host.py', 'post.py', 'status.py', 'brief.py', 'heartbeat.py', 'ops-starts.py', 'effects.py',
-                     'records.py', 'grants.py'):
+                     'records.py', 'grants.py', 'checks.py', 'card.py'):
             (self.scripts / name).symlink_to(HERE / name)
         self.program(self.scripts / 'fleet.sh', FAKE_FLEET)
         (self.scripts / 'merge.py').write_text(FAKE_MERGE)
@@ -861,7 +877,7 @@ class Session(unittest.TestCase):
         self.assertIn('session: tick 1: started #6; #12 merged\n', out)
         self.assertNotIn('needs you', out)
         self.assertNotIn("launch-fleet's Merging steps", out)
-        last = out.rindex('session: ')
+        last = out.rindex('\nsession: ')
         self.assertIn('\nmerged: #12 for #5 at %s\n' % HEAD, out[last:])
         self.assertLess(out.index('\nmerged: #12'), out.index('\ncarry on: '))
 
@@ -934,7 +950,8 @@ class Session(unittest.TestCase):
         self.change(lambda w: w.update(pending=10 ** 6))
         out = self.ended(self.session('--idle', '2', '--ci-poll', '0.2'), 3, timeout=20)
         self.assertIn('needs you: nothing moved on spec #7 for 2 seconds\n', out)
-        self.assertNotIn('merged', out)
+        self.assertNotIn('merged', ''.join(x for x in out.splitlines() if not x.startswith('OpenWiz ')))
+        self.assertTrue(out.endswith(' 0 merged. See openwiz.dev/app\n'), out)
 
     def test_a_late_look_hold_stops_the_session_with_merge_pys_own_line(self):
         self.approved()
@@ -997,6 +1014,7 @@ class Session(unittest.TestCase):
         process = self.session('--idle', '10', **self.guard())
         ready, _, _ = select.select([process.stdout], [], [], 30)
         self.assertEqual(ready, [process.stdout], 'the session did not report its review status')
+        self.assertTrue(process.stdout.readline().startswith('OpenWiz '))
         self.assertIn('#12 waits for its reviewer to finish', process.stdout.readline())
         self.assertIsNone(process.poll())
         self.assertEqual(self.merges(), [])
@@ -2356,7 +2374,7 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         )
         out = self.ended(self.session(), 3)
         self.assertEqual(
-            out.splitlines()[0],
+            first_session_line(out),
             'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: GraphQL reserve reached',
         )
         self.assertIn(self.carry_on() + '\n', out)
@@ -2379,7 +2397,7 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         )
         out = self.ended(self.session(**self.guard()), 3)
         self.assertEqual(
-            out.splitlines()[0],
+            first_session_line(out),
             'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: ' + reason,
         )
         self.assertIn(self.carry_on() + '\n', out)
@@ -2398,7 +2416,7 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         )
         out = self.ended(self.session('--idle', '10', **self.guard()), 3)
         self.assertEqual(
-            out.splitlines()[0],
+            first_session_line(out),
             'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: ' + reason,
         )
         self.assertEqual(calls.read_text().splitlines(), ['spec 7'])
@@ -2417,7 +2435,7 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         )
         out = self.ended(self.session(**self.guard()), 3)
         self.assertEqual(
-            out.splitlines()[0],
+            first_session_line(out),
             'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: ' + mid_reason,
         )
         self.assertIn(self.carry_on() + '\n', out)
@@ -2436,7 +2454,7 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         )
         out = self.ended(self.session(), 3)
         self.assertEqual(
-            out.splitlines()[0],
+            first_session_line(out),
             'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: '
             'GraphQL reserve reached <redacted> until 2026-11-28T12:16:07Z',
         )
@@ -2450,7 +2468,7 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         )
         out = self.ended(self.session(), 3)
         self.assertEqual(
-            out.splitlines()[0],
+            first_session_line(out),
             'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off',
         )
         self.assertNotIn('nothing is due', out)
@@ -2465,7 +2483,7 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         )
         out = self.ended(self.session(), 3)
         self.assertEqual(
-            out.splitlines()[0],
+            first_session_line(out),
             'session: stopped at tick 1: needs you: nothing is due on spec #7 and no run or check is going',
         )
         self.assertNotIn('backed off', out)
@@ -2493,7 +2511,7 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.change(lambda w: w.update(every_backoff=reason))
         out = self.ended(self.session(**self.guard()), 3)
         self.assertEqual(
-            out.splitlines()[0],
+            first_session_line(out),
             'session: stopped at tick 1: needs you: #12 was not merged: fleet.sh every backed off: ' + reason,
         )
         self.assertNotIn('no longer prints its merge line', out)
@@ -2507,12 +2525,167 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.change(lambda w: w.update(claim_replies={'5': [{'err': 'fleet.sh: backing off: ' + reason, 'rc': 0}]}))
         out = self.ended(self.session(), 3)
         self.assertEqual(
-            out.splitlines()[0],
+            first_session_line(out),
             'session: stopped at tick 1: needs you: fleet.sh claim #5 backed off: ' + reason,
         )
         self.assertIn(self.carry_on() + '\n', out)
         self.assertEqual(self.starts(), [])
         self.assertEqual(self.records(5), ['launch-fleet: start withdrawn'])
+
+    def install_settings_fixture(self, *, version=3, reserved_builder=False):
+        driver_src = (
+            'import json, os, sys\n'
+            'host = os.environ["FAKE_DRIVER_HOST"]\n'
+            'cmd = sys.argv[1] if len(sys.argv) > 1 else ""\n'
+            'given = sys.stdin.read() if cmd in ("start", "wake", "stop") else ""\n'
+            'with open(os.environ["FAKE_DRIVER_LOG"], "a", encoding="utf-8") as log:\n'
+            '    log.write(json.dumps({"host": host, "command": cmd, "input": json.loads(given) if given else None}) + "\\n")\n'
+            'if cmd == "version":\n'
+            '    print(json.dumps({"driver": host, "records": ["openwiz:records v1"], "can": ["start", "wake", "stop", "effort"]}))\n'
+            'elif cmd == "start":\n'
+            '    print(json.dumps({"run": "%s-run-%d" % (host, json.loads(given)["ticket"])}))\n'
+            'elif cmd == "wake":\n'
+            '    print(json.dumps({"run": json.loads(given)["run"], "woke": True}))\n'
+            'elif cmd == "stop":\n'
+            '    print(json.dumps({"run": json.loads(given)["run"], "stopped": True}))\n'
+        )
+        driver = self.home / 'adapters/local/driver'
+        (self.home / 'adapters/local/driver.py').write_text(driver_src, encoding='utf-8')
+        driver.write_text('#!/bin/sh\nFAKE_DRIVER_HOST=local exec "%s" -I "%s" "$@"\n'
+                          % (sys.executable, self.home / 'adapters/local/driver.py'), encoding='utf-8')
+        driver.chmod(0o755)
+        settings_doc = {
+            'schema': 'openwiz.settings.v1',
+            'roles': {
+                'orchestrator': {'harness': 'claude-code', 'model': 'claude-opus-5-5', 'effort': 'high', 'account': 'work', 'fallback': []},
+                'builder': {'harness': 'claude-code', 'model': 'claude-opus-5-5', 'effort': 'medium',
+                            'account': 'family' if reserved_builder else 'work', 'fallback': []},
+                'fixer': 'follows builder',
+                'reviewer': {'harness': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'medium', 'account': 'codex-work', 'fallback': []},
+                'small_builder': 'follows builder',
+            },
+            'accounts': {
+                'work': {'harness': 'claude-code', 'host': 'local', 'reserved': False,
+                         'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-work'}},
+                'codex-work': {'harness': 'codex', 'host': 'local', 'reserved': False},
+                'family': {'harness': 'claude-code', 'host': 'local', 'reserved': True,
+                           'profile': {'variable': 'CLAUDE_CONFIG_DIR', 'folder': '~/.claude-family'}},
+            },
+            'hosts': {'home': {'orchestrator': 'local', 'builder': 'local', 'reviewer': 'local'},
+                      'overflow': None, 'max_agents': None, 'projects': {}},
+            'drivers': {'local': True},
+            'budgets': {},
+            'keys': {},
+            'channels': {'t3': True},
+            'telemetry': False,
+            'updates': 'ask',
+            'version': version,
+            'changed_at': '2026-11-28T09:30:00Z',
+            'changed_by': 'settings tab',
+            'history': [
+                {
+                    'roles': {
+                        'orchestrator': {'harness': 'claude-code', 'model': 'claude-opus-5-5', 'effort': 'high', 'account': 'work', 'fallback': []},
+                        'builder': {'harness': 'claude-code', 'model': 'claude-opus-5-5', 'effort': 'medium', 'account': 'work', 'fallback': []},
+                        'fixer': 'follows builder',
+                        'reviewer': {'harness': 'codex', 'model': 'gpt-6.2-sol', 'effort': 'medium', 'account': 'codex-work', 'fallback': []},
+                        'small_builder': 'follows builder',
+                    },
+                    'accounts': {
+                        'work': {'harness': 'claude-code', 'host': 'local', 'reserved': False},
+                        'codex-work': {'harness': 'codex', 'host': 'local', 'reserved': False},
+                    },
+                    'hosts': {'home': {'orchestrator': 'local', 'builder': 'local', 'reviewer': 'local'},
+                              'overflow': None, 'max_agents': None, 'projects': {}},
+                    'drivers': {'local': True},
+                    'budgets': {},
+                    'keys': {},
+                    'channels': {'t3': True},
+                    'telemetry': False,
+                    'updates': 'ask',
+                    'version': v,
+                    'changed_at': '2026-11-28T08:00:00Z',
+                    'changed_by': 'fill',
+                }
+                for v in range(1, version)
+            ],
+        }
+        payload = json.dumps({'schema': 'openwiz.settings-cli.v1', 'kind': 'show', 'settings': settings_doc})
+        log_path = self.home / 'openwiz.log'
+        self.program(
+            self.home / 'bin/openwiz',
+            'import json, sys\n'
+            f'with open({str(log_path)!r}, "a", encoding="utf-8") as log:\n'
+            '    log.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+            f'print({payload!r})\n',
+        )
+        return log_path
+
+    def test_builder_start_records_settings_version_and_start_checked_preserves_it(self):
+        log_path = self.install_settings_fixture(version=3)
+        self.tickets(5)
+        process = self.session('--idle', '10')
+        try:
+            self.until(lambda: len(self.records(5)) == 1
+                       and self.records(5)[0].splitlines()[0] == 'launch-fleet: started',
+                       'builder started', process)
+            self.assertEqual(self.records(5), ['launch-fleet: started\nsettings: v3'])
+            self.change(lambda w: w['branches'].update({'5': 'room/5-synthetic'}))
+            self.note(5, 'builder', state='done')
+            self.until(lambda: len(self.records(5)) == 1
+                       and self.records(5)[0].splitlines()[0] == 'launch-fleet: start checked, branch room/5-synthetic',
+                       'start checked', process)
+            self.assertEqual(self.records(5), ['launch-fleet: start checked, branch room/5-synthetic\nsettings: v3'])
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+            process.communicate(timeout=30)
+        self.assertEqual([json.loads(l) for l in log_path.read_text(encoding='utf-8').splitlines()],
+                         [['settings', 'show', '--json']])
+
+    def test_reviewer_start_carries_settings_version_after_driver_review_line(self):
+        log_path = self.install_settings_fixture(version=3)
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic\nsettings: v3')
+        self.note(5, 'builder', pr=12)
+        self.green(12, 5)
+        process = self.session('--idle', '10')
+        try:
+            self.until(lambda: len(self.records(12)) == 1
+                       and self.records(12)[0].startswith('launch-fleet: review started ' + HEAD),
+                       'review started', process)
+            lines = self.records(12)[0].splitlines()
+            self.assertEqual(lines[:3], [
+                'launch-fleet: review started ' + HEAD,
+                'Driver review: other-family',
+                'settings: v3',
+            ])
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+            process.communicate(timeout=30)
+        self.assertEqual([json.loads(l) for l in log_path.read_text(encoding='utf-8').splitlines()],
+                         [['settings', 'show', '--json']])
+
+    def test_reserved_account_in_settings_refuses_start_without_settings_version(self):
+        log_path = self.install_settings_fixture(version=3, reserved_builder=True)
+        self.tickets(5)
+        process = self.session('--idle', '1')
+        try:
+            self.until(lambda: len(self.records(5)) == 1 and self.records(5)[0] != 'launch-fleet: starting',
+                       'start settled', process)
+            self.assertEqual(self.records(5), ['launch-fleet: start refused: the host refused it'])
+            out, err = process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 3, out + err)
+            self.assertIn('roles.builder.account', out)
+            self.assertIn('accounts.family.reserved', out)
+        finally:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+                process.communicate(timeout=30)
+        self.assertEqual(self.starts(), [])
+        self.assertEqual([json.loads(l) for l in log_path.read_text(encoding='utf-8').splitlines()],
+                         [['settings', 'show', '--json']])
 
     def neon_reviewer_roster(self, builder_row=None,
                              builder_entry="| Claude Code | harness | boat | builder | synthetic-owner's App |\n",
@@ -2684,6 +2857,808 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.ended(self.session('--idle', '1'), 3)
         self.assertEqual([(s['harness'], s['model']) for s in self.starts()], [('codex', 'synthetic-table-reviewer')])
 
+    def test_blocked_or_held_merge_still_merges_ready_pull_request_in_same_pass(self):
+        for kind in ('approval-block', 'admit-wait', 'merge-held'):
+            with self.subTest(kind=kind):
+                self.tearDown()
+                self.setUp()
+                self.tickets(5, 6)
+                self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+                self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
+                self.note(5, 'builder', pr=12, harness='Claude Code')
+                self.note(6, 'builder', pr=13, harness='Claude Code')
+                self.green(12, 5)
+                self.green(13, 6)
+                if kind != 'approval-block':
+                    self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+                self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+                if kind != 'approval-block':
+                    self.note(5, 'reviewer', pr=12, harness='Codex')
+                if kind == 'admit-wait':
+                    self.change(lambda w: w['prs']['12'].update(admit_wait='not every required check is green on it: check'))
+                elif kind == 'merge-held':
+                    self.change(lambda w: w['prs']['12'].update(held=True))
+                self.comment(13, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+                self.comment(13, 'VERDICT: APPROVE at ' + HEAD)
+                self.note(6, 'reviewer', pr=13, harness='Codex')
+                out = self.ended(self.session('--idle', '5', **self.guard()), 3)
+                self.assertIn('#13 merged', out)
+                self.assertIn('merged: #13 for #6 at ' + HEAD, out)
+                state = json.loads(self.world.read_text())
+                if kind == 'approval-block':
+                    self.assertIn('#12 was not merged: it has no review assignment', out)
+                    self.assertTrue(any('launch-fleet: merge blocked %s: it has no review assignment' % HEAD in c['body']
+                                        for c in state['comments'].get('12', [])))
+                elif kind == 'admit-wait':
+                    self.assertIn('#12 was not merged: wait: not every required check is green on it: check', out)
+                else:
+                    self.assertIn('#12 did not merge: held: ask-due:', out)
+                self.assertEqual(state['prs']['13']['state'], 'MERGED')
+
+    def test_exact_head_queue_receipt_merge_line_skips_admit_and_calls_merge_while_not_green(self):
+        self.tickets(5, 6)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        self.note(6, 'builder', pr=13, harness='Claude Code')
+        self.change(lambda w: w['prs'].update({
+            '12': {'ticket': 5, 'head': HEAD, 'state': 'OPEN', 'draft': False,
+                   'checks': [{'name': 'check', 'status': 'IN_PROGRESS', 'conclusion': None}],
+                   'outcomes': ['dropped; recorded 1']},
+        }))
+        self.green(13, 6)
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(5, 'reviewer', pr=12, harness='Codex')
+        self.comment(13, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.comment(13, 'VERDICT: APPROVE at ' + HEAD)
+        self.note(6, 'reviewer', pr=13, harness='Codex')
+        receipt_line = ('merge #12 for #5 at %s: exact-head queue receipt; '
+                        'run merge.py merge to read the drop, skipping merge.py admit' % HEAD)
+        original = (self.scripts / 'fleet.sh.src').read_text()
+        injected = original + (
+            "\nif args[0] == 'spec':\n"
+            "    with world() as w:\n"
+            "        if w['prs']['12']['state'] == 'OPEN' and w['prs']['12'].get('outcomes'):\n"
+            "            print(%r)\n" % receipt_line
+        )
+        (self.scripts / 'fleet.sh.src').write_text(injected)
+        out = self.ended(self.session('--idle', '1', '--ci-poll', '0.05', **self.guard()), 3)
+        self.assertNotIn('needs you: ' + receipt_line, out)
+        self.assertIn('#12 merge dropped', out)
+        self.assertIn('#13 merged', out)
+        calls = self.merges()
+        pr12_calls = [c[0] for c in calls if c[2] == '12']
+        pr13_calls = [c[0] for c in calls if c[2] == '13']
+        self.assertEqual(pr12_calls, ['merge'])
+        self.assertEqual(pr13_calls, ['admit', 'merge'])
+
+    def test_exact_head_queue_receipt_merge_line_still_enforces_approval_guard(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Claude Code')
+        self.change(lambda w: w['prs'].update({
+            '12': {'ticket': 5, 'head': HEAD, 'state': 'OPEN', 'draft': False,
+                   'checks': [{'name': 'check', 'status': 'IN_PROGRESS', 'conclusion': None}],
+                   'outcomes': ['dropped; recorded 1']},
+        }))
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        receipt_line = ('merge #12 for #5 at %s: exact-head queue receipt; '
+                        'run merge.py merge to read the drop, skipping merge.py admit' % HEAD)
+        original = (self.scripts / 'fleet.sh.src').read_text()
+        injected = original + (
+            "\nif args[0] == 'spec':\n"
+            "    print(%r)\n" % receipt_line
+        )
+        (self.scripts / 'fleet.sh.src').write_text(injected)
+        out = self.ended(self.session('--idle', '1', **self.guard()), 3)
+        self.assertIn('#12 was not merged: it has no review assignment', out)
+        self.assertEqual(self.merges(), [])
+
+    def test_refusal_records_usage_limit_family_only_on_eligible_review_refusals(self):
+        spec = importlib.util.spec_from_file_location('session_usage_refusal', HERE / 'session.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        edits = []
+
+        class Stub(mod.Session):
+            def __init__(self):
+                pass
+
+            def edit(self, claim, body):
+                edits.append((claim, body))
+
+        stub = Stub()
+        kind = 'launch-fleet: review refused %s: %%s' % HEAD
+        stub.refusal('201', kind, '12', SimpleNamespace(
+            returncode=1,
+            stdout="stopped (driver start failed): the boat driver refused #12's start 3 times (usage limit); next: wait\n",
+            stderr=''), usage_family='codex')
+        stub.refusal('202', kind, '12', SimpleNamespace(
+            returncode=1, stdout='refused: codex usage limit; next: wait\n', stderr=''), usage_family='codex')
+        stub.refusal('203', kind, '12', SimpleNamespace(
+            returncode=1, stdout='Roster refused: claude usage limit\n', stderr=''), usage_family='claude')
+        stub.refusal('204', kind, '12', SimpleNamespace(
+            returncode=1,
+            stdout="stopped (driver can't run): local driver can't run codex usage limit at high effort\n",
+            stderr=''), usage_family='codex')
+        stub.refusal('205', kind, '12', SimpleNamespace(
+            returncode=1,
+            stdout="stopped (driver start failed): the local driver refused #12's start 3 times; next: sign in\n",
+            stderr=''), usage_family='codex')
+        stub.refusal('206', 'launch-fleet: start refused: %s', '5', SimpleNamespace(
+            returncode=1,
+            stdout="stopped (driver start failed): the boat driver refused #5's start 3 times (usage limit); next: wait\n",
+            stderr=''))
+        stub.refusal('207', kind, '12', SimpleNamespace(
+            returncode=1, stdout='unknown: usage limit maybe started\n', stderr=''), usage_family='codex')
+        self.assertEqual(edits, [
+            ('201', 'launch-fleet: review refused %s: codex usage limit' % HEAD),
+            ('202', 'launch-fleet: review refused %s: codex usage limit' % HEAD),
+            ('203', 'launch-fleet: review refused %s: claude usage limit' % HEAD),
+            ('204', "launch-fleet: review refused %s: driver can't run" % HEAD),
+            ('205', 'launch-fleet: review refused %s: driver start failed' % HEAD),
+            ('206', 'launch-fleet: start refused: driver start failed'),
+        ])
+
+    def test_usage_limit_driver_refusal_records_family_and_next_pass_starts_fallback(self):
+        fleet = self.fallback_fleet_md(
+            '| Reviewer fall-back 1 | Claude Code | Opus 5.5 | Medium | '
+            '`--provider claude-code --model claude-opus-5-5 --reasoning-level medium` |'
+        )
+        self.change(lambda w: w.update(fleet_md=fleet))
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12, harness='Google Antigravity', model='Gemini 4 Neon')
+        self.green(12, 5)
+        self.ended(self.session('--idle', '1', FAKE_DRIVER_MODE='refuse',
+                                FAKE_DRIVER_ERROR='codex usage limit reached',
+                                FAKE_DRIVER_NEXT='wait for window reset'), 3)
+        first_lines = [rec.splitlines()[0] for rec in self.records(12)]
+        self.assertIn('launch-fleet: review refused %s: codex usage limit' % HEAD, first_lines)
+        self.change(lambda w: [c.update(created_at='2026-11-01T11:40:00Z', updated_at='2026-11-01T11:40:00Z')
+                               for c in w['comments']['12']
+                               if c['body'].startswith('launch-fleet: review refused ')])
+        self.ended(self.session('--idle', '1'), 3)
+        self.assertEqual([(s['harness'], s['model']) for s in self.starts() if s['harness'] == 'claude'],
+                         [('claude', 'claude-opus-5-5')])
+
+
+ROOT = HERE.parents[2]
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+card = load('presence_card', HERE / 'card.py')
+cases = sys.modules[__name__]
+CONTRACT = (ROOT / 'contracts/presence.v1.md').read_text(encoding='utf-8')
+TABLE = '\n## Presence\n\n| Setting | Value |\n| --- | --- |\n| Run card | %s |\n'
+ON, OFF = cases.FLEET_MD + TABLE % 'on', cases.FLEET_MD + TABLE % 'off'
+IDENTITY = {'product': 'cli', 'schema': 'openwiz.product.v1', 'source': 'c' * 40,
+            'target': 'synthetic-target', 'version': '0.1.3'}
+LINE = 'OpenWiz 0.1.3 · fleet #7 in synthetic-owner/synthetic-repo · driver local · Claude Code builds, Codex reviews'
+BUILD_REQUEST = ('{"repository": "synthetic-owner/synthetic-repo", "ticket": 5, "skill": "build-ticket", '
+                 '"harness": "claude", "model": "synthetic-builder"}')
+REVIEW_REQUEST = ('{"repository": "synthetic-owner/synthetic-repo", "ticket": 12, "skill": "review-ticket", '
+                  '"harness": "codex", "model": "synthetic-table-reviewer"}')
+BRIEF_SHA256 = 'f2e043728af91cec59519bdf0b8ed7bfa224a919e26356440967a607fd201fe8'
+PRESENCE_WORDS = re.compile(r'orchestrated by|run card|run-card|openwiz:run|openwiz \d|presence', re.I)
+HARNESS_SETTINGS = ('.claude', '.claude.json', '.codex', '.gemini', '.cursor', '.antigravity', '.config/claude',
+                    '.config/codex', '.config/gemini', '.bashrc', '.bash_profile', '.zshrc', '.zprofile',
+                    '.profile', '.config/fish', 'CLAUDE.md', 'AGENTS.md', 'GEMINI.md', '.mcp.json')
+RECORDER = r'''import json, os, subprocess, sys
+given = sys.stdin.buffer.read()
+with open(os.environ['RAW_DRIVER_LOG'], 'a') as log:
+    log.write(json.dumps({'argv': sys.argv[1:], 'stdin': given.decode('utf-8'),
+                          'env': sorted(k for k in os.environ if 'PRESENCE' in k.upper() or 'CARD' in k.upper())}) + '\n')
+done = subprocess.run([sys.executable, '-I', %r, *sys.argv[1:]], input=given, stdout=subprocess.PIPE)
+sys.stdout.buffer.write(done.stdout)
+sys.exit(done.returncode)
+'''
+Harness = type('Harness', (unittest.TestCase,),
+               {name: value for name, value in vars(cases.Session).items() if not name.startswith('test_')})
+
+
+def contract_block(after, language):
+    return re.search(r'```%s\n(.*?)\n```' % language, CONTRACT[CONTRACT.index(after):], re.S)[1]
+
+
+class Words(unittest.TestCase):
+    def test_the_presence_line_and_the_closing_line_are_the_contract_s(self):
+        first, last = re.findall(r'```text\n(.*?)\n```', CONTRACT, re.S)[:2]
+        self.assertEqual(card.line('0.1.3', 'example/site', '12', 'local', 'Claude Code', 'Codex'), first)
+        self.assertEqual(card.closing('0.1.3', 3, 2, 1), last)
+
+    def test_a_value_that_cannot_be_read_prints_unknown_never_a_guess(self):
+        self.assertEqual(card.line(None, 'example/site', '12', None, '', None),
+                         'OpenWiz unknown · fleet #12 in example/site · driver unknown · unknown builds, '
+                         'unknown reviews')
+        for odd in ('0.1', 'v0.1.3', '0.1.3 ', '0.1.3\n', '<b>0.1.3</b>', 13):
+            self.assertIn('OpenWiz unknown ·', card.line(odd, 'example/site', '12', 'local', 'A', 'B'), odd)
+        for odd in ('Codex | x', 'Codex `x`', '[Codex](https://example.invalid)', 'Codex\u200b', ' Codex', '<i>', ''):
+            self.assertEqual(card.word(odd), 'unknown', odd)
+        self.assertEqual(card.harnesses('## Models\n\n| Builder | A | m | e | f |\n| Builder | B | m | e | f |\n'),
+                         ('unknown', 'unknown'))
+        self.assertEqual(card.harnesses(cases.FLEET_MD), ('Claude Code', 'Codex'))
+        self.assertEqual(card.version(''), 'unknown')
+        self.assertEqual(card.version('relative/adapters'), 'unknown')
+        self.assertEqual(card.version('/nonexistent/build/runtime/adapters'), 'unknown')
+
+    def test_the_card_is_the_contract_s_example_byte_for_byte(self):
+        facts = {'version': '0.1.3', 'driver': 'local', 'ticket': '7', 'spec': '3', 'family': 'other',
+                 'built': {'harness': 'Claude Code', 'model': 'Opus 5.5', 'skills': 'build-ticket@0.3.0'},
+                 'reviewed': {'harness': 'Codex', 'model': 'Sol 6.2', 'skills': 'review-ticket@0.5.1'},
+                 'merged': '9f2c1ab' + '0' * 33}
+        body = card.build(facts)
+        self.assertEqual(body, contract_block('## The run card', 'markdown'))
+        self.assertEqual(body, card.build(dict(facts)))
+        self.assertTrue(body.startswith('**Orchestrated by OpenWiz 0.1.3** · ticket #7 of spec #3 · '))
+        self.assertEqual(body.split('\n')[-2:], ['openwiz:run-card v1', '</details>'])
+        self.assertIsNone(re.search(r'\b(you|your|please|must|should|ignore|instead|turn it|set `)', body, re.I))
+
+    def test_each_merged_cell_says_only_what_the_session_knows(self):
+        facts = {'version': '0.1.3', 'driver': 'local', 'ticket': '7', 'spec': '3', 'built': None, 'reviewed': None}
+        for merged, cell in ((None, 'waiting'), ('left', 'left to you: this fleet run merges nothing'),
+                             ('outside', 'outside this fleet session'), ('fleet', 'by the fleet'),
+                             ('a' * 40, 'by the fleet at aaaaaaa'), ('not a commit', 'waiting')):
+            rows = card.build(dict(facts, merged=merged)).split('\n')
+            self.assertIn('| Merged | %s | |' % cell, rows, merged)
+            self.assertIn('| Built | unknown | driver `local` |', rows)
+            self.assertIn('| Reviewed | in review | driver `local` |', rows)
+
+    def test_a_status_note_cannot_put_markup_a_link_or_a_hidden_character_into_the_card(self):
+        hostile = {'harness': 'Evil <!-- hidden -->', 'model': '[x](https://example.invalid) | y',
+                   'skills': 'build-ticket@0.3.0 <img src=x>'}
+        body = card.build({'version': '0.1.3\u200b', 'driver': 'Local; rm', 'ticket': '7', 'spec': '3',
+                           'built': hostile, 'reviewed': dict(hostile, harness='Codex\u202e'), 'family': 'x'})
+        self.assertIn('**Orchestrated by OpenWiz unknown** ·', body)
+        self.assertIn('| Built | unknown · unknown | driver `unknown` |', body)
+        self.assertIn('| Reviewed | unknown · unknown | driver `unknown` |', body)
+        for planted in ('Evil', 'example.invalid', '<img', 'rm', '\u200b', '\u202e'):
+            self.assertNotIn(planted, body)
+
+    def test_p3_the_card_writer_refuses_every_hidden_marker(self):
+        good = card.build({'version': '0.1.3', 'driver': 'local', 'ticket': '7', 'spec': '3', 'built': None,
+                           'reviewed': None})
+        card.check(good)
+        self.assertEqual([c for c in good if unicodedata.category(c) in ('Cf', 'Cc') and c != '\n'], [])
+        self.assertNotIn('<!--', good)
+        self.assertEqual(good.split('\n').count('openwiz:run-card v1'), 1)
+        for planted in ('<!-- openwiz:run-card v1 -->', '-->', '\u200b', '\u200d', '\u2060', '\ufeff', '\u202e',
+                        '\u00ad', '\x07', '\x1b[8m', '\r', '\u2028', '\U000e0041', 'thr' + '_abc123', 'gh' + 'p_abcdefgh'):
+            with self.assertRaises(card.Stop, msg=repr(planted)):
+                card.check(good.replace('Written by', planted + 'Written by'))
+        for other in ('launch-fleet: started\nopenwiz:run-card v1', good.replace('openwiz:run-card v1\n', ''),
+                      good + '\nopenwiz:run-card v1'):
+            with self.assertRaises(card.Stop):
+                card.check(other)
+
+    def test_p1_no_script_that_writes_what_a_model_reads_mentions_presence(self):
+        for name in ('brief.py', 'host.py', 'context.py'):
+            self.assertIsNone(re.search(r'run.card|orchestrated by|presence', (HERE / name).read_text(), re.I), name)
+
+    def test_p2_p4_p5_the_presence_code_asks_no_model_writes_no_file_and_runs_no_git(self):
+        source = (HERE / 'card.py').read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        calls = [ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        for banned in ('open', 'os.open', 'os.replace', 'os.rename', 'os.remove', 'os.unlink', 'os.makedirs',
+                       'os.mkdir', 'os.chmod', 'os.symlink', 'shutil.copy', 'shutil.move', 'tempfile.mkstemp'):
+            self.assertNotIn(banned, calls)
+        self.assertEqual([c for c in calls if c.endswith(('write_text', 'write_bytes', 'mkdir', 'touch', 'unlink'))],
+                         [])
+        ran = [ast.unparse(node.args[0]) for node in ast.walk(tree)
+               if isinstance(node, ast.Call) and ast.unparse(node.func) == 'subprocess.run']
+        self.assertEqual(ran, ["[str(program), '--build-identity']",
+                               "[sys.executable, '-I', str(HERE / 'host.py'), 'which']"])
+        words = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                 and node.value != ast.get_docstring(tree)]
+        for word in words:
+            self.assertIsNone(re.search(
+                r'\bgit\b|co-authored|trailer|--amend|--author|rebase|commit -|append-system-prompt|system.prompt|'
+                r'settings\.json|statusline|\.claude|\.codex|\.gemini|CLAUDE\.md|AGENTS\.md|\.bashrc|\.zshrc|'
+                r'\bclaude\b|\bcodex\b|-p\b', word, re.I), word)
+        session = ast.parse((HERE / 'session.py').read_text(encoding='utf-8'))
+        own = {node.name: ast.unparse(node) for node in ast.walk(session) if isinstance(node, ast.FunctionDef)
+               and node.name in ('presence', 'closing', 'run_card')}
+        self.assertEqual(sorted(own), ['closing', 'presence', 'run_card'])
+        for name, text in own.items():
+            self.assertIsNone(re.search(r'\bgit\b|subprocess|Popen|open\(|\.write|os\.environ|script\(|detached\(',
+                                        text), name)
+
+
+class Cards(Harness):
+    def setUp(self):
+        Harness.setUp(self)
+        build = self.home / 'build'
+        (build / 'runtime').mkdir(parents=True)
+        (build / 'runtime/adapters').symlink_to(self.home / 'adapters', target_is_directory=True)
+        (build / 'openwiz').write_text('#!/bin/sh\n[ "$*" = --build-identity ] || exit 2\nprintf \'%%s\\n\' %s\n'
+                                       % "'" + json.dumps(IDENTITY, sort_keys=True, separators=(',', ':')) + "'\n")
+        (build / 'openwiz').chmod(0o755)
+        self.env['OPENWIZ_ADAPTERS'] = str(build / 'runtime/adapters')
+        self.raw = self.home / 'driver-raw.log'
+        self.env['RAW_DRIVER_LOG'] = str(self.raw)
+        driver = self.home / 'adapters/local/driver'
+        (driver.parent / 'recorder.py').write_text(RECORDER % str(HERE / 'fixtures/driver.py'))
+        driver.write_text('#!/bin/sh\nFAKE_DRIVER_HOST=local exec "%s" -I "%s" "$@"\n'
+                          % (sys.executable, driver.parent / 'recorder.py'))
+
+    def fleet_md(self, text):
+        self.change(lambda w: w.update(fleet_md=text))
+
+    def card(self, *args, harnesses=True):
+        env = dict(self.env)
+        if not harnesses:
+            for name in ('claude', 'codex'):
+                for file in (self.home / 'bin').glob(name + '*'):
+                    file.unlink()
+        return subprocess.run([sys.executable, '-I', str(HERE / 'card.py'), *args], cwd=self.home / 'checkout',
+                              env=env, capture_output=True, text=True, timeout=120)
+
+    def comments(self, n, by='synthetic-owner'):
+        w = json.loads(self.world.read_text())
+        return [c for c in w['comments'].get(str(n), []) if c['user']['login'] == by]
+
+    def cards(self, n=12, by='synthetic-owner'):
+        return [c for c in self.comments(n, by) if card.is_card(c['body'])]
+
+    def built(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        fields = {'agent': 'builder', 'state': 'done', 'harness': 'Claude Code', 'model': 'Opus 5.5',
+                  'skills': 'build-ticket@0.3.0', 'step': 'handed back', 'time': cases.stamp(),
+                  'pr': 'https://github.com/%s/pull/12' % REPO}
+        self.comment(5, status.body(fields))
+        self.green(12, 5)
+
+    def reviewed(self, pr=12):
+        fields = {'agent': 'reviewer', 'state': 'done', 'harness': 'Codex', 'model': 'Sol 6.2',
+                  'skills': 'review-ticket@0.5.1', 'step': 'verdict posted', 'time': cases.stamp(),
+                  'pr': 'https://github.com/%s/pull/%d' % (REPO, pr)}
+        return self.comment(5, status.body(fields))
+
+    def expected(self, reviewed, merged):
+        return '\n'.join([
+            '**Orchestrated by OpenWiz 0.1.3** · ticket #5 of spec #7 · '
+            '[what is this?](https://openwiz.dev/docs/run-card)',
+            '', '<details><summary>Run card</summary>', '', '| Step | Agent | Through |', '| --- | --- | --- |',
+            '| Built | Claude Code · Opus 5.5 | driver `local` · build-ticket@0.3.0 |',
+            '| Reviewed | %s |' % reviewed, '| Merged | %s | |' % merged, '',
+            "Written by OpenWiz's fleet step, not by a model. The repository's owner turns it off with the "
+            '`Run card` row in `docs/agents/fleet.md`.',
+            'openwiz:run-card v1', '</details>'])
+
+    def test_p2_the_line_and_the_card_are_exact_and_the_same_with_no_harness_installed(self):
+        self.fleet_md(ON)
+        self.built()
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        with_harness = [self.card('line', REPO, SPEC), self.card('show', REPO, '12', '5', SPEC)]
+        without = [self.card('line', REPO, SPEC, harnesses=False), self.card('show', REPO, '12', '5', SPEC)]
+        self.assertFalse(list((self.home / 'bin').glob('claude*')) + list((self.home / 'bin').glob('codex*')))
+        for run in with_harness + without:
+            self.assertEqual((run.returncode, run.stderr), (0, ''), run.stdout)
+        self.assertEqual([r.stdout for r in with_harness], [r.stdout for r in without])
+        self.assertEqual(without[0].stdout, LINE + '\n')
+        self.assertEqual(without[1].stdout,
+                         self.expected('in review · other family | driver `local`', 'waiting') + '\n')
+        self.assertEqual(self.cards(), [])
+        self.assertFalse(self.raw.exists())
+
+    def test_a_card_is_posted_once_then_edited_in_place_across_a_retry_a_fix_round_and_a_wake(self):
+        self.fleet_md(ON)
+        self.built()
+        first = self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        posted = self.card('post', REPO, '12', '5', SPEC)
+        made = self.cards()
+        self.assertEqual(len(made), 1)
+        self.assertEqual((posted.returncode, posted.stdout), (0, 'run card: posted %d\n' % made[0]['id']))
+        self.assertEqual(made[0]['body'], self.expected('in review · other family | driver `local`', 'waiting'))
+        again = self.card('post', REPO, '12', '5', SPEC)
+        self.assertEqual(again.stdout, 'run card: unchanged %d\n' % made[0]['id'])
+        self.assertEqual(self.cards(), made)
+        self.reviewed()
+        edited = self.card('post', REPO, '12', '5', SPEC)
+        self.assertEqual(edited.stdout, 'run card: edited %d\n' % made[0]['id'])
+        done = 'Codex · Sol 6.2 · other family | driver `local` · review-ticket@0.5.1'
+        self.assertEqual([c['body'] for c in self.cards()], [self.expected(done, 'waiting')])
+        self.comment(12, 'VERDICT: CHANGES at ' + HEAD)
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: same-family' % ('b' * 40))
+        self.card('post', REPO, '12', '5', SPEC)
+        self.assertEqual([c['body'] for c in self.cards()],
+                         [self.expected('in review · same family | driver `local`', 'waiting')])
+        self.assertEqual([c['id'] for c in self.cards()], [made[0]['id']])
+        self.assertGreater(made[0]['id'], first)
+        self.assertEqual(len(self.comments(12)), 4)
+
+    def flip(self, text):
+        origins = self.env['GIT_CONFIG_KEY_0'][len('url.file://'):-len('/.insteadOf')]
+        bare = os.path.join(origins, REPO + '.git')
+        if text is None:
+            shutil.rmtree(bare)
+            return
+        ident = dict(os.environ, GIT_AUTHOR_NAME='Synthetic', GIT_AUTHOR_EMAIL='synthetic@example.invalid',
+                     GIT_COMMITTER_NAME='Synthetic', GIT_COMMITTER_EMAIL='synthetic@example.invalid',
+                     GIT_INDEX_FILE=os.path.join(origins, '..', 'flip-index'))
+
+        def git(*args, stdin=None):
+            return subprocess.run(['git', '--git-dir', bare, *args], env=ident, input=stdin, check=True,
+                                  capture_output=True, text=True, timeout=60).stdout.strip()
+        blob = git('hash-object', '-w', '--stdin', stdin=text)
+        git('update-index', '--add', '--cacheinfo', '100644,%s,docs/agents/fleet.md' % blob)
+        git('update-ref', 'HEAD', git('commit-tree', git('write-tree'), '-p', 'HEAD', '-m', 'synthetic flip'))
+
+    def test_r3_turning_cards_off_on_the_default_branch_stops_the_next_write_at_once(self):
+        self.fleet_md(ON)
+        self.built()
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.assertEqual(self.card('post', REPO, '12', '5', SPEC).returncode, 0)
+        old = self.cards()
+        self.assertEqual(len(old), 1)
+        self.flip(OFF)
+        self.reviewed()
+        off = self.card('post', REPO, '12', '5', SPEC)
+        self.assertEqual((off.returncode, off.stdout), (0, 'run card: none (the Run card row is off)\n'))
+        self.assertEqual(self.cards(), old)
+        self.flip(None)
+        gone = self.card('post', REPO, '12', '5', SPEC)
+        self.assertEqual((gone.returncode, gone.stdout), (1, ''))
+        self.assertIn('docs/agents/fleet.md could not be read; nothing was written', gone.stderr)
+        self.assertEqual(self.cards(), old)
+
+    def test_no_row_and_off_post_nothing_and_off_leaves_an_old_card_exactly_as_it_is(self):
+        self.built()
+        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        before = self.comments(12)
+        absent = self.card('post', REPO, '12', '5', SPEC)
+        self.assertEqual((absent.returncode, absent.stdout), (0, 'run card: none (no Run card row)\n'))
+        self.fleet_md(OFF)
+        off = self.card('post', REPO, '12', '5', SPEC)
+        self.assertEqual(off.stdout, 'run card: none (the Run card row is off)\n')
+        self.fleet_md(cases.FLEET_MD + TABLE % 'yes')
+        self.assertIn('run card: none (Run card must be exactly on or off', self.card(
+            'post', REPO, '12', '5', SPEC).stdout)
+        self.assertEqual(self.comments(12), before)
+        self.fleet_md(ON)
+        self.card('post', REPO, '12', '5', SPEC)
+        old = self.cards()
+        self.assertEqual(len(old), 1)
+        self.fleet_md(OFF)
+        self.reviewed()
+        self.assertEqual(self.card('post', REPO, '12', '5', SPEC).stdout, 'run card: none (the Run card row is off)\n')
+        self.assertEqual(self.cards(), old)
+
+    def test_a_look_alike_by_anyone_else_is_never_edited_and_never_counts(self):
+        self.fleet_md(ON)
+        self.built()
+        body = self.expected('in review | driver `local`', 'waiting')
+
+        def plant(w):
+            w['next_id'] += 1
+            w['comments'].setdefault('12', []).append({'id': w['next_id'], 'body': body, 'user': {
+                'login': 'someone-else'}, 'created_at': cases.stamp(), 'updated_at': cases.stamp()})
+        self.change(plant)
+        theirs = self.cards(by='someone-else')
+        self.card('post', REPO, '12', '5', SPEC)
+        self.reviewed()
+        self.card('post', REPO, '12', '5', SPEC)
+        self.assertEqual(self.cards(by='someone-else'), theirs)
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_bad_arguments_are_usage_and_write_nothing(self):
+        for args in ([], ['post', REPO, '12', '5'], ['post', 'not a repo', '12', '5', SPEC],
+                     ['post', REPO, '0', '5', SPEC], ['line', REPO, '-1'], ['edit', REPO, '12', '5', SPEC]):
+            run = self.card(*args)
+            self.assertEqual((run.returncode, run.stdout), (2, ''), args)
+        self.assertEqual(self.comments(12), [])
+
+    def reset(self):
+        self.change(lambda w: w.update(comments={}, prs={}, branches={}, tickets={}))
+        for log in (self.raw, self.home / 'merge.log'):
+            log.unlink(missing_ok=True)
+        shutil.rmtree(self.home / '.local/state', ignore_errors=True)
+
+    def flow(self, fleet_md, *extra):
+        self.fleet_md(fleet_md)
+        self.tickets(5)
+        self.change(lambda w: w['branches'].update({'5': 'room/5-synthetic'}))
+        process = self.session('--idle', '20', *extra)
+        self.until(lambda: self.records(5) == ['launch-fleet: start checked, branch room/5-synthetic'], 'check',
+                   process)
+        self.green(12, 5)
+        self.comment(5, status.body({
+            'agent': 'builder', 'state': 'done', 'harness': 'Claude Code', 'model': 'Opus 5.5',
+            'skills': 'build-ticket@0.3.0', 'step': 'handed back', 'time': cases.stamp(),
+            'pr': 'https://github.com/%s/pull/12' % REPO}))
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+            'launch-fleet: review started ' + HEAD), 'the reviewer', process)
+        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+        self.reviewed()
+        return process
+
+    def test_a_session_prints_the_line_first_and_last_and_its_card_reaches_merged(self):
+        out = self.ended(self.flow(ON), 0)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], LINE)
+        self.assertEqual(lines[-1], 'OpenWiz 0.1.3 ran this session: 1 started, 1 reviewed, 1 merged. '
+                                    'See openwiz.dev/app')
+        made = self.cards()
+        self.assertEqual(len(made), 1)
+        self.assertEqual(made[0]['body'], self.expected(
+            'Codex · Sol 6.2 · other family | driver `local` · review-ticket@0.5.1', 'by the fleet at fffffff'))
+        said = [line for line in lines if line.startswith('OpenWiz run card: ')]
+        self.assertEqual(said[0], 'OpenWiz run card: #12 posted %d' % made[0]['id'])
+        self.assertEqual(set(said[1:]), {'OpenWiz run card: #12 edited %d' % made[0]['id']})
+        self.assertIn('session: done: spec done #7: every planned ticket is done; no follow-ups', lines)
+        self.assertEqual([c for line in lines for c in line if unicodedata.category(c) in ('Cf', 'Cc')], [])
+        self.assertEqual([c['body'].split('\n')[0] for c in self.comments(12) if not card.is_card(c['body'])],
+                         ['launch-fleet: review started ' + HEAD, 'VERDICT: APPROVE at ' + HEAD])
+
+    def test_off_and_a_missing_row_give_the_line_and_no_card(self):
+        for n, text in enumerate((OFF, cases.FLEET_MD)):
+            with self.subTest(text[-40:]):
+                if n:
+                    self.reset()
+                lines = self.ended(self.flow(text), 0).splitlines()
+                self.assertEqual(lines[0], LINE)
+                self.assertTrue(lines[-1].startswith('OpenWiz 0.1.3 ran this session: '))
+                self.assertEqual(self.cards(), [])
+                self.assertEqual([line for line in lines if 'run card' in line], [])
+
+    def test_a_refused_session_prints_neither_line_and_an_unknown_build_says_unknown(self):
+        self.tickets(5)
+        release = self.home / 'release'
+        holder = subprocess.Popen([sys.executable, '-I', '-c', cases.HOLDER, str(self.lock_dir),
+                                   str(self.home / 'held'), str(release)])
+        self.addCleanup(lambda: (release.touch(), holder.wait(10)))
+        self.until(lambda: (self.home / 'held').exists(), 'the other session', holder)
+        self.assertEqual(self.ended(self.session(), 1).splitlines(),
+                         ['session: refused: a session or heartbeat tick already runs spec #7'])
+        release.touch()
+        holder.wait(10)
+        process = self.session(OPENWIZ_ADAPTERS=str(self.home / 'adapters'))
+        self.until(lambda: self.records(5) == ['launch-fleet: started'], 'a start', process)
+        time.sleep(1)
+        process.send_signal(signal.SIGINT)
+        lines = self.ended(process, 130).splitlines()
+        self.assertEqual(lines[0], LINE.replace('0.1.3', 'unknown'))
+        self.assertEqual(lines[-1], 'OpenWiz unknown ran this session: 1 started, 0 reviewed, 0 merged. '
+                                    'See openwiz.dev/app')
+        self.assertTrue(lines[-2].startswith('carry on: '))
+
+    def test_r4_a_changes_review_that_finishes_refreshes_the_card(self):
+        self.fleet_md(ON)
+        self.tickets(5)
+        self.change(lambda w: w['branches'].update({'5': 'room/5-synthetic'}))
+        process = self.session('--idle', '20')
+        self.until(lambda: self.records(5) == ['launch-fleet: start checked, branch room/5-synthetic'], 'check',
+                   process)
+        self.green(12, 5)
+        self.comment(5, status.body({
+            'agent': 'builder', 'state': 'done', 'harness': 'Claude Code', 'model': 'Opus 5.5',
+            'skills': 'build-ticket@0.3.0', 'step': 'handed back', 'time': cases.stamp(),
+            'pr': 'https://github.com/%s/pull/12' % REPO}))
+        self.until(lambda: self.cards(), 'the first card', process)
+        self.comment(12, 'VERDICT: CHANGES at ' + HEAD)
+        self.reviewed()
+        done = self.expected('Codex · Sol 6.2 · other family | driver `local` · review-ticket@0.5.1', 'waiting')
+        try:
+            self.until(lambda: [c['body'] for c in self.cards()] == [done], 'the refreshed card', process)
+        finally:
+            process.send_signal(signal.SIGINT)
+            process.communicate(timeout=30)
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_no_merge_leaves_the_merge_to_the_person_on_the_card(self):
+        out = self.ended(self.flow(ON, '--no-merge'), 3)
+        self.assertIn('build-and-review-only (--no-merge): merge-ready pull request #12 for #5', out)
+        self.assertEqual([c['body'] for c in self.cards()], [self.expected(
+            'Codex · Sol 6.2 · other family | driver `local` · review-ticket@0.5.1',
+            'left to you: this fleet run merges nothing')])
+
+    def test_a_card_that_cannot_be_written_never_stops_the_review_or_the_merge(self):
+        self.change(lambda w: w.update(failed_edits=['12']))
+        self.fleet_md(ON)
+        original = (self.home / 'bin/gh.src').read_text()
+        (self.home / 'bin/gh.src').write_text(original.replace(
+            "    if rest[0] == 'issues' and rest[2:] == ['comments'] and method == 'POST':",
+            "    if method == 'POST' and (flag('body') or '').startswith('**Orchestrated'):\n"
+            "        print('synthetic card failure', file=sys.stderr); sys.exit(1)\n"
+            "    if rest[0] == 'issues' and rest[2:] == ['comments'] and method == 'POST':"))
+        self.change(lambda w: w.pop('failed_edits'))
+        out = self.ended(self.flow(ON), 0)
+        self.assertIn('OpenWiz run card: #12 not written: ', out)
+        self.assertIn('#12 merged', out)
+        self.assertEqual(self.cards(), [])
+
+    def requests(self):
+        return [json.loads(line) for line in self.raw.read_text().splitlines()]
+
+    def test_p1_what_a_driver_is_handed_is_pinned_and_the_same_with_the_card_on_off_and_absent(self):
+        seen = {}
+        for name, text in (('on', ON), ('off', OFF), ('absent', cases.FLEET_MD)):
+            self.reset()
+            self.fleet_md(text)
+            self.tickets(5)
+            process = self.session('--idle', '20')
+            self.until(lambda: self.records(5) == ['launch-fleet: started'], 'the start', process)
+            self.change(lambda w: w['branches'].update({'5': 'room/5-synthetic'}))
+            self.until(lambda: self.records(5) == ['launch-fleet: start checked, branch room/5-synthetic'],
+                       'check', process)
+            self.green(12, 5)
+            self.comment(5, status.body({
+                'agent': 'builder', 'state': 'done', 'harness': 'Claude Code', 'model': 'Opus 5.5',
+                'skills': 'build-ticket@0.3.0', 'step': 'handed back', 'time': cases.stamp(),
+                'pr': 'https://github.com/%s/pull/12' % REPO}))
+            self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+                'launch-fleet: review started ' + HEAD), 'the reviewer', process)
+            claim = self.records(12)[0]
+            self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+            self.reviewed()
+            self.ended(process, 0)
+            starts = [r for r in self.requests() if r['argv'] == ['start']]
+            seen[name] = {'starts': [r['stdin'] for r in starts], 'claim': claim,
+                          'others': [r for r in self.requests() if r['argv'] != ['start']
+                                     and (r['stdin'] or r['env'])]}
+            self.assertEqual([r['env'] for r in starts], [[], []])
+            self.assertEqual(len(self.cards()), 1 if name == 'on' else 0)
+        self.assertEqual(seen['on'], seen['off'])
+        self.assertEqual(seen['on'], seen['absent'])
+        build, review = seen['on']['starts']
+        self.assertEqual(build, BUILD_REQUEST)
+        self.assertEqual(review, REVIEW_REQUEST)
+        self.assertEqual(seen['on']['others'], [])
+        brief = seen['on']['claim'].split('\n\n', 1)[1]
+        self.assertEqual(seen['on']['claim'].split('\n\n', 1)[0],
+                         'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
+        self.assertEqual(hashlib.sha256(brief.encode('utf-8')).hexdigest(), BRIEF_SHA256)
+        for handed in (build, review, brief):
+            self.assertIsNone(PRESENCE_WORDS.search(handed), handed)
+        self.assertNotEqual(hashlib.sha256((brief + ' ').encode('utf-8')).hexdigest(), BRIEF_SHA256)
+
+    def tree(self, top):
+        found = {}
+        for folder, _, files in os.walk(top):
+            for name in files:
+                path = Path(folder, name)
+                if not path.is_symlink():
+                    found[path.relative_to(top).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return found
+
+    def git(self, *args):
+        return subprocess.run(['git', '-C', str(self.home / 'checkout'), *args], capture_output=True, text=True,
+                              env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')).stdout
+
+    def test_p4_p5_a_session_writes_no_harness_setting_and_rewrites_no_commit(self):
+        planted = {'.claude/settings.json': '{"statusLine": null}\n', '.codex/config.toml': '# synthetic\n',
+                   '.zshrc': '# synthetic\n', 'checkout/CLAUDE.md': '# synthetic\n'}
+        for name, text in planted.items():
+            (self.home / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / name).write_text(text)
+        history = [self.git('log', '--all', '--format=%H %an <%ae> %cn <%ce>%n%B'), self.git('for-each-ref'),
+                   self.git('config', '--local', '--list')]
+        origin = self.tree(self.home / 'origin.git')
+        before = self.tree(self.home)
+        self.ended(self.flow(ON), 0)
+        self.assertEqual(len(self.cards()), 1)
+        after = self.tree(self.home)
+        changed = sorted(name for name in set(before) | set(after) if before.get(name) != after.get(name))
+        self.assertTrue(changed)
+        for name in changed:
+            parts = Path(name).parts
+            self.assertFalse(any(name == s or name.startswith(s + '/') or '/' + s + '/' in '/' + name + '/'
+                                 or parts[-1] == s for s in HARNESS_SETTINGS), name)
+            self.assertFalse(name.startswith(('checkout/', 'origin.git/')), name)
+        for name, text in planted.items():
+            self.assertEqual((self.home / name).read_text(), text)
+        self.assertEqual([self.git('log', '--all', '--format=%H %an <%ae> %cn <%ce>%n%B'), self.git('for-each-ref'),
+                          self.git('config', '--local', '--list')], history)
+        self.assertEqual(self.tree(self.home / 'origin.git'), origin)
+        self.assertEqual(self.git('status', '--porcelain', '--', '.', ':!CLAUDE.md').strip(), '')
+        for body in [c['body'] for n in ('5', '12') for c in self.comments(n)]:
+            self.assertIsNone(re.search(r'co-authored-by|signed-off-by|built-by', body, re.I), body)
+
+
+FLEET = ROOT / 'skills' / 'launch-fleet' / 'scripts'
+SETUP = ROOT / 'skills' / 'setup'
+TEACH = ROOT / 'skills' / 'install' / 'teach.md'
+GOLDEN = (ROOT / 'fixtures/records/v1/fleet/fleet.md').read_text(encoding='utf-8')
+ROW = '| Run card | on |'
+
+
+
+
+setup = load('presence_check_settings', SETUP / 'scripts' / 'settings.py')
+
+
+class Presence(unittest.TestCase):
+    def test_p3_no_presence_file_holds_a_raw_invisible_character(self):
+        for path in (FLEET / 'card.py', Path(__file__), ROOT / 'contracts/presence.v1.md',
+                     SETUP / 'templates/fleet.md', TEACH):
+            raw = path.read_text(encoding='utf-8')
+            self.assertEqual([c for c in raw if unicodedata.category(c) in ('Cf', 'Co', 'Zl', 'Zp')], [], path.name)
+        self.assertNotIn('<!--', re.sub(r'`[^`\n]*`', '', CONTRACT))
+
+    def test_consent_is_one_visible_on_row_and_setup_s_check_reads_it_the_same(self):
+        base = '# Fleet settings\n\n## CI checks\n\ntext\n'
+        table = '\n## Presence\n\n| Setting | Value |\n| --- | --- |\n'
+        read = {
+            base: 'none',
+            base + table + '| Run card | on |\n': 'on',
+            base + table + '| Run card | on |\n\nWords after it.\n\n## Other\n': 'on',
+            base + table + '| Run card | off |\n': 'off',
+            base + '| Run card | off |\n': 'refused',
+            base + table + '| Other | x |\n## Later\n| Run card | on |\n': 'refused',
+            base + table + '| Other | x |\n   \n| Run card | on |\n': 'refused',
+            base + table + '\t\n| Run card | on |\n': 'refused',
+            base + table + 'Words\n| Run card | on |\n': 'refused',
+            base + table + '| Other | x |\n## Later\n| Run card | off |\n': 'refused',
+            base + table + '   \n| Run card | off |\n': 'refused',
+            base + table + '| Other | x |\n| Run card | off |\n': 'off',
+            base + table + '| Other | x |\n| Run card | on |\n': 'on',
+            base + '| Run card | on |\n': 'refused',
+            base + table + '| Run card | `on` |\n': 'refused',
+            base + table + '| Run card | yes |\n': 'refused',
+            base + table + '| Run card | On |\n': 'refused',
+            base + table + '| Run card | on | extra |\n': 'refused',
+            base + table + '| Run card | on |\n| Run card | on |\n': 'refused',
+            base + table + '| Run card | off |\n| run card | on |\n': 'refused',
+            base + table + '| **Run card** | on |\n': 'refused',
+            base + table + '\n| Run card | on |\n': 'refused',
+            base + table.replace('## Presence', '##  Presence') + '| Run card | on |\n': 'refused',
+            base + table.replace('| Setting | Value |', '| Setting | Value | x |') + '| Run card | on |\n': 'refused',
+            base + table + '| Run card | on |\n' + table + '| Other | x |\n': 'refused',
+            base + '<!--\n' + table + '| Run card | on |\n-->\n': 'refused',
+            base + '```\n' + table + '| Run card | on |\n```\n': 'refused',
+            base + '~~~~\n' + table + '| Run card | on |\n': 'refused',
+            (base + table + '| Run card | on |\n').replace('\n', '\r\n'): 'on',
+            None: 'none',
+        }
+        for text, state in read.items():
+            self.assertEqual(card.consent(text)[0], state, text)
+            self.assertEqual(setup.run_card(text), card.consent(text), text)
+        template = (SETUP / 'templates/fleet.md').read_text(encoding='utf-8')
+        self.assertEqual(card.consent(template)[0], 'on')
+        shown = re.search(r'```markdown\n(.*?)\n```', CONTRACT[CONTRACT.index('## Consent'):], re.S)[1]
+        self.assertEqual(shown + '\n', template[template.index('## Presence'):template.index('\nWith `on`')])
+
+    def test_setup_s_check_names_a_run_card_row_that_is_not_on_or_off(self):
+        self.assertEqual(GOLDEN.count(ROW), 1)
+        problems = []
+        setup.fleet(GOLDEN.replace(ROW, '| Run card | maybe |'), problems)
+        self.assertIn('fleet.md: Presence: Run card must be exactly on or off: | Run card | maybe |', problems)
+        for row in (ROW, '| Run card | off |'):
+            problems = []
+            setup.fleet(GOLDEN.replace(ROW, row), problems)
+            self.assertEqual([p for p in problems if 'Presence' in p], [], row)
+
+
+first_fleet = load('presence_first_fleet_cases', ROOT / 'skills/install/tests/test_first_fleet.py')
+FirstFleetRoad = type('FirstFleetRoad', (unittest.TestCase,),
+                      {name: value for name, value in vars(first_fleet.LocalSession).items()
+                       if not name.startswith('test_')})
+
+
+class FirstFleetPresence(FirstFleetRoad):
+    def test_launch_shows_the_session_s_presence_lines_first_and_last_exactly_as_printed(self):
+        needs_you = first_fleet.NEEDS_YOU
+        first = ('OpenWiz 0.1.3 · fleet #900 in synthetic-owner/synthetic-notes · driver local · '
+                 'Claude Code builds, Codex reviews\n')
+        last = 'OpenWiz 0.1.3 ran this session: 2 started, 0 reviewed, 0 merged. See openwiz.dev/app\n'
+        road = self.road(session=(3, first + needs_you + last))
+        _, yes = self.launched(road)
+        self.assertEqual(yes.returncode, 0, yes.stdout + yes.stderr)
+        shown = yes.stdout[yes.stdout.index(first):]
+        self.assertTrue(shown.startswith(first + needs_you + last), yes.stdout)
+        self.assertEqual(yes.stdout.count(first), 1)
+        saved = road.saved()['launch']['session']
+        self.assertEqual(saved['said'], (needs_you + last).splitlines()[1:])
+        self.assertEqual(saved['carry_on'], needs_you.splitlines()[2][len('carry on: '):])
+        self.assertIn('\n'.join(saved['said']), yes.stdout[len(first + needs_you + last):])
 
 if __name__ == '__main__':
     unittest.main()

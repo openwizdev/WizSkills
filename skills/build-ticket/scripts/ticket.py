@@ -19,11 +19,19 @@ DECISION = re.compile(r'\*\*Orchestrator decision:\*\* (?:(fix once more)|(log a
                       r'(?(2)Polish issues: #\d+(?:, #\d+)*\. )Why: \S.*')
 PARK = re.compile(rf'Next: park ({FINDINGS}) as a decision for Jake\.')
 START = re.compile(r'launch-fleet: (?:started|start checked)\b')
+VERSION_MILESTONE = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)')
+CHANGELOG_LINE = re.compile(r'changes/([1-9][0-9]*)\.md')
 NOREPLY = re.compile(r'(?:\d+\+)?(' + LOGIN.pattern + r')@users\.noreply\.github\.com')
 C3_EMAIL = re.compile(r'(?:[1-9][0-9]*\+[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?|'
                       r'[A-Za-z0-9][A-Za-z0-9-]*)@users\.noreply\.github\.com')
 MESSAGE_EMAIL = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}')
 MESSAGE_THREAD = re.compile(r'\bthr_[A-Za-z0-9][A-Za-z0-9_-]*')
+FAMILY_TRAILER = re.compile(r'^(?:Built-by|Fixed-by):[ \t]+(\S.*)$', re.I)
+MODEL_FAMILY = re.compile(
+    r'\b(?:claude|anthropic|opus|sonnet|fable|haiku|codex|openai|gpt|sol'
+    r'|gemini|google|neon|antigravity|grok|xai|deepseek|qwen|kimi|glm|llama|mistral)\b',
+    re.I,
+)
 ALLOWED_EMAIL_DOMAINS = {'example.com', 'example.org', 'example.net', 'example.invalid'}
 ALLOWED_EXACT_EMAILS = {'noreply@github.com', 'git@github.com', 'user@github.com', 'pass@github.com'}
 IDENTITY = re.compile(r'.* <([^<>]*)> [0-9]+ [+-][0-9]{4}')
@@ -183,8 +191,10 @@ def ticket_rest(repo, n):
         if not isinstance(parent_data, dict) or not isinstance(parent_data.get('number'), int):
             raise Unreadable(f'cannot read parent of #{n}: unexpected shape')
         parent = {'number': parent_data['number']}
+    ms = data.get('milestone')
+    milestone = {'title': ms['title']} if isinstance(ms, dict) and isinstance(ms.get('title'), str) else None
     return {'number': data['number'], 'title': data['title'], 'state': data['state'].upper(),
-            'labels': labels, 'body': data['body'], 'parent': parent,
+            'labels': labels, 'body': data['body'], 'parent': parent, 'milestone': milestone,
             'blockedBy': {'nodes': blocked_nodes, 'totalCount': len(blocked_nodes)},
             'blocking': {'nodes': blocking_nodes, 'totalCount': len(blocking_nodes)}}
 
@@ -192,7 +202,8 @@ def ticket_rest(repo, n):
 def ticket(repo, n):
     try:
         data = gh_json(['issue', 'view', str(n), '--repo', repo, '--json',
-                        'number,title,state,labels,body,blockedBy,blocking,parent'], f'ticket #{n}', pool='graphql')
+                        'number,title,state,labels,body,blockedBy,blocking,parent,milestone'],
+                       f'ticket #{n}', pool='graphql')
     except RateLimited as limited:
         try:
             return ticket_rest(repo, n)
@@ -203,6 +214,13 @@ def ticket(repo, n):
     if not isinstance(data, dict) or not isinstance(data.get('body'), str):
         raise Unreadable(f'cannot read ticket #{n}: unexpected shape')
     return data
+
+
+def milestone_title(data):
+    ms = data.get('milestone')
+    if isinstance(ms, dict) and isinstance(ms.get('title'), str) and ms['title']:
+        return ms['title']
+    return None
 
 
 LINK_ENDPOINTS = {'blockedBy': 'blocked_by', 'blocking': 'blocking'}
@@ -340,6 +358,13 @@ def cmd_read(repo, n, ref):
     print(f'state: {t["state"]}; labels: {", ".join(labels) or "none"}')
     parent = t.get('parent') or {}
     print(f'spec: #{parent["number"]}' if parent.get('number') else 'spec: none')
+    ms = milestone_title(t)
+    if ms is None:
+        print('milestone: none')
+    elif VERSION_MILESTONE.fullmatch(ms):
+        print(f'milestone: {ms}')
+    else:
+        print(f'milestone: {ms} (not a version milestone)')
     bullets = owned_bullets(t['body'], repo)
     for b in bullets:
         if not b['paths']:
@@ -424,13 +449,49 @@ def changed(base):
     return sorted(p for p in paths if p)
 
 
+def active_changelog_lines(base):
+    paths = set()
+    fields = run(['git', 'diff', '--name-status', '-z', '--diff-filter=ACMR', '--find-renames',
+                  f'{base}...HEAD', '--', 'changes/'], 'the diff').split('\0')
+    i = 0
+    while i < len(fields) and fields[i]:
+        kind = fields[i][:1]
+        if kind in ('R', 'C'):
+            paths.add(fields[i + 2])
+            i += 3
+        else:
+            paths.add(fields[i + 1])
+            i += 2
+    fields = run(['git', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', 'changes/'],
+                 'git status').split('\0')
+    i = 0
+    while i < len(fields) and fields[i]:
+        entry = fields[i]
+        status, rel = entry[:2], entry[3:]
+        if 'D' in status:
+            paths.discard(rel)
+        else:
+            paths.add(rel)
+        if status[:1] in ('R', 'C') or status[1:2] in ('R', 'C'):
+            i += 1
+            paths.discard(fields[i])
+        i += 1
+    found = []
+    for path in sorted(paths):
+        match = CHANGELOG_LINE.fullmatch(path)
+        if match:
+            found.append((path, int(match[1])))
+    return found
+
+
 def cmd_scope(repo, n, base, supporting, by_hand):
     here = gh_json(['repo', 'view', '--json', 'nameWithOwner'], 'the checkout repository')
     here = here.get('nameWithOwner', '') if isinstance(here, dict) else ''
     if not REPO_NAME.fullmatch(here):
         raise Unreadable('cannot read the checkout repository')
     here = here.lower()
-    bullets = owned_bullets(ticket(repo, n)['body'], repo)
+    t = ticket(repo, n)
+    bullets = owned_bullets(t['body'], repo)
     plain = [p for b in bullets if not b['annotated'] for p, r in b['paths'] if r == here]
     annotated = [p for b in bullets if b['annotated'] for p, r in b['paths'] if r == here]
     if by_hand and not any(b['annotated'] and any(r == here for _, r in b['paths']) for b in bullets):
@@ -448,8 +509,21 @@ def cmd_scope(repo, n, base, supporting, by_hand):
         else:
             print(f'OUT: {path}')
             outside += 1
-    if outside:
-        print(f'scope: {outside} path(s) outside the owned paths: ask first')
+    bad_changelog = 0
+    for path, number in active_changelog_lines(base):
+        ms = milestone_title(t if number == n else ticket(repo, number))
+        if ms is None or not VERSION_MILESTONE.fullmatch(ms):
+            print(f'changelog: {path}: ticket #{number} has no version milestone '
+                  f'(milestone: {ms or "none"}); remove {path} for non-product changes or ask on #{number} '
+                  f'before pushing')
+            bad_changelog += 1
+    if outside or bad_changelog:
+        parts = []
+        if outside:
+            parts.append(f'{outside} path(s) outside the owned paths: ask first')
+        if bad_changelog:
+            parts.append(f'{bad_changelog} changelog line(s) without a version milestone')
+        print('scope: ' + '; '.join(parts))
         return 1
     print('scope: ok')
     return 0
@@ -695,9 +769,20 @@ def allowed_message_email(address):
     return address in ALLOWED_EXACT_EMAILS
 
 
+def family_trailer_violation(message):
+    paragraphs = [p for p in re.split(r'\r?\n[ \t]*\r?\n', message.strip()) if p.strip()]
+    lines = paragraphs[-1].splitlines() if len(paragraphs) >= 2 else []
+    values = [m[1].strip() for line in lines for m in [FAMILY_TRAILER.fullmatch(line.strip())] if m]
+    if not values:
+        return 'is missing a Built-by: or Fixed-by: model-family trailer'
+    if not any(MODEL_FAMILY.search(v) for v in values):
+        return 'Built-by:/Fixed-by: trailer names no recognized model family'
+    return None
+
+
 def first_identity_violation(env, git, tips, head='HEAD'):
     try:
-        r = subprocess.run([*git, 'log', '-z', '--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B', '--stdin', head],
+        r = subprocess.run([*git, 'log', '-z', '--format=%H%x1f%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B', '--stdin', head],
                            input=''.join(f'^{sha}\n' for sha in tips),
                            capture_output=True, text=True, env=env, timeout=120)
     except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
@@ -707,11 +792,11 @@ def first_identity_violation(env, git, tips, head='HEAD'):
     for record in r.stdout.split('\0'):
         if not record:
             continue
-        fields = record.split('\x1f', 5)
-        if len(fields) != 6:
+        fields = record.split('\x1f', 6)
+        if len(fields) != 7:
             sha = fields[0] if fields else ''
             return sha, 'author or committer is not a GitHub noreply address'
-        sha, an, ae, cn, ce, message = fields
+        sha, parents, an, ae, cn, ce, message = fields
         for who, name, email in (('author', an, ae), ('committer', cn, ce)):
             got = NOREPLY.fullmatch(email)
             if not got:
@@ -722,6 +807,10 @@ def first_identity_violation(env, git, tips, head='HEAD'):
             return sha, 'message contains a thread id'
         if any(not allowed_message_email(m[0]) for m in MESSAGE_EMAIL.finditer(message)):
             return sha, 'message contains a non-allowlisted email address'
+        if len(parents.split()) < 2:
+            missing = family_trailer_violation(message)
+            if missing:
+                return sha, missing
     return None
 
 

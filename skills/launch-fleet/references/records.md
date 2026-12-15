@@ -9,7 +9,7 @@ The loop's memory: comments on GitHub, each starting `launch-fleet:`. Edit a cla
 | On | Record | Means |
 | --- | --- | --- |
 | A ticket | `launch-fleet: starting` | A start is claimed |
-| | `launch-fleet: started` | Its builder started |
+| | `launch-fleet: started` | Its builder started; when launched from home settings, carries a separate `settings: v<N>` line (preserved on `start checked, branch <branch>` and carried after `Driver review:` on `review started <commit>`) |
 | | `launch-fleet: builder fallback due, branch <branch>` | The single builder fallback is reserved |
 | | `launch-fleet: start checked, branch <branch>` | Thread, ticket and branch checked |
 | | `launch-fleet: start refused: <reason>` / `start not tried: <why>` / `start failed: <why>` / `start withdrawn` | No builder: it stays on the frontier (a refused or untried start after 10 minutes) |

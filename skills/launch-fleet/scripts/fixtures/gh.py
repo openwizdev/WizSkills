@@ -611,6 +611,9 @@ def graphql(w, repo, o, ids, page, answer):
                                                   **({'message': p.get('message', get(p, 'headline'))}
                                                      if re.search(r'\bmessage\b', query) else {}),
                                                   'committedDate': get(p, 'committed'),  # K9 (#337)
+                                                  **({'parents': {'totalCount': len(p['parents']),
+                                                                  'nodes': p['parents']}}
+                                                     if 'parents' in p and re.search(r'\bparents\b', query) else {}),
                                                   'statusCheckRollup': rollup}}]},
                 'comments': comments(p),
                 **({'isMergeQueueEnabled': p['queue']} if 'queue' in p and 'isMergeQueueEnabled' in query else {})}

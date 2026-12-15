@@ -3024,7 +3024,6 @@ class SessionRoutingAndIsolation(unittest.TestCase):
                          [('claude', 'claude-opus-5-5')])
 
 
-# Presence (presence.v1): run card, presence line and the skill-text scan.
 ROOT = HERE.parents[2]
 
 

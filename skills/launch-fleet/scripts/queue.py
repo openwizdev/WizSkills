@@ -169,7 +169,7 @@ def run(n):
         need(isinstance(n['name'], str) and n['name'] and n['status'] in RUN_STATUS, why)
         if 'completedAt' in n and n['completedAt'] is not None:
             need(isinstance(n['completedAt'], str)
-                 and (n['completedAt'] == checks.GH_CLI_ZERO_TIME or checks.iso_stamp(n['completedAt']) is not None),
+                 and (checks.is_zero_time(n['completedAt']) or checks.iso_stamp(n['completedAt']) is not None),
                  why)
         if 'checkSuite' in n and n['checkSuite'] is not None:
             suite = exact(n['checkSuite'], ['status', 'conclusion'], why)

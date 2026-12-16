@@ -1438,16 +1438,31 @@ def latest_check:
   else null end;
 def ci_failed: among(["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
 def real_iso_time:
-  (type == "string")
-  and (. != "0001-01-01T00:00:00Z")
-  and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$")
-  and ((sub("\\.[0-9]+"; "") | sub("[+-][0-9]{2}:[0-9]{2}$"; "Z")) as $norm
-       | (($norm | try (fromdateiso8601 | todateiso8601) catch null) == $norm));
+  if type != "string" then false
+  else
+    ([capture("^(?<dt>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\\.(?<frac>[0-9]+))?(?<tz>Z|(?<sign>[+-])(?<oh>[01][0-9]|2[0-3]):(?<om>[0-5][0-9]))$")] | .[0]) as $m
+    | ($m != null)
+    and (($m.dt + "Z") as $norm
+         | ($norm | try fromdateiso8601 catch null) as $sec
+         | ($sec != null)
+         and (($sec | try todateiso8601 catch null) as $rt
+              | ($rt != null)
+              and (($rt | split("-") | (("000" + .[0]) | .[-4:]) + "-" + (.[1:] | join("-"))) == $norm))
+         and ((if $m.tz == "Z" then 0
+               else (if $m.sign == "+" then 1 else -1 end) * (($m.oh | tonumber) * 3600 + ($m.om | tonumber) * 60)
+               end) as $off
+              | ($sec - $off) as $utc
+              | ($utc >= -62135596800 and $utc <= 253402300799)
+              and (($utc != -62135596800) or ((($m.frac // "") | .[0:6]) | test("[1-9]")))))
+  end;
+def check_not_completed_status:
+  among(["IN_PROGRESS", "QUEUED", "WAITING", "PENDING", "REQUESTED"]);
 def check_failure_conclusion:
   among(["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"]);
 def check_completed:
   if .__typename != "CheckRun" then true
   elif .status == "COMPLETED" then true
+  elif (.status | check_not_completed_status | not) then false
   elif (.completedAt | real_iso_time | not) then false
   elif (.conclusion | check_failure_conclusion) then true
   elif .conclusion == "SUCCESS" then

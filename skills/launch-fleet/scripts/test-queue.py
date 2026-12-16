@@ -487,14 +487,44 @@ class Queue(unittest.TestCase):
                 0,
             )
 
+        with self.subTest(case='plain-in-progress-zero-offset-completedAt-stays-pending',
+                          catches='queue.py refuses a plain in-progress run carrying an equivalent zero-time completedAt'):
+            self.log.write_text('')
+            self.verdict(
+                with_ci(status='IN_PROGRESS', conclusion=None, completedAt='0001-01-01T00:00:00+00:00',
+                        checkSuite=suite_running),
+                f'wait {HEAD}: still running: ci',
+                0,
+            )
+
         for label, overrides in (
             ('success-null-completedAt', dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt=None, checkSuite=suite_ok)),
             ('success-zero-completedAt', dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt=zero_at, checkSuite=suite_ok)),
+            ('success-zero-ms-completedAt',
+             dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt='0001-01-01T00:00:00.000Z', checkSuite=suite_ok)),
+            ('success-zero-plus-offset-completedAt',
+             dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt='0001-01-01T00:00:00+00:00', checkSuite=suite_ok)),
+            ('success-zero-minus-offset-completedAt',
+             dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt='0001-01-01T00:00:00-00:00', checkSuite=suite_ok)),
+            ('success-zero-shifted-offset-completedAt',
+             dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt='0001-01-01T01:00:00+01:00', checkSuite=suite_ok)),
+            ('success-invalid-offset-completedAt',
+             dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt='2026-11-22T11:45:00+01:99', checkSuite=suite_ok)),
+            ('success-underflow-offset-completedAt',
+             dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt='0001-01-01T00:00:00+01:00', checkSuite=suite_ok)),
+            ('success-overflow-offset-completedAt',
+             dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt='9999-12-31T23:59:59-01:00', checkSuite=suite_ok)),
             ('success-missing-suite', dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt=real_at, checkSuite=None)),
             ('success-malformed-suite', dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt=real_at,
                                              checkSuite={'status': 'WEIRD', 'conclusion': None})),
             ('failure-null-completedAt', dict(status='IN_PROGRESS', conclusion='FAILURE', completedAt=None, checkSuite=suite_running)),
             ('failure-zero-completedAt', dict(status='IN_PROGRESS', conclusion='FAILURE', completedAt=zero_at, checkSuite=suite_running)),
+            ('failure-zero-ms-completedAt',
+             dict(status='IN_PROGRESS', conclusion='FAILURE', completedAt='0001-01-01T00:00:00.000Z', checkSuite=suite_running)),
+            ('failure-invalid-offset-completedAt',
+             dict(status='IN_PROGRESS', conclusion='FAILURE', completedAt='2026-11-22T11:45:00+01:99', checkSuite=suite_running)),
+            ('failure-overflow-offset-completedAt',
+             dict(status='IN_PROGRESS', conclusion='FAILURE', completedAt='9999-12-31T23:59:59-01:00', checkSuite=suite_running)),
         ):
             with self.subTest(case=label, catches=f'queue.py accepts unreadable {label} instead of failing closed'):
                 self.log.write_text('')

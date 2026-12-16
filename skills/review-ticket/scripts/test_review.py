@@ -497,7 +497,7 @@ class Review(unittest.TestCase):
         work, head = self.hand_back("return 1")
         base = (f"Closes {PRODUCT}#41\n\n## Summary\n\nFix.\n\n## Self-check\n\n"
                 "- Undo: `python3 -I t.py` printed `FAILED`.\n\n"
-                "## Rulings\n\nnone\n\n## Facts\n\n"
+                f"{self.checks}\n## Rulings\n\nnone\n\n## Facts\n\n"
                 f"- **Head:** `{head}`\n"
                 "- **Tests:** `t.py`. catches: the bug.\n")
         for line in (f"Part of {PRODUCT}#41", f"Refs {PRODUCT}#41"):
@@ -1035,7 +1035,56 @@ class Review(unittest.TestCase):
             self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
             self.assertIn("R2: a finding with a Risk: line is graded blocking", out.stdout.splitlines())
 
-    def hand_back(self, code_line, trailer="Built-by: gemini-4-neon"):
+    checks = ("- Error paths: `export missing` printed missing input.\n"
+              "- Guards fail closed: `export existing` printed refused.\n"
+              "- Privacy: `scan export` printed clean.\n"
+              "- Data safety: `compare existing` printed identical.\n"
+              "- Consumers: n/a: nothing else reads export.py.\n")
+
+    def test_self_check_requires_named_probes_and_concrete_production_evidence(self):
+        work, head = self.hand_back("return 1")
+        undo = "- Undo: `python3 test_export.py` printed FAILED."
+        ruling = "- Rulings: `import renamed.zip` printed unknown file."
+        probes = [undo, *self.checks.splitlines(), ruling]
+        base = (f"Closes example/product#41\n## Self-check\n" + "\n".join(probes) +
+                f"\n## Rulings\n1. Assume a fixed name.\n## Facts\nHead: {head}\nTests: catches: overwrite.\n")
+        for line, replacement in [
+            *((line, "") for line in probes),
+            (undo, "- Undo: n/a: unchanged"),
+            (probes[2], "- Guards: n/a: no guard loosened"),
+            (ruling, "- Rulings: n/a: obvious"),
+            (ruling, "- Rulings: n/a: `echo ok` printed ok"),
+            (undo, "- Undo: `python3 -I check/changesets.py check` printed pass"),
+            (undo, "- Undo: `git restore .changeset/a.md && python3 check/context_budget.py` printed fail"),
+            (undo, "- Undo: `python3 tools/comment-check/check.py` printed clean"),
+            (undo, undo + "\n- "),
+            (undo, "- Other: `undo` printed failure"),
+        ]:
+            with self.subTest(line=line, replacement=replacement):
+                out = self.builder_pass(work, base.replace(line, replacement))
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertIn("miss:", out.stdout)
+        for text in (base, base.replace("Data safety", "OVERWRITE").replace("Error paths", "error-paths"),
+                     base.replace(undo, "- Undo: `python3 check/changesets.py && python3 test_export.py` printed FAILED")):
+            out = self.builder_pass(work, text)
+            self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stderr)
+
+    def test_self_check_distinguishes_docs_and_tests_from_renamed_production_code(self):
+        for path in ("docs/a file.md", "test-main.sh", "tests/export.py", "export.test.mjs", "test_export.py",
+                     ".changeset/change.md", "export.py.md"):
+            with self.subTest(path=path):
+                work, head = self.hand_back("proof", path=path)
+                probes = self.checks.replace("`export existing` printed refused", "n/a: no guards")
+                text = (f"Closes example/product#41\n## Self-check\n- Undo: n/a: no code\n{probes}"
+                        f"## Rulings\nnone\n## Facts\nHead: {head}\nTests: catches: drift.\n")
+                out = self.builder_pass(work, text)
+                if path == "export.py.md":
+                    self.assertEqual(out.returncode, 1, out.stdout)
+                    self.assertIn("self-check: 2 misses", out.stdout)
+                else:
+                    self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stderr)
+
+    def hand_back(self, code_line, trailer="Built-by: gemini-4-neon", path="export.py"):
         upstream, work = self.root / "upstream", self.root / "work"
 
         def git(where, *args):
@@ -1052,7 +1101,12 @@ class Review(unittest.TestCase):
         git(upstream, "commit", "-qm", "base")
         git(self.root, "clone", "-q", str(upstream), str(work))
         git(work, "checkout", "-qb", "room/41-export")
-        (work / "export.py").write_text(f"def export():\n    {code_line}\n")
+        (work / path).parent.mkdir(exist_ok=True)
+        if path == "export.py.md":
+            git(work, "mv", "export.py", path)
+        else:
+            (work / path).write_text(f"def export():\n    {code_line}\n")
+        git(work, "add", path)
         msg = "#41 green: export refuses an existing zip" + (f"\n\n{trailer}" if trailer else "")
         git(work, "commit", "-qam", msg)
         return work, git(work, "rev-parse", "HEAD")
@@ -1076,7 +1130,7 @@ class Review(unittest.TestCase):
                     f"## Rulings\n\n1. Name the zip cookbook.zip. Why: the importer reads that name. "
                     f"Cost if wrong: low: one rename.\n\n## Self-check\n\n"
                     f"- Undo and rerun: `git revert --no-commit HEAD && python3 -m unittest test_export` "
-                    f"printed `FAILED (failures=1)`.\n- Consumers: n/a: nothing else reads export.py.\n\n"
+                    f"printed `FAILED (failures=1)`.\n{self.checks}- Rulings: `import renamed.zip` printed refused.\n\n"
                     f"## Facts\n\n- **Head:** `{head}`\n"
                     f"- **Tests:** `test_export_refuses`. catches: a second export overwriting the first.\n")
         good = description(head)
@@ -1134,7 +1188,10 @@ class Review(unittest.TestCase):
                   "- Undo and rerun: `git revert --no-commit HEAD && python3 -m unittest test_export` printed "
                   "`FAILED (failures=1)` at its assertion.\n"
                   "- Error paths: `python3 export.py --to cookbook.zip; echo $?` printed `3`.\n"
-                  "- Consumers: n/a: nothing else reads export.py.\n\n")
+                  "- Consumers: n/a: nothing else reads export.py.\n"
+                  "- Guards: `export existing` printed refused.\n"
+                  "- Privacy: `scan export` printed clean.\n"
+                  "- Data: `compare existing` printed identical.\n\n")
         base = (f"Closes example/product#41\n\n## Summary\n\nExport refuses an existing zip.\n\n"
                 f"## Rulings\n\nnone\n\n{probes}## Facts\n\n- **Head:** `{head}`\n"
                 f"- **Tests:** `test_export_refuses`. catches: a second export overwriting the first.\n")
@@ -1195,7 +1252,7 @@ class Review(unittest.TestCase):
             return (f"Closes example/product#41\n\n## Summary\n\nExport refuses an existing zip.\n\n"
                     f"## Rulings\n\nnone\n\n## Self-check\n\n"
                     f"- Undo and rerun: `git revert --no-commit HEAD && python3 -m unittest test_export` "
-                    f"printed `FAILED (failures=1)`.\n\n## Facts\n\n- **Head:** `{head}`\n"
+                    f"printed `FAILED (failures=1)`.\n{self.checks}\n## Facts\n\n- **Head:** `{head}`\n"
                     f"- **Tests:** `test_export_refuses`. catches: a second export overwriting the first.\n")
 
         work, bad_sha = self.hand_back("raise FileExistsError('cookbook.zip')", trailer=None)

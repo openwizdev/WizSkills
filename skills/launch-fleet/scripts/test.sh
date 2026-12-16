@@ -1152,9 +1152,6 @@ ADD_OPT42='pull(31; .checks += [{name: "optional-42", databaseId: 144, status: "
 context_restart_case() {
   name=$1 want_status=$2 want_text=$3 want_restarts=$4 want_seq=$5 world_spec=$6
   shift 6
-  selected "$name" || return
-  take || return 0
-  cases=$((cases + 1))
   d=$tmp/case-$cases
   mkdir -p "$d/bin" || { bad "$name" "setup"; return; }
   widx=0
@@ -1222,56 +1219,66 @@ WRAPPER
   fi
   echo "ok   $name"
 }
-context_restart_case \
-  'contexts #6077: claim survives mid-read check growth on another PR (catches: check_contexts refusing when another PR adds a check between pages)' \
-  0 'go #70' 1 '20,none,20,40' \
-  "$(printf '%s\n%s\n' "$SINGLE_CLAIM70" "$SINGLE_CLAIM70 | $ADD_OPT40")" \
-  claim 70 7002
-context_restart_case \
-  'contexts #6077: check restarts on mid-read growth and reads every context once (catches: check_contexts dropping or duplicating contexts after restart)' \
-  0 "CI failed #31 for #12 at $S31: tell its builder, thread room-12" 1 '20,none,20,40' \
-  "$(printf '%s\n%s\n' "$MANY31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub(\"thread thr_\" + \"syn12\"; \"thread room-12\")" "$MANY31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub(\"thread thr_\" + \"syn12\"; \"thread room-12\") | pull(31; .checks += [{name: \"test\", databaseId: 901, status: \"COMPLETED\", conclusion: \"FAILURE\"}])")" \
-  check
-context_restart_case \
-  'contexts #6077: two mid-read count changes restart twice and succeed (catches: off-by-one restart limit refusing the second allowed restart)' \
-  0 "review #31 for #12 at $S31: first review" 2 '20,none,20,none,20,40' \
-  "$(printf '%s\n%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40" "$MANY31 | $ADD_OPT40 | $ADD_OPT41")" \
-  check
-context_restart_case \
-  'contexts #6077: count changing after two restarts refuses claim with Nodes error (catches: unbounded restarts or accepting drift after two restarts)' \
-  2 "can't read REST issue facts for the GitHub query Nodes" 2 '20,none,20,none,20' \
-  "$(printf '%s\n%s\n%s\n%s\n' "$SINGLE_CLAIM70" "$SINGLE_CLAIM70 | $ADD_OPT40" "$SINGLE_CLAIM70 | $ADD_OPT40 | $ADD_OPT41" "$SINGLE_CLAIM70 | $ADD_OPT40 | $ADD_OPT41 | $ADD_OPT42")" \
-  claim 70 7002
-context_restart_case \
-  'contexts #6077: restarted read still refuses missing page (catches: missing page accepted after a totalCount restart)' \
-  2 "can't read the issues outside specs" 1 '20,none,20,40' \
-  "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"40\": {nodes: null}})")" \
-  check
-context_restart_case \
-  'contexts #6077: restarted read still refuses reused cursor (catches: reused cursor accepted after a totalCount restart)' \
-  2 "can't read the issues outside specs" 1 '20,none,20' \
-  "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"20\": {pageInfo: {hasNextPage: true, endCursor: \"20\"}}})")" \
-  check
-context_restart_case \
-  'contexts #6077: restarted read still refuses duplicate id (catches: duplicate context id accepted after a totalCount restart)' \
-  2 "can't read the issues outside specs" 1 '20,none,20' \
-  "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"20\": {nodes: [{__typename: \"CheckRun\", id: \"CR_0\", name: \"test\", databaseId: 900, status: \"COMPLETED\", conclusion: \"SUCCESS\"}]}})")" \
-  check
-context_restart_case \
-  'contexts #6077: restarted read still refuses short final count (catches: final count short of totalCount accepted after restart)' \
-  2 "can't read the issues outside specs" 1 '20,none,20,40' \
-  "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"40\": {nodes: []}})")" \
-  check
-context_restart_case \
-  'contexts #6077: malformed non-integer count change does not restart (catches: malformed totalCount triggering a restart instead of failing closed)' \
-  2 "can't read the issues outside specs" 0 '20' \
-  "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | pull(31; .contextPages = {\"20\": {totalCount: 43.5}})")" \
-  check
-context_restart_case \
-  'contexts #6077: changed commit oid on restart fails closed (catches: commit oid check skipped on restarted first page)' \
-  2 "can't read the issues outside specs" 1 '20,none' \
-  "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextOids = {\"0\": sha(99)})")" \
-  check
+n='contexts #6077: claim survives mid-read check growth on another PR (catches: check_contexts refusing when another PR adds a check between pages)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 0 'go #70' 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$SINGLE_CLAIM70" "$SINGLE_CLAIM70 | $ADD_OPT40")" claim 70 7002
+fi
+n='contexts #6077: check restarts on mid-read growth and reads every context once (catches: check_contexts dropping or duplicating contexts after restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 0 "CI failed #31 for #12 at $S31: tell its builder, thread room-12" 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$MANY31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub(\"thread thr_\" + \"syn12\"; \"thread room-12\")" "$MANY31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub(\"thread thr_\" + \"syn12\"; \"thread room-12\") | pull(31; .checks += [{name: \"test\", databaseId: 901, status: \"COMPLETED\", conclusion: \"FAILURE\"}])")" check
+fi
+n='contexts #6077: two mid-read count changes restart twice and succeed (catches: off-by-one restart limit refusing the second allowed restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 0 "review #31 for #12 at $S31: first review" 2 '20,none,20,none,20,40' \
+    "$(printf '%s\n%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40" "$MANY31 | $ADD_OPT40 | $ADD_OPT41")" check
+fi
+n='contexts #6077: count changing after two restarts refuses claim with Nodes error (catches: unbounded restarts or accepting drift after two restarts)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read REST issue facts for the GitHub query Nodes" 2 '20,none,20,none,20' \
+    "$(printf '%s\n%s\n%s\n%s\n' "$SINGLE_CLAIM70" "$SINGLE_CLAIM70 | $ADD_OPT40" "$SINGLE_CLAIM70 | $ADD_OPT40 | $ADD_OPT41" "$SINGLE_CLAIM70 | $ADD_OPT40 | $ADD_OPT41 | $ADD_OPT42")" claim 70 7002
+fi
+n='contexts #6077: restarted read still refuses missing page (catches: missing page accepted after a totalCount restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"40\": {nodes: null}})")" check
+fi
+n='contexts #6077: restarted read still refuses reused cursor (catches: reused cursor accepted after a totalCount restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"20\": {pageInfo: {hasNextPage: true, endCursor: \"20\"}}})")" check
+fi
+n='contexts #6077: restarted read still refuses duplicate id (catches: duplicate context id accepted after a totalCount restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"20\": {nodes: [{__typename: \"CheckRun\", id: \"CR_0\", name: \"test\", databaseId: 900, status: \"COMPLETED\", conclusion: \"SUCCESS\"}]}})")" check
+fi
+n='contexts #6077: restarted read still refuses short final count (catches: final count short of totalCount accepted after restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"40\": {nodes: []}})")" check
+fi
+n='contexts #6077: malformed non-integer count change does not restart (catches: malformed totalCount triggering a restart instead of failing closed)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 0 '20' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | pull(31; .contextPages = {\"20\": {totalCount: 43.5}})")" check
+fi
+n='contexts #6077: changed commit oid on restart fails closed (catches: commit oid check skipped on restarted first page)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextOids = {\"0\": sha(99)})")" check
+fi
 # #923: aggregate rollup state and non-required contexts do not decide CI.
 expect 'CI: cancelled non-required check cannot block three required successes' 0 check.json 'ci31 | pull(31; .rollup = "FAILURE" | .checks += [{name: "changelog", databaseId: 200, status: "COMPLETED", conclusion: "CANCELLED"}])' -- check <<EOF
 review #31 for #12 at $S31: first review

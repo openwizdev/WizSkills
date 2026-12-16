@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import importlib.util
 import io
@@ -378,10 +379,16 @@ FORMS = (
 )
 
 
-def records():
+def records(*, parallel=False):
     with tempfile.TemporaryDirectory(prefix='wizskills-golden-') as tmp:
         work = Path(tmp)
-        made = [*status_notes(), *grill_requests(work), *plan(work), *fleet(work), *video()]
+        writers = (status_notes, lambda: grill_requests(work), lambda: plan(work), lambda: fleet(work), video)
+        if parallel:
+            with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+                batches = pool.map(lambda writer: list(writer()), writers)
+                made = [record for batch in batches for record in batch]
+        else:
+            made = [record for writer in writers for record in writer()]
     files = {path: text for path, text, _ in made}
     forms = []
     for name, picks in FORMS:
@@ -461,7 +468,7 @@ def write(folder, given):
 
 
 def stale(folder):
-    want = {rel: text.encode() for rel, text in records().items()}
+    want = {rel: text.encode() for rel, text in records(parallel=True).items()}
     have = on_disk(folder) if folder.is_dir() else {}
     problems = [f'missing: {rel}' for rel in sorted(set(want) - set(have))]
     problems += [f'not made by a writer: {rel}' for rel in sorted(set(have) - set(want))]

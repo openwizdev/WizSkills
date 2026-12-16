@@ -48,12 +48,7 @@ if [ -n "${TEST_SHARD:-}" ]; then
   case $SHARD_K$SHARD_N in *[!0-9]*) echo "FAIL TEST_SHARD is not K/N: $TEST_SHARD"; exit 1 ;; esac
   [ "$SHARD_K" -le "$SHARD_N" ] || { echo "FAIL TEST_SHARD is not K/N: $TEST_SHARD"; exit 1; }
   [ -z "${TEST_ONLY:-}" ] || { echo "FAIL TEST_SHARD runs a whole run's share, not TEST_ONLY"; exit 1; }
-  [ -z "${TEST_SHARD_MAP:-}" ] || [ -r "$TEST_SHARD_MAP" ] \
-    || { echo "FAIL TEST_SHARD_MAP is not readable: $TEST_SHARD_MAP"; exit 1; }
-  # Every line "GROUP SHARD", each group once, each shard 1 to N: the last group mapped.
-  [ -z "${TEST_SHARD_MAP:-}" ] || SHARD_MAPPED=$(awk -v n="$SHARD_N" 'NF != 2 || $1 !~ /^[1-9][0-9]*$/ || $2 !~ /^[1-9][0-9]*$/ || $2 > n || seen[$1]++ { bad = 1 }
-    $1 > max { max = $1 } END { if (bad) exit 1; print max + 0 }' "$TEST_SHARD_MAP") \
-    || { echo "FAIL TEST_SHARD_MAP is not one \"GROUP SHARD\" line a group: $TEST_SHARD_MAP"; exit 1; }
+  if [ -n "$WORKER" ]; then SHARD_MAPPED=${TEST_SHARED_MAPPED:?}; fi
 fi
 if [ -n "$WORKER" ]; then
   # A worker: its own folder in the run's; what it prints outside a group goes
@@ -65,8 +60,24 @@ else
   trap 'rm -rf "$tmp"' EXIT
   SHARED=$tmp
   if [ -n "$SHARD_K" ]; then
-    mkdir "$tmp/mine" && awk -v k="$SHARD_K" '$2 == k { print $1 }' "${TEST_SHARD_MAP:-/dev/null}" | while read -r g; do : > "$tmp/mine/$g"; done \
-      || { echo "FAIL setup: the shard's groups"; exit 1; }
+    if [ -n "${TEST_SHARD_MAP:-}" ]; then
+      [ -f "$TEST_SHARD_MAP" ] && [ -r "$TEST_SHARD_MAP" ] \
+        || { echo "FAIL TEST_SHARD_MAP is not readable: $TEST_SHARD_MAP"; exit 1; }
+      awk -v k="$SHARD_K" -v n="$SHARD_N" '
+        NF != 2 || $1 !~ /^[1-9][0-9]*$/ || $2 !~ /^[1-9][0-9]*$/ || $2 > n || seen[$1]++ { bad = 1 }
+        $1 > max { max = $1 }
+        $2 == k { mine[$1] = 1 }
+        END {
+          if (bad || !NR || max != NR) exit 1
+          print NR
+          for (g in mine) print g
+        }' < "$TEST_SHARD_MAP" > "$tmp/groups" \
+        || { echo "FAIL TEST_SHARD_MAP is not one \"GROUP SHARD\" line a group: $TEST_SHARD_MAP"; exit 1; }
+      {
+        read -r SHARD_MAPPED && mkdir "$tmp/mine" && while read -r g; do : > "$tmp/mine/$g"; done
+      } < "$tmp/groups" || { echo "FAIL setup: the shard's groups"; exit 1; }
+    fi
+    export TEST_SHARED_MAPPED="$SHARD_MAPPED"
   fi
 fi
 mkdir "$tmp/bin" "$tmp/nojq" || { echo "FAIL setup"; exit 1; }

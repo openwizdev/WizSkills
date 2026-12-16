@@ -24,7 +24,8 @@ def listed(name):
 
 class CheckSuites(unittest.TestCase):
     def test_every_check_test_runs_in_the_check_suite(self):
-        tests = sorted(p.relative_to(HERE.parent).as_posix() for p in HERE.glob('test*.py'))
+        tests = sorted(p.relative_to(HERE.parent).as_posix() for folder in (HERE, HERE.parent / 'mcp')
+                       for p in folder.glob('test*.py'))
         self.assertIn('check/test_notice.py', tests)
         self.assertEqual(sorted(listed('check')), tests)
 
@@ -118,13 +119,13 @@ class CheckShards(unittest.TestCase):
         whole = [s for s in shards[2:] if '.' not in s['name']]
         listed_commands = sorted((shard['skill'], tuple(command['suite']))
                                  for shard in whole for command in shard['commands'])
-        split = {(row, tuple(suite)) for row, (suite, _) in run.PARTS.items()}
+        split = {(row, tuple(suite)) for row, (suite, _, _) in run.PARTS.items()}
         expected = sorted((name, tuple(command)) for name, commands in run.SUITES.items()
                           for command in commands if (name, tuple(command)) not in split)
         self.assertEqual(listed_commands, expected)
         self.assertEqual([(s['name'], s['skill'], [c['suite'] for c in s['commands']])
                           for s in shards if '.' in s['name']],
-                         [(f'{row}.{n}', row, [suite]) for row, (suite, count) in run.PARTS.items()
+                         [(f'{row}.{n}', row, [suite]) for row, (suite, count, _) in run.PARTS.items()
                           for n in range(1, count + 1)])
         for shard in shards:
             self.assertEqual(set(shard), {'name', 'skill', 'commands', 'env'})
@@ -582,6 +583,28 @@ def count_test_sh_groups(test_sh, app_identity_count):
 
 
 class SplitSuites(unittest.TestCase):
+    def test_launch_fleet_map_covers_each_group_once(self):
+        parts = [s for s in run.shards(run.ROOT) if s['name'].startswith('launch-fleet.')]
+        self.assertIn(len(parts), range(8, 11), 'catches: oversized or undersized fleet matrices')
+        self.assertEqual({s['env'].get('TEST_SHARD_MAP') for s in parts}, {'check/launch-fleet-shards.map'})
+        rows = (HERE / 'launch-fleet-shards.map').read_text().splitlines()
+        pairs = [tuple(map(int, row.split())) for row in rows]
+        self.assertTrue(pairs)
+        self.assertEqual(sorted(g for g, k in pairs), list(range(1, len(pairs) + 1)))
+        self.assertEqual({k for g, k in pairs}, set(range(1, len(parts) + 1)))
+
+    def test_incomplete_map_stops_before_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'shard map')
+            for data in ('10000 2\n', '1 2\n1 2\n', '1 3\n', ''):
+                with self.subTest(data=data):
+                    path.write_text(data)
+                    env = dict(run.clean_env(), TEST_SHARD='1/2', TEST_SHARD_MAP=str(path), TEST_JOBS='bad')
+                    result = subprocess.run(['sh', 'skills/launch-fleet/scripts/test.sh'], cwd=HERE.parent,
+                                            env=env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn('FAIL TEST_SHARD_MAP', result.stdout, 'catches: silently dropped groups')
+
     def test_an_extra_dotted_shard_fails_the_exactly_once_guard(self):
         shards = run.shards(run.ROOT)
         versions = next(c for s in shards if s['name'] == 'check' for c in s['commands']
@@ -683,16 +706,19 @@ class SplitSuites(unittest.TestCase):
                 mapped[int(g_s)] = int(s_s)
         max_mapped = max(mapped, default=0)
         total = int(re.search(r'^CASES=([0-9]+)\s*$', test_sh, re.M).group(1))
-        groups = 1037
+        _, group_cases = count_test_sh_groups(test_sh, app_identity_fixture_count(HERE.parent))
+        groups = len(group_cases)
         assigned = {k: [] for k in range(1, len(parts) + 1)}
         for g in range(1, groups + 1):
             owner = mapped.get(g) if g <= max_mapped else ((g - 1) % len(parts)) + 1
             assigned[owner].append(g)
         sample = [parts[2], parts[3]]
         base_records = {
-            parts[2]['name']: {'total': total, 'groups': groups, 'groups_ran': list(assigned[3]), 'cases': 79},
-            parts[3]['name']: {'total': total, 'groups': groups, 'groups_ran': list(assigned[4]), 'cases': 75},
+            part['name']: {'total': total, 'groups': groups, 'groups_ran': assigned[k],
+                           'cases': sum(group_cases[g - 1] for g in assigned[k])}
+            for k, part in enumerate(sample, 3)
         }
+        self.verify_launch_fleet_partition(parts, test_sh, map_text, base_records, sample)
         with self.subTest('inflated_CASES'):
             bad_sh = re.sub(r'^CASES=[0-9]+$', 'CASES=9999', test_sh, count=1, flags=re.M)
             bad_recs = {k: {**v, 'total': 9999} for k, v in base_records.items()}
@@ -704,10 +730,8 @@ class SplitSuites(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 self.verify_launch_fleet_partition(parts, bad_sh, map_text, base_records, sample)
         with self.subTest('sampled_shard_case_count_drift'):
-            bad_recs = {
-                parts[2]['name']: {**base_records[parts[2]['name']], 'cases': 78},
-                parts[3]['name']: dict(base_records[parts[3]['name']]),
-            }
+            bad_recs = {name: dict(record) for name, record in base_records.items()}
+            bad_recs[sample[0]['name']]['cases'] -= 1
             with self.assertRaises(AssertionError):
                 self.verify_launch_fleet_partition(parts, test_sh, map_text, bad_recs, sample)
         with self.subTest('extra_group_in_unsampled_shard'):

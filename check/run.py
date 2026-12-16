@@ -138,21 +138,24 @@ SUITES = {
               ['python3', '-I', 'check/test_packaged_scripts.py'],
               ['python3', '-I', 'check/test_checkpoints_authority.py'],
               ['python3', '-I', 'check/test_cursor_plugin.py'],
-              ['python3', '-I', 'check/test_presence.py']],
+              ['python3', '-I', 'check/test_presence.py'],
+              ['python3', '-I', 'mcp/test_server.py'],
+              ['python3', '-I', 'mcp/test_fetch.py'],
+              ['python3', '-I', 'mcp/test_roles.py']],
     'tools': [['python3', '-I', 'tools/review-rounds/test_bench.py'],
               ['python3', '-I', 'tools/comment-check/test_ci.py'],
               ['python3', '-I', 'tools/comment-check/test_commands.py']],
 }
 
-PARTS = {'launch-fleet': (['sh', 'skills/launch-fleet/scripts/test.sh'], 14)}
+PARTS = {'launch-fleet': (['sh', 'skills/launch-fleet/scripts/test.sh'], 10, 'check/launch-fleet-shards.map')}
 
 
 def rows():
     for name, commands in SUITES.items():
-        split, count = PARTS.get(name, (None, 0))
+        split, count, group_map = PARTS.get(name, (None, 0, None))
         yield name, name, [c for c in commands if c != split], {}
         for n in range(1, count + 1):
-            yield f'{name}.{n}', name, [split], {'TEST_SHARD': f'{n}/{count}'}
+            yield f'{name}.{n}', name, [split], {'TEST_SHARD': f'{n}/{count}', 'TEST_SHARD_MAP': group_map}
 
 # The skills not adapted from Matt Pocock's, each with the source line its
 # SKILL.md carries exactly, on a line of its own, instead of his notice.

@@ -101,7 +101,7 @@ def make_skill_tree(tmp):
     skill = root / 'skills' / 'demo'
     (skill / 'agents').mkdir(parents=True)
     (skill / 'SKILL.md').write_text(
-        '---\nname: demo\ndescription: A synthetic skill.\nversion: 0.2.0\n---\n\n'
+        '---\nname: demo\ndescription: A synthetic skill.\nmetadata:\n  version: 0.2.0\n---\n\n'
         'Credit: adapted; see [NOTICE.md](NOTICE.md).\n',
         encoding='utf-8',
     )
@@ -141,14 +141,23 @@ DESCRIPTION = 'description: A synthetic skill.'
 
 class SkillVersion(unittest.TestCase):
     def test_description_length_boundary(self):
-        self.assertEqual(findings(NAME, 'description: ' + 'x' * 180, 'version: 0.2.0'), [])
-        self.assertEqual(findings(NAME, 'description: ' + 'x' * 181, 'version: 0.2.0'),
+        self.assertEqual(findings(NAME, 'description: ' + 'x' * 180, 'metadata:', '  version: 0.2.0'), [])
+        self.assertEqual(findings(NAME, 'description: ' + 'x' * 181, 'metadata:', '  version: 0.2.0'),
                          ['`description` is longer than 180 characters'])
 
     def test_a_valid_version_passes(self):
         for version in ('0.2.0', '1.0.0', '0.2.0-rc.1', '2.10.3+build.7', '"0.2.0"'):
             with self.subTest(version=version):
-                self.assertEqual(findings(NAME, DESCRIPTION, f'version: {version}'), [])
+                self.assertEqual(findings(NAME, DESCRIPTION, 'metadata:', f'  version: {version}'), [])
+
+    def test_public_headers_require_metadata_version(self):
+        for header in [('version: 0.2.0',), ('  version: 0.2.0',),
+                       ('metadata:', '  version: 0.2.0', 'version: 0.2.0'),
+                       ('metadata:', '  version: 0.2.0', 'disable-model-invocation: true')]:
+            with self.subTest(header=header):
+                self.assertTrue(findings('name: ask-wiz', DESCRIPTION, *header, name='ask-wiz'))
+        self.assertEqual(findings(NAME, DESCRIPTION, 'license: MIT', 'compatibility: Python',
+                                  'allowed-tools: git', 'metadata:', '  author: demo', '  version: 0.2.0'), [])
 
     def test_a_missing_version_is_refused(self):
         self.assertEqual(findings(NAME, DESCRIPTION),
@@ -157,11 +166,11 @@ class SkillVersion(unittest.TestCase):
     def test_a_malformed_version_is_refused(self):
         for version in ('v0.2.0', '0.2', '0.2.0.1', '01.2.0', '0.2.x', 'latest', '0.2.0-', '1.0.0+'):
             with self.subTest(version=version):
-                self.assertEqual(findings(NAME, DESCRIPTION, f'version: {version}'),
+                self.assertEqual(findings(NAME, DESCRIPTION, 'metadata:', f'  version: {version}'),
                                  ['`version` is not a semver version such as `0.2.0`'])
 
     def test_a_repeated_version_is_refused(self):
-        self.assertEqual(findings(NAME, DESCRIPTION, 'version: 0.2.0', 'version: 0.2.1'),
+        self.assertEqual(findings(NAME, DESCRIPTION, 'metadata:', '  version: 0.2.0', '  version: 0.2.1'),
                          ['`version` appears twice'])
 
 

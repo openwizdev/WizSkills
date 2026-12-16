@@ -1,8 +1,8 @@
 ---
 name: ask-wiz
 description: Recommend the next skill or workflow. Use when the user starts Ask Wiz to ask what skill to use or what to do next.
-disable-model-invocation: true
-version: 0.2.3
+metadata:
+  version: 0.2.3
 ---
 
 # Ask Wiz

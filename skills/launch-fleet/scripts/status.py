@@ -154,11 +154,19 @@ def installed(name):
     if lines[0] != '---' or '---' not in lines[1:]:
         return None
     front = lines[1:lines.index('---', 1)]
-    found = [line[len('version:'):].strip() for line in front if line.startswith('version:')]
+    found = []
+    metadata = False
+    for line in front:
+        if not line.startswith(' '):
+            metadata = line == 'metadata:'
+        if line.lstrip().startswith('version:'):
+            if not (line.startswith('version: ') or metadata and line.startswith('  version: ')):
+                return None
+            found.append(line.partition(':')[2].strip())
     if len(found) != 1:
         return None
     value = found[0]
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
         value = value[1:-1]
     return value if re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value) else None
 

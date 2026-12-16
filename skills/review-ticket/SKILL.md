@@ -1,7 +1,8 @@
 ---
 name: review-ticket
 description: Independently review a ticket pull request and post a verdict. Use when assigned as its reviewer, asked to re-check it or checking if review is due.
-version: 0.6.0
+metadata:
+  version: 0.6.0
 ---
 
 # Review a ticket

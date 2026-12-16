@@ -1,7 +1,8 @@
 ---
 name: to-tickets
 description: Split a spec into sized tickets and check the plan. Use when to-spec hands over a spec or when an existing ticket plan needs revision.
-version: 0.5.0
+metadata:
+  version: 0.5.0
 ---
 
 # To tickets

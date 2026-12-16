@@ -1,7 +1,8 @@
 ---
 name: wiz
 description: "Handle a task from /wiz: do a quick fix directly, offer a fleet card on three or more files or a clean split, and search the market only if openwiz lists market."
-version: 0.1.0
+metadata:
+  version: 0.1.0
 ---
 
 # Wiz (`/wiz`)

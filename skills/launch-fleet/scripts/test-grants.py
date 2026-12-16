@@ -1012,7 +1012,11 @@ class ProtectedGrantProof(unittest.TestCase):
             case='protected-paths-list',
             catches='catches: WizSkills docs/agents/fleet.md omitting ## Protected paths or tools/egress-audit/allowed.json, causing all protected grants in WizSkills to fail closed',
         ):
-            self.assertEqual(g.protected_paths(fleet_md), [path])
+            try:
+                paths = g.protected_paths(fleet_md)
+            except ValueError as exc:
+                self.fail(f'docs/agents/fleet.md rejected by protected_paths(): {exc}')
+            self.assertEqual(paths, [path])
         owner = g.owner_login(fleet_md)
         bots = sorted(g.bot_authors(fleet_md))
         self.assertTrue(owner)
@@ -1024,10 +1028,11 @@ class ProtectedGrantProof(unittest.TestCase):
             catches='catches: WizSkills docs/agents/fleet.md admitting a protected-path grant without the owner thumbs-up reaction',
         ):
             no_rx = reaction_comment('IC_repo_no_rx', body, login=bot_login)
-            self.assertEqual(
-                g.check_comment_grants([no_rx], 'openwizdev/WizSkills', fleet_md, [path]),
-                {'ok': False, 'admitted': [], 'refused': [path]},
-            )
+            try:
+                res = g.check_comment_grants([no_rx], 'openwizdev/WizSkills', fleet_md, [path])
+            except ValueError as exc:
+                self.fail(f'docs/agents/fleet.md rejected by check_comment_grants(): {exc}')
+            self.assertEqual(res, {'ok': False, 'admitted': [], 'refused': [path]})
         with self.subTest(
             case='refuses-outsider-reaction-edited-comment-and-owner-comment',
             catches='catches: WizSkills docs/agents/fleet.md accepting outsider reactions, post-reaction edits, or non-bot grant comments for protected paths',
@@ -1041,26 +1046,26 @@ class ProtectedGrantProof(unittest.TestCase):
                 'IC_repo_owner', body, author_type='User', login=owner, nodes=[rx(login=owner)],
             )
             for comment in (outsider_rx, edited_after, owner_authored):
-                self.assertEqual(
-                    g.check_comment_grants([comment], 'openwizdev/WizSkills', fleet_md, [path]),
-                    {'ok': False, 'admitted': [], 'refused': [path]},
-                )
+                try:
+                    res = g.check_comment_grants([comment], 'openwizdev/WizSkills', fleet_md, [path])
+                except ValueError as exc:
+                    self.fail(f'docs/agents/fleet.md rejected by check_comment_grants(): {exc}')
+                self.assertEqual(res, {'ok': False, 'admitted': [], 'refused': [path]})
         with self.subTest(
             case='admits-bot-grant-with-live-owner-reaction-and-preserves-unprotected-grants',
             catches='catches: WizSkills docs/agents/fleet.md refusing a valid bot grant with live owner thumbs-up or breaking unprotected path grants',
         ):
             valid_rx = reaction_comment('IC_repo_ok', body, login=bot_login, nodes=[rx(login=owner)])
-            self.assertEqual(
-                g.check_comment_grants([valid_rx], 'openwizdev/WizSkills', fleet_md, [path]),
-                {'ok': True, 'admitted': [path], 'refused': []},
-            )
-            unprotected = reaction_comment(
-                'IC_repo_unprot', '**F4 supporting edit granted:** `notes/ok.md`.', login=bot_login,
-            )
-            self.assertEqual(
-                g.check_comment_grants([unprotected], 'openwizdev/WizSkills', fleet_md, ['notes/ok.md']),
-                {'ok': True, 'admitted': ['notes/ok.md'], 'refused': []},
-            )
+            try:
+                res_ok = g.check_comment_grants([valid_rx], 'openwizdev/WizSkills', fleet_md, [path])
+                unprotected = reaction_comment(
+                    'IC_repo_unprot', '**F4 supporting edit granted:** `notes/ok.md`.', login=bot_login,
+                )
+                res_unprot = g.check_comment_grants([unprotected], 'openwizdev/WizSkills', fleet_md, ['notes/ok.md'])
+            except ValueError as exc:
+                self.fail(f'docs/agents/fleet.md rejected by check_comment_grants(): {exc}')
+            self.assertEqual(res_ok, {'ok': True, 'admitted': [path], 'refused': []})
+            self.assertEqual(res_unprot, {'ok': True, 'admitted': ['notes/ok.md'], 'refused': []})
 
 
 if __name__ == '__main__':

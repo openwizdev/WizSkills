@@ -445,9 +445,6 @@ def scope_path(token):
 
 
 def fleet_supporting(text, n):
-    # The backticked paths of fleet.md's numbered Supporting edits, `<ticket>` read as n, as
-    # OpenWiz's tools/owned-paths/check.py reads its standing rule. A folder named without the
-    # placeholder (`.changeset/`) covers only this ticket's own files directly in it.
     rules = []
     for line in section(text, 'supporting edits'):
         if re.match(r'\d+\. ', line):
@@ -467,8 +464,6 @@ def fleet_covers(rule, path, n):
 
 
 def check_grant_paths(body, here):
-    # The paths OpenWiz's tools/owned-paths/check.py (grant_paths) admits from one comment: every
-    # backticked path after the first marker, or none when the comment names only other repositories.
     m = CHECK_GRANT.search(body)
     if not m:
         return set()
@@ -485,9 +480,6 @@ def check_grant_paths(body, here):
 
 
 def granted(items, trusted, here):
-    # Paths a record author granted on the ticket itself: the first backticked path of a line that
-    # starts **F4 supporting edit granted:**, naming no other repository, and only when the
-    # owned-paths check admits that path from the same comment.
     paths = []
     for c in items:
         if author_of(c) not in trusted:
@@ -504,7 +496,6 @@ def granted(items, trusted, here):
 
 
 class ScopeSources:
-    # fleet.md at the base and the ticket's grant comments, read only when a path needs them.
     def __init__(self, repo, n, base, here):
         self.repo, self.n, self.base, self.here = repo, n, base, here
         self.text = self.fleet = self.grants = None

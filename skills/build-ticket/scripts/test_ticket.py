@@ -406,8 +406,6 @@ class Scope(Case):
         return [c[-1] for c in self.load()['calls'] if c[:1] == ['api'] and c[-1].endswith('/comments')]
 
     def test_scope_counts_a_record_author_f4_grant_on_the_ticket_only(self):
-        # catches: scope ignoring a ticket grant check.py honours, or honouring one check.py's
-        # trust rules (record author, this ticket, this repository) would not.
         self.write('notes/granted.md', 'x\n')
         self.commit()
         grant = '**F4 supporting edit granted:** `notes/granted.md`'
@@ -450,9 +448,6 @@ class Scope(Case):
                     self.comments(int(number))
 
     def test_scope_counts_fleet_md_supporting_edits_at_the_base_only(self):
-        # catches: scope ignoring fleet.md's standing supporting edits, widening a folder rule to
-        # other tickets' files, counting a bullet that is not a numbered item, or reading the head's
-        # fleet.md, which the pull request itself can change.
         self.base_fleet(FLEET + '\n## Supporting edits\n\n'
                         '1. **Its changelog line** as `changes/<ticket>.md`.\n'
                         '2. **Its own changeset** under `.changeset/`, naming only its skills.\n'
@@ -485,8 +480,6 @@ class Scope(Case):
         self.assertEqual(last(out), 'scope: 6 path(s) outside the owned paths: ask first')
 
     def test_scope_grants_fail_closed_on_untrusted_or_unreadable_sources(self):
-        # catches: a missing or malformed Record authors row, or a failed comment read, still
-        # admitting a granted path or printing scope: ok.
         self.write('notes/granted.md', 'x\n')
         self.commit()
         self.comments(41, *self.grant(('owner-1', '**F4 supporting edit granted:** `notes/granted.md`')))
@@ -505,6 +498,15 @@ class Scope(Case):
             self.assertEqual(code, 1, out + err)
             self.assertIn('OUT: notes/granted.md', out.splitlines())
             self.assertIn('scope: note: malformed Record authors row: no F4 grant is trusted', out.splitlines())
+        with self.subTest('two Record authors rows trust no grant'):
+            self.base_fleet(FLEET + '| Record authors | `stranger` |\n')
+            self.write('notes/granted.md', 'w\n')
+            self.commit()
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('OUT: notes/granted.md', out.splitlines())
+            self.assertIn('scope: note: no single Record authors row in the GitHub identity table: '
+                          'no F4 grant is trusted', out.splitlines())
         with self.subTest('no fleet.md at the base trusts no grant'):
             self.git('rm', '-q', 'docs/agents/fleet.md')
             self.git('commit', '-q', '-m', 'drop fleet')

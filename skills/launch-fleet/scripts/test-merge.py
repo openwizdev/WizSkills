@@ -2650,6 +2650,12 @@ class Drops(unittest.TestCase):
             ('pending: the commit that last left the merge queue does not read; nothing was written, '
              'so read it again next wake', 'unreadable removed commit',
              lambda: fresh(removals=[dict(removal, beforeCommit={'oid': None})]), (), None),
+            ('pending: an earlier commit that left the merge queue does not read; nothing was written, '
+             'so read it again next wake', 'unreadable earlier removed commit',
+             lambda: fresh(removals=[
+                 {'createdAt': '2026-11-22T09:55:00Z', 'reason': 'failed_checks', 'actor': BOT,
+                  'beforeCommit': {'oid': HEAD, 'parents': {'nodes': [None]}}},
+                 dict(removal, beforeCommit={'oid': OTHER})]), (), None),
             (unread, 'receipt, drop record, claim and duplicate',
              lambda: records(dict(enqueued=None), [comment(4006, CLAIMED)]), (), None),
             (written, 'first enqueue read back, its removal before its enqueue reads',

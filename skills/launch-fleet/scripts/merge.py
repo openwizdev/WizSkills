@@ -1190,9 +1190,11 @@ def removed_commit(before):
     return (oid, parent_oids[1] if len(parent_oids) == 2 else None)
 
 
-def removal_matches(before, head):
+def removal_match(before, head):
     info = removed_commit(before)
-    return info is not None and head in info
+    if info is None:
+        return None
+    return head in info
 
 
 def tied(repo, p, head, number=None):
@@ -1201,17 +1203,26 @@ def tied(repo, p, head, number=None):
         return None
     before = nodes[-1].get('beforeCommit')
     if removed_commit(before) is None:
-        null_before = before is None or (isinstance(before, dict) and before.get('oid') is None)
+        null_before = (before is None
+                       or (isinstance(before, dict) and before.get('oid') is None
+                           and ('parents' not in before or before['parents'] is None)))
         if (null_before
-                and not any(removal_matches(n.get('beforeCommit'), head) for n in nodes)
+                and all(removal_match(n.get('beforeCommit'), head) is False for n in nodes[:-1])
                 and approved_after(repo, number, head, nodes[-1].get('createdAt'))):
             return None
         return ('pending: the commit that last left the merge queue does not read; nothing was written, '
                 'so read it again next wake')
-    exact = [n for n in nodes if removal_matches(n.get('beforeCommit'), head)]
+    matches = [(n, removal_match(n.get('beforeCommit'), head)) for n in nodes]
+    exact = [i for i, (_, matched) in enumerate(matches) if matched is True]
     if not exact:
+        if any(matched is None for _, matched in matches):
+            return ('pending: an earlier commit that left the merge queue does not read; nothing was written, '
+                    'so read it again next wake')
         return None
-    left = exact[-1].get('createdAt')
+    if any(matched is None for _, matched in matches[exact[-1] + 1:]):
+        return ('pending: an earlier commit that left the merge queue does not read; nothing was written, '
+                'so read it again next wake')
+    left = matches[exact[-1]][0].get('createdAt')
     added = ((p.get('enqueued') or {}).get('nodes') or [None])[-1]
     added = added if isinstance(added, dict) else {}
     at, login = added.get('createdAt'), enqueued_login(added)

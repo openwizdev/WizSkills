@@ -27,6 +27,7 @@ OPEN = ("still open after the ", "disputed, kept: ")
 USER = re.compile(r"User path: \S.*")
 CLASS = re.compile(r"Class: (.*)")
 CLASS_WORD = re.compile(r"input|error-path|guard|output|state|files|process|credential|other: [a-z]+(?:-[a-z]+)*")
+GUARD_LINE = re.compile(r"^[ \t]*Class:[ \t]*guard[ \t]*$", re.M | re.I)
 RISK = re.compile(r"Risk: (?:security|privacy|data loss): \S.*")
 POLISH = re.compile(r"Polish issue: #[1-9][0-9]*\.?$")
 PRE = re.compile(r"Pre-existing issue: #[1-9][0-9]*\.?$")
@@ -275,6 +276,8 @@ def check(text, description, mode, head, earlier, decision=None, changed=None, c
             problems.append(f"{i}: keeps its Risk: line")
         if f["logged"] and (f["risk"] or not blocking):
             problems.append(f"{i}: a Risk: blocker is never logged" if f["risk"] else f"{i}: only a blocker is logged")
+        elif f["logged"] and "guard" in f["classes"]:
+            problems.append(f"{i}: a Class: guard blocker is never logged; it goes to the fresh round like a Risk: blocker")
         elif blocking and not f["new"] and (f["logged"] or (f["status"] or "").startswith(OPEN)) \
                 and not (f["user"] or f["risk"]):
             problems.append(f"{i}: an open or logged blocker restates its User path: or Risk: line")
@@ -286,7 +289,7 @@ def check(text, description, mode, head, earlier, decision=None, changed=None, c
     if counts is not None:
         counts.update(late=len(late), held=held)
     opened = open_blockers(r)
-    risky = {f["id"] for f in r["findings"] if f["risk"]}
+    risky = {f["id"] for f in r["findings"] if f["risk"] or "guard" in f["classes"]}
     if mode != "full":
         problems += [f"{i}: only a Risk: blocker goes to the fresh round; log a User path: blocker"
                      for i in opened if i not in risky]
@@ -729,6 +732,14 @@ def follow_up_repo_info(repo, pr_repo):
 
 
 def follow_up(a):
+    finding = Path(a.finding).read_text(encoding="utf-8").strip()
+    if a.class_word is not None and not a.logged:
+        raise Refusal("--class is only for a --logged blocker")
+    if a.class_word is not None and not CLASS_WORD.fullmatch(a.class_word):
+        raise Refusal(f"--class {a.class_word!r} is not a word from references/verdict.md")
+    if a.logged and (a.class_word == "guard" or GUARD_LINE.search(finding)):
+        raise Refusal("a Class: guard blocker is never logged; "
+                      "it stays open for a fresh, stronger builder like a Risk: blocker")
     repo = a.repo
     pr_repo = parse_pr_repo(a.pr, repo)
     repo_info = follow_up_repo_info(repo, pr_repo)
@@ -739,7 +750,6 @@ def follow_up(a):
         raise Refusal("docs/agents/triage-labels.md names no single needs-triage label; the project needs the setup skill")
     if re.search(r"[`$\"]", a.title):
         raise Refusal("keep backticks, $ and double quotes out of the title")
-    finding = Path(a.finding).read_text(encoding="utf-8").strip()
     finding += "" if finding.endswith(".") else "."
     marker = f"Follow-up of #{a.ticket} (spec #{a.spec})"
     head = marker + "\n\n"
@@ -1000,6 +1010,7 @@ def main(argv=None):
         f.add_argument("--" + name, required=True)
     f.add_argument("--logged", choices=("re-check", "final check"))
     f.add_argument("--user-path")
+    f.add_argument("--class", dest="class_word", help="a logged blocker's Class: word; guard is refused")
     c = sub.add_parser("self-check")
     c.add_argument("description", help="the pull request description you will hand back, as a file")
     c.add_argument("--base", default="origin/main")

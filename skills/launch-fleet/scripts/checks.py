@@ -153,8 +153,5 @@ def latest_check(group):
         return None
     top = max(times)
     winners = [c for c, t in zip(group, times) if t == top]
-    if all(isinstance(c.get('id'), str) and c['id'] for c in winners):
-        newest = max(c['id'] for c in winners)
-        winners = [c for c in winners if c['id'] == newest]
     outcomes = {c.get('state') for c in winners}
     return winners[0] if len(outcomes) == 1 else None

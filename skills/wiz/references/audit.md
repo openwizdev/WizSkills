@@ -18,11 +18,18 @@ Explains the user's own local `openwiz audit` report in plain words. Runs only w
 ```sh
 python3 -I - "$@" <<'PY'
 import argparse, json, math, re, shutil, subprocess, sys
+from decimal import Decimal, InvalidOperation
 
 FOOTER = 'Measured on this machine. Nothing was sent.'
 USAGE_HDR, CMDS_HDR = re.compile(r'^usage\s*:', re.I), re.compile(r'^(?:commands|subcommands)\s*:', re.I)
 USAGE_AUDIT, CMD_AUDIT = re.compile(r'^\s+openwiz\s+audit(?:\s|$)'), re.compile(r'^\s{2,}(?:openwiz\s+)?audit(?:\s|$)')
-LABEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$')
+LANE_RE = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*:[A-Za-z0-9._-]+:[A-Za-z0-9_-]{1,32}$')
+WIN_LABEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$')
+PUBLIC_TEXT_BAD_RE = re.compile(
+    r'[@\x00-\x1f\x7f]|(?:^|[^A-Za-z0-9])(?:acct|org|usr|mch|prj|proj|thr|auto)_[A-Za-z0-9_-]+'
+    r'|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_|glpat-|xox[abprs]-'
+    r'|AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.|-----BEGIN|[A-Za-z0-9+=_-]{40,}'
+)
 SECTIONS = ('context_trimmed', 'usage', 'waste_avoided', 'spend')
 SPEC = {
     'context_trimmed': (('tokens', 'utf8-bytes-div-4-ceil', 'context-apply-records'), {'no-records', 'no-before-state', 'unreadable'}),
@@ -42,6 +49,12 @@ def pos_float(raw):
     except ValueError as err: raise argparse.ArgumentTypeError('must be a positive number') from err
     if not math.isfinite(v) or v <= 0: raise argparse.ArgumentTypeError('must be a positive number')
     return v
+def parse_dec(tok):
+    try: f, d = float(tok), Decimal(tok)
+    except (ValueError, InvalidOperation) as err: raise ValueError(f'invalid JSON number: {tok}') from err
+    if not math.isfinite(f) or not d.is_finite() or (d != 0 and not (-324 <= d.adjusted() <= 308)):
+        raise ValueError(f'overflowed JSON number: {tok}')
+    return d
 def loads_strict(text):
     def no_dups(pairs):
         out = {}
@@ -50,17 +63,21 @@ def loads_strict(text):
             out[k] = v
         return out
     def no_nonfinite(tok): raise ValueError(f'non-finite JSON number: {tok}')
-    return json.loads(text, object_pairs_hook=no_dups, parse_constant=no_nonfinite)
-def check_finite(obj):
-    if isinstance(obj, float) and not math.isfinite(obj): raise ValueError('overflowed JSON number')
-    if isinstance(obj, dict):
-        for v in obj.values(): check_finite(v)
-    elif isinstance(obj, list):
-        for v in obj: check_finite(v)
+    return json.loads(text, object_pairs_hook=no_dups, parse_float=parse_dec, parse_constant=no_nonfinite)
 def is_num(v, integer=False):
     if isinstance(v, bool): return False
-    return isinstance(v, int) if integer else (isinstance(v, (int, float)) and math.isfinite(v))
-def fmt(v): return str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+    if isinstance(v, int): return True
+    if not isinstance(v, Decimal) or not v.is_finite(): return False
+    if not integer or v == 0: return True
+    t = v.as_tuple()
+    return t.exponent >= 0 or not any(t.digits[t.exponent:])
+def is_public_text(v): return isinstance(v, str) and bool(v) and PUBLIC_TEXT_BAD_RE.search(v) is None
+def fmt(v):
+    if isinstance(v, Decimal):
+        if v == 0: return '0'
+        s = format(v, 'f')
+        return s.rstrip('0').rstrip('.') if '.' in s else s
+    return str(v)
 def plural(n, word): return f'{fmt(n)} {word}' if n == 1 else f'{fmt(n)} {word}s'
 def catalogue_has_audit(text):
     try: data = loads_strict(text)
@@ -122,7 +139,7 @@ def render(doc):
             if (not is_num(val, True) or val < 0 or sec.get('label') != 'estimate' or not isinstance(applied, list) or not applied
                     or not all(isinstance(r, dict) and is_num(r.get('before'), True) and is_num(r.get('after'), True)
                                and 0 <= r['after'] <= r['before'] for r in applied)
-                    or sum(r['before'] - r['after'] for r in applied) != val):
+                    or sum(int(r['before']) - int(r['after']) for r in applied) != int(val)):
                 raise ValueError('context_trimmed: invalid measured fields')
             lines.append(f'Context trimmed: {fmt(val)} {unit} (estimate) from {plural(len(applied), "applied recommendation")} [method: {method}, source: {source}]')
         elif name == 'usage':
@@ -132,36 +149,39 @@ def render(doc):
             lines.append(f'Usage: {fmt(val)} {unit} over {fmt(win["days"])} days (readings, not savings) [method: {method}, source: {source}]')
             total = 0
             for lane in lanes:
-                if not isinstance(lane, dict) or not LABEL_RE.fullmatch(str(lane.get('lane', ''))) or not is_num(lane.get('readings'), True) or lane['readings'] < 1:
+                lane_id = lane.get('lane') if isinstance(lane, dict) else None
+                if (not isinstance(lane, dict) or not is_public_text(lane_id) or len(lane_id) > 120
+                        or not LANE_RE.fullmatch(lane_id) or not is_num(lane.get('readings'), True) or lane['readings'] < 1):
                     raise ValueError('usage: invalid lane')
-                total += lane['readings']
+                total += int(lane['readings'])
                 wins = lane.get('windows')
                 if not isinstance(wins, list) or not wins: raise ValueError('usage: invalid lane windows')
                 parts = []
                 for w in wins:
-                    if (not isinstance(w, dict) or not LABEL_RE.fullmatch(str(w.get('label', '')))
+                    w_label = w.get('label') if isinstance(w, dict) else None
+                    if (not isinstance(w, dict) or not is_public_text(w_label) or not WIN_LABEL_RE.fullmatch(w_label)
                             or not is_num(w.get('latest_used_percent')) or not is_num(w.get('max_used_percent'))
                             or not (0 <= w['latest_used_percent'] <= w['max_used_percent'] <= 100)):
                         raise ValueError('usage: invalid window')
-                    parts.append(f'{w["label"]}: latest {fmt(w["latest_used_percent"])}%, max {fmt(w["max_used_percent"])}%')
-                lines.append(f'  {lane["lane"]}: {plural(lane["readings"], "reading")} ({"; ".join(parts)})')
-            if total != val: raise ValueError('usage: lane readings disagree with total')
+                    parts.append(f'{w_label}: latest {fmt(w["latest_used_percent"])}%, max {fmt(w["max_used_percent"])}%')
+                lines.append(f'  {lane_id}: {plural(lane["readings"], "reading")} ({"; ".join(parts)})')
+            if total != int(val): raise ValueError('usage: lane readings disagree with total')
         elif name == 'waste_avoided':
             counts, receipts = sec.get('counts'), sec.get('receipts')
             keys = ('duplicate_starts', 'unapproved_agents', 'left_running', 'caught_before_merge')
             if (not is_num(val, True) or val < 0 or not is_num(receipts, True) or receipts < 1 or not isinstance(counts, dict)
                     or set(counts.keys()) != set(keys) or not all(is_num(counts[k], True) and counts[k] >= 0 for k in keys)
-                    or sum(counts.values()) != val):
+                    or sum(int(counts[k]) for k in keys) != int(val)):
                 raise ValueError('waste_avoided: invalid measured fields')
             lines.append(
                 f'Waste avoided: {fmt(val)} {unit} across {plural(receipts, "receipt")} '
-                f'(duplicate starts: {counts["duplicate_starts"]}, unapproved agents: {counts["unapproved_agents"]}, '
-                f'left running: {counts["left_running"]}, caught before merge: {counts["caught_before_merge"]}) '
+                f'(duplicate starts: {fmt(counts["duplicate_starts"])}, unapproved agents: {fmt(counts["unapproved_agents"])}, '
+                f'left running: {fmt(counts["left_running"])}, caught before merge: {fmt(counts["caught_before_merge"])}) '
                 f'[method: {method}, source: {source}]'
             )
         elif name == 'spend':
             mc, uc, tickets = sec.get('metered_count'), sec.get('unmetered_count'), sec.get('tickets')
-            if not is_num(val) or val < 0 or not is_num(mc, True) or mc < 1 or not is_num(uc, True) or uc < 0 or not isinstance(tickets, list) or len(tickets) != mc + uc:
+            if not is_num(val) or val < 0 or not is_num(mc, True) or mc < 1 or not is_num(uc, True) or uc < 0 or not isinstance(tickets, list) or len(tickets) != int(mc) + int(uc):
                 raise ValueError('spend: invalid measured fields')
             extra = f'; {plural(uc, "unmetered ticket")} left out' if uc > 0 else ''
             lines.append(f'Spend: {fmt(val)} {unit} across {plural(mc, "metered ticket")}{extra} [method: {method}, source: {source}]')
@@ -183,7 +203,6 @@ def main():
         print(f'wiz audit: openwiz audit --json failed with exit {res.returncode}', file=sys.stderr); return 1
     try:
         doc = loads_strict(res.stdout)
-        check_finite(doc)
         out = render(doc)
     except ValueError as err:
         print(f'wiz audit: invalid audit report: {err}', file=sys.stderr); return 1

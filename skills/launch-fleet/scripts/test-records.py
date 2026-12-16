@@ -3,7 +3,9 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import py_compile
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -53,7 +55,10 @@ class Fleet(unittest.TestCase):
                         dict(id=THREAD, title='Review #31 at ' + SHA[:8], branch=None, archivedAt=None)]
         (self.dir / 'bin').mkdir()
         for name, source in [('gh', HERE / 'fixtures/gh.py'), ('room-cli', HERE / 'fixtures/room.py')]:
-            (self.dir / 'bin' / name).write_text('#!/bin/sh\nexec ' + sys.executable + ' -I -S ' + str(source) + ' "$@"\n')
+            bytecode = self.dir / (name + '.pyc')
+            py_compile.compile(str(source), cfile=str(bytecode), doraise=True)
+            command = shlex.join([sys.executable, '-I', '-S', str(bytecode)])
+            (self.dir / 'bin' / name).write_text(f'#!/bin/sh\nexec {command} "$@"\n')
             (self.dir / 'bin' / name).chmod(0o755)
         self.env = dict(os.environ, PATH=str(self.dir / 'bin') + ':' + os.environ['PATH'],
             GH_REPO=self.world['repo'], FAKE_GH_WORLD=str(self.dir / 'world.json'), FAKE_GH_LOG=str(self.dir / 'gh.log'),
@@ -1124,7 +1129,6 @@ class FinishedNonDriverReview(unittest.TestCase):
 
 
 def workers():
-    # Like test.sh, respect a container quota smaller than the visible CPU count.
     count = os.cpu_count() or 1
     try:
         quota, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()
@@ -1134,15 +1138,13 @@ def workers():
 
 
 def run_method(name):
-    # A fresh interpreter keeps environment changes and class fixtures local.
     with tempfile.TemporaryDirectory() as directory:
-        return subprocess.run([sys.executable, '-I', str(HERE / 'test-records.py'), '--method', name],
+        return subprocess.run([sys.executable, '-I', '-S', str(HERE / 'test-records.py'), '--method', name],
                               env=dict(os.environ, TMPDIR=directory), capture_output=True, text=True)
 
 
 class RecordsSuite(unittest.TestSuite):
     def run(self, result, debug=False):
-        # Start the two 12-call wake matrices first so neither runs alone at the end.
         heavy = {'Fleet.test_recheck_finds_original_reviewer',
                  'Fleet.test_edited_give_up_keeps_retired_identity_for_closure_only'}
         cases = sorted(self, key=lambda case: case.id().removeprefix(__name__ + '.') not in heavy)
@@ -1169,7 +1171,6 @@ class RecordsSuite(unittest.TestSuite):
 
 
 def load_tests(loader, tests, pattern):
-    # Both check/run.py's file loader and unittest.main call this hook.
     cases = [case for group in tests for case in group]
     if not cases or len({case.id() for case in cases}) != tests.countTestCases():
         raise ValueError('empty or duplicate records inventory')

@@ -2308,7 +2308,7 @@ def ticket_lines_now($s): . as $t
                | look(.number; $rs; "blocked on scope \($st.rec.id)/\(if $act == null then "none" else "\($act.id)@\($act.at)" end): thread \($st.rec | thread) has no branch")
              else "check start #\(.number): thread \($st.rec | thread), no branch 30 minutes after the start"
                + (if $st.rec.r == "started" and ($st.rec | thread // "" | startswith("thr_"))
-                  then "; verify the outcome with its starter" else "" end) end
+                  then "; verify the first-turn outcome" else "" end) end
          else empty end)
       end),
       ([open_prs[] | {draft: .isDraft, lines: (if .isDraft then [] else [

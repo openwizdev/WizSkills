@@ -11,8 +11,13 @@ import time
 sys.dont_write_bytecode = True
 
 QUOTA_ERROR = re.compile(
-    r"(?:individual quota reached|claude usage limit reached|you've hit your limit|"
-    r"usage limit reached|(?<!disk )\bquota (?:exceeded|reached)\b)",
+    r"(?:"
+    r"\bindividual quota reached\b"
+    r"|\byou(?:'ve| have) hit your (?:(?:claude|codex|chatgpt|gemini|antigravity|model|plan|usage|5-hour|weekly|daily)\s+)?limit\b"
+    r"|\b(?:claude|anthropic|codex|openai|chatgpt|gemini|antigravity)\s+"
+    r"(?:(?:pro|max|plus|team|enterprise|model|api|account|plan|individual)\s+)?(?:usage\s+limit|quota)\s+(?:reached|exceeded)\b"
+    r"|\b(?:model|token|inference|llm)\s+(?:usage\s+)?(?:limit|quota)\s+(?:reached|exceeded)\b"
+    r")",
     re.I,
 )
 ISO_RESET = re.compile(

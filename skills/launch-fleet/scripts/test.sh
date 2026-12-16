@@ -4705,7 +4705,7 @@ ROOM
       LAUNCH_FLEET_CACHE="$d/cache-$2" LAUNCH_FLEET_REVISION="$FIX/revision.sh" /bin/sh "$FLEET" wake 70
   }
   out=$(quota_wake "$NOW" fresh 2> "$d/err") && points_only "$d/err" \
-    && [ "$out" = 'check start #70: thread thr_syn-70, no branch 30 minutes after the start; verify the outcome with its starter' ] \
+    && [ "$out" = 'check start #70: thread thr_syn-70, no branch 30 minutes after the start; verify the first-turn outcome' ] \
     || { bad "$name" "fresh wake should ask the starter: $out $(cat "$d/err")"; return; }
   error_at=$((NOW - 1800))
   quota_report() {

@@ -45,7 +45,7 @@ Done when every line is done and recorded and the check prints no line you could
 | Line | Do |
 | --- | --- |
 | `start #N` | Claim, start and record the outcome using [Builders](references/builders.md) |
-| CloudRoom child builder report | Restore routes and handle [first-turn outcomes](references/builders.md#first-turn-outcomes) in the starter |
+| CloudRoom first-turn outcome | Restore routes and handle [first-turn outcomes](references/builders.md#first-turn-outcomes) |
 | `reconcile start`, `check start`, `resume`, `reconcile resume` | [references/builders.md](references/builders.md). A ticket never gets two builders; never resend without proof the earlier delivery failed |
 | `review #P for #N at <commit>` | Claim `launch-fleet: review starting <commit>`, start the selected reviewer (with usage-limit fallback), and edit the claim: read [references/reviews.md](references/reviews.md#the-due-lines-in-full) on a `review` line |
 | `re-check`, `reconcile review`, `check review`, `findings`, `re-test`, `merge main in`, `reopen` | [references/reviews.md](references/reviews.md): the same reviewer re-checks, one review plus one re-check, at most one fresh round, a parked finding waits for Jake |

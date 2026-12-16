@@ -13,7 +13,7 @@ FLEET = HERE / 'fleet.sh'
 FIXTURES = HERE / 'fixtures'
 BUILDERS_MD = HERE.parent / 'references' / 'builders.md'
 NOW = 1795550400
-WAKE_NOW = 1793534400  # 2026-11-01T12:00:00Z, matching fixtures/check.json
+WAKE_NOW = 1793534400
 
 
 def run_cli(text, extra=()):
@@ -54,13 +54,11 @@ class QuotaCheckTest(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), 'launch-fleet: start not tried: quota, resets 2026-11-24T23:15:00Z')
 
     def test_quota_exceeded_relative_minutes(self):
-        # catches: provider-qualified model quota with relative reset fails to compute UTC reset
         r = run_cli('Gemini model quota exceeded. Try again in 45m.\n')
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout.strip(), 'launch-fleet: start not tried: quota, resets 2026-11-24T20:45:00Z')
 
     def test_provider_specific_model_usage_limits_match(self):
-        # catches: tightening the quota guard drops real provider model usage-limit errors
         cases = (
             ('Claude usage limit reached. Resets at 2026-11-24T22:00:00Z.\n',
              'launch-fleet: start not tried: quota, resets 2026-11-24T22:00:00Z'),
@@ -87,7 +85,6 @@ class QuotaCheckTest(unittest.TestCase):
                 self.assertEqual(r.stderr, '')
 
     def test_non_model_resource_quotas_fail_closed(self):
-        # catches: generic quota match treats provider resource and unqualified quota errors as model usage limits
         non_model = (
             'Provider error: storage quota exceeded. Try again in 24h.\n',
             'Disk quota exceeded\n',
@@ -201,7 +198,6 @@ class QuotaRetirementTest(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_storage_quota_error_is_not_archived_or_recorded(self):
-        # catches: generic quota match archives the builder and emits a quota reset record on storage quota errors
         for text in (
             'Provider error: storage quota exceeded. Try again in 24h.',
             'Quota exceeded. Try again in 45m.',
@@ -358,10 +354,9 @@ class QuotaLifecycleSyntheticHostTest(unittest.TestCase):
     def _run_lifecycle(self, spawn_flags, error_text, archive_state='archived'):
         with tempfile.TemporaryDirectory() as tmp:
             root, bindir, world_path, host_state, host_calls, routes_path = self._setup_world(tmp, error_text)
-            start_at = WAKE_NOW - 2940  # 11:11:00Z
-            error_at = WAKE_NOW - 1800  # 11:30:00Z
+            start_at = WAKE_NOW - 2940
+            error_at = WAKE_NOW - 1800
 
-            # 1. Claim admission via fleet.sh
             claim = subprocess.run(
                 ['/bin/sh', str(FLEET), 'claim', '70', '7003'],
                 env=self._env(root, bindir, world_path, host_state, host_calls, routes_path, start_at, 'claim'),
@@ -370,7 +365,6 @@ class QuotaLifecycleSyntheticHostTest(unittest.TestCase):
             self.assertEqual(claim.returncode, 0, claim.stderr)
             self.assertEqual(claim.stdout.strip(), 'go #70')
 
-            # 2. Spawn builder on synthetic CloudRoom host and save private routes before editing claim to started
             env_start = self._env(root, bindir, world_path, host_state, host_calls, routes_path, start_at, 'spawn')
             spawned = subprocess.run(
                 [str(bindir / 'room-cli'), 'thread', 'spawn', *spawn_flags,
@@ -385,7 +379,6 @@ class QuotaLifecycleSyntheticHostTest(unittest.TestCase):
             routes_path.write_text(json.dumps(routes), encoding='utf-8')
             self._edit_claim(world_path, 7003, 'launch-fleet: started', '2026-11-01T11:11:00Z')
 
-            # 3. 30m branchless check-start wake (always exercised for top-level; also verified for child)
             wake_check = subprocess.run(
                 ['/bin/sh', str(FLEET), 'wake', '70'],
                 env=self._env(root, bindir, world_path, host_state, host_calls, routes_path, WAKE_NOW, 'check'),
@@ -393,7 +386,6 @@ class QuotaLifecycleSyntheticHostTest(unittest.TestCase):
             )
             self.assertEqual(wake_check.returncode, 0, wake_check.stderr)
 
-            # 4. Inspect builder via thread show + thread output, then run quota.py retire
             env_retire = self._env(
                 root, bindir, world_path, host_state, host_calls, routes_path,
                 WAKE_NOW, 'retire', archive_state=archive_state,
@@ -415,7 +407,6 @@ class QuotaLifecycleSyntheticHostTest(unittest.TestCase):
                 env=env_retire, capture_output=True, text=True, check=True,
             ).stdout)
 
-            # 5. If retired, edit claim and test quiet-before-reset + retry-at-reset wakes
             wake_before = wake_at = None
             if retire.returncode == 1:
                 self._edit_claim(world_path, 7003, retire.stdout.strip(), '2026-11-01T12:00:00Z')
@@ -450,7 +441,6 @@ class QuotaLifecycleSyntheticHostTest(unittest.TestCase):
             }
 
     def test_top_level_cloudroom_start_recovers_quota_failure_and_retries_at_reset(self):
-        # catches: top-level CloudRoom start has no parent report and stays stuck on started after first-turn quota failure
         res = self._run_lifecycle(['--top-level'], 'Individual quota reached. Try again in 45m.')
         self.assertIsNone(res['shown_before']['parent'])
         self.assertFalse(res['host_thread']['reportSentToParent'])
@@ -466,7 +456,6 @@ class QuotaLifecycleSyntheticHostTest(unittest.TestCase):
             res['wake_at'],
             'start #70: Fix the broken link in the widget docs (approved on its own; retry after "start not tried: quota, resets 2026-11-01T12:15:00Z")',
         )
-        # Verify builders.md documents persistent starter spawn and direct top-level recovery
         text = BUILDERS_MD.read_text(encoding='utf-8')
         spawn_block = re.search(r'```sh\n(.*?)```', text, re.S)
         self.assertIsNotNone(spawn_block)
@@ -478,7 +467,6 @@ class QuotaLifecycleSyntheticHostTest(unittest.TestCase):
         self.assertIn('top-level', checking)
 
     def test_child_cloudroom_start_recovers_quota_failure_and_retries_at_reset(self):
-        # catches: child CloudRoom start fails to retire and retry after a provider model usage limit
         res = self._run_lifecycle(
             ['--parent-self', '--project', 'proj_syn'],
             'Claude usage limit reached. Try again in 45m.',
@@ -499,7 +487,6 @@ class QuotaLifecycleSyntheticHostTest(unittest.TestCase):
         )
 
     def test_top_level_non_model_storage_quota_is_not_retired_or_retried(self):
-        # catches: top-level start with provider storage quota error is misclassified as model quota and archived
         res = self._run_lifecycle(['--top-level'], 'Provider error: storage quota exceeded. Try again in 24h.')
         self.assertEqual(res['retire'].returncode, 0)
         self.assertEqual(res['retire'].stdout.strip(), 'ok')
@@ -511,7 +498,6 @@ class QuotaLifecycleSyntheticHostTest(unittest.TestCase):
         )
 
     def test_top_level_unconfirmed_archive_keeps_claim_started(self):
-        # catches: unconfirmed archive on top-level quota failure edits the claim and causes premature retry
         res = self._run_lifecycle(
             ['--top-level'],
             'Individual quota reached. Try again in 45m.',

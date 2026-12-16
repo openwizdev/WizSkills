@@ -10,6 +10,16 @@ import time
 
 sys.dont_write_bytecode = True
 
+NON_QUOTA_ERROR = re.compile(
+    r"(?:"
+    r"\b(?:input|output|prompt|context|request|message|payload|completion|response|max(?:imum)?)[\s-]+"
+    r"(?:(?:model|inference|llm)\s+)?token\s+(?:usage\s+)?(?:limit|quota)\s+(?:reached|exceeded)\b"
+    r"|\b(?:(?:5-hour|weekly|daily|monthly)\s+)?limit\s+(?:for|on|of)\s+"
+    r"(?:(?:file|image|media|data|storage|disk|memory|workspace|attachment)\s+)*"
+    r"(?:files?|uploads?|attachments?|images?|storage|disk|memory|workspaces?|bandwidth|downloads?|exports?|imports?)\b"
+    r")",
+    re.I,
+)
 QUOTA_ERROR = re.compile(
     r"(?:"
     r"\bindividual quota reached\b"
@@ -55,7 +65,7 @@ def parse_reset(text, now):
 
 
 def detect(text, now):
-    if not text or not QUOTA_ERROR.search(text):
+    if not text or not QUOTA_ERROR.search(NON_QUOTA_ERROR.sub(' ', text)):
         return None
     reset = parse_reset(text, now)
     if reset:

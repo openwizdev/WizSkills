@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Print one brief the fleet sends, literally (WS8, #1181). Send its output unchanged.
 
-  brief.py builder N
-  brief.py reviewer P COMMIT
-  brief.py re-check P COMMIT OLD_HEAD IDS ANSWER     IDS: R1,R2 or none; ANSWER: the builder's comment link or none
-  brief.py fresh N P BRANCH COMMIT
+  brief.py builder N SPEC
+  brief.py reviewer P COMMIT SPEC
+  brief.py re-check P COMMIT OLD_HEAD IDS ANSWER SPEC     IDS: R1,R2 or none; ANSWER: the builder's comment link or none
+  brief.py fresh N P BRANCH COMMIT SPEC
   brief.py diagnose
   brief.py fleet S OWNER/NAME                       the fleet thread's first wake
   brief.py wake S OWNER/NAME                        a spec's fleet loop
   brief.py tick OWNER/NAME ORCHESTRATOR_THREAD      the project's safety-net loop
   brief.py wakes OWNER/NAME ORCHESTRATOR_THREAD     the project's webhook loop
+
+SPEC is `--spec FILE --spec-hash SHA256`: the approved spec (its body, or the
+issue's JSON with a string body) and the sha256 its plan approval records. A
+builder, fresh, reviewer or re-check brief without it is refused (#6001).
 
 Exit 2 and print nothing for an unknown kind or a malformed target. The
 skill-file lookup belongs to the recipient, so it is printed unexpanded.
@@ -337,6 +341,10 @@ def main(argv):
     form = FORMS.get(argv[0]) if argv else None
     if form is None or len(argv) - 1 != len(form[0]) \
             or not all(re.fullmatch(p, a) for p, a in zip(form[0], argv[1:])):
+        return 2
+    if spec_path is None and argv[0] in GOAL_KINDS:
+        print(f'brief: refused: a {argv[0]} brief needs the approved spec: pass --spec <file> and '
+              '--spec-hash <its approved sha256>', file=sys.stderr)
         return 2
     goal_prefix = ''
     if spec_path is not None:

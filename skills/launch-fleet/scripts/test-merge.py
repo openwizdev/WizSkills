@@ -209,6 +209,7 @@ if args[:2] == ['api', 'graphql'] and r.returncode == 0:
             node['body'] = world['pr'].get('body', '')
         node['repository'] = {'nameWithOwner': world['repo']}
         node['id'] = 'PR_synthetic' + str(world['pr']['number'])
+        query = next((a.split('=', 1)[1] for a in args if a.startswith('query=')), '')
         ev = world['pr'].get('enqueued')
         if isinstance(ev, dict):
             ev = dict(ev)
@@ -222,9 +223,18 @@ if args[:2] == ['api', 'graphql'] and r.returncode == 0:
         node['enqueued'] = {'nodes': [ev] if ev else []}
         node['mergedBy'] = world['pr'].get('mergedBy')
         if world['pr'].get('removals'):
-            node['timelineItems'] = {'nodes': [{'createdAt': r['createdAt'], 'reason': r['reason'], 'beforeCommit':
-                                                r.get('beforeCommit', {'oid': world['pr']['headRefOid']})}
-                                               for r in world['pr']['removals'] if r.get('timeline', True)]}
+            wants_parents = bool(re.search(
+                r'RemovedFromMergeQueueEvent\s*\{[^{}]*\bbeforeCommit\s*\{[^{}]*\bparents\s*\(\s*first\s*:\s*2\s*\)\s*\{\s*nodes\s*\{\s*oid\s*\}\s*\}',
+                query))
+            items = []
+            for item in world['pr']['removals']:
+                if not item.get('timeline', True):
+                    continue
+                bc = item.get('beforeCommit', {'oid': world['pr']['headRefOid']})
+                if isinstance(bc, dict) and 'parents' in bc and not wants_parents:
+                    bc = {k: v for k, v in bc.items() if k != 'parents'}
+                items.append({'createdAt': item['createdAt'], 'reason': item['reason'], 'beforeCommit': bc})
+            node['timelineItems'] = {'nodes': items}
     out = json.dumps(value)
 sys.stdout.write(out)
 sys.stderr.write(r.stderr)
@@ -2640,6 +2650,12 @@ class Drops(unittest.TestCase):
             ('pending: the commit that last left the merge queue does not read; nothing was written, '
              'so read it again next wake', 'unreadable removed commit',
              lambda: fresh(removals=[dict(removal, beforeCommit={'oid': None})]), (), None),
+            ('pending: an earlier commit that left the merge queue does not read; nothing was written, '
+             'so read it again next wake', 'unreadable earlier removed commit',
+             lambda: fresh(removals=[
+                 {'createdAt': '2026-11-22T09:55:00Z', 'reason': 'failed_checks', 'actor': BOT,
+                  'beforeCommit': {'oid': HEAD, 'parents': {'nodes': [None]}}},
+                 dict(removal, beforeCommit={'oid': OTHER})]), (), None),
             (unread, 'receipt, drop record, claim and duplicate',
              lambda: records(dict(enqueued=None), [comment(4006, CLAIMED)]), (), None),
             (written, 'first enqueue read back, its removal before its enqueue reads',
@@ -2792,6 +2808,152 @@ class Drops(unittest.TestCase):
         self.assertEqual(self.merge(w), (1, 'unknown: the commit that left the merge queue could not be read; '
                                             'nothing was enqueued or recorded, so run it again next wake'))
         self.assertEqual(w.writes(), [])
+
+    def test_4823_merge_group_before_commit_matches_second_parent(self):
+        base = '1' * 40
+        combined = 'c' * 40
+        old_combined = 'd' * 40
+        green = [run_of('SUCCESS', '2026-11-22T09:45:00Z')]
+        enqueued = {'id': 'ATMQE_syn1', 'createdAt': '2026-11-22T09:50:00Z',
+                    'enqueuer': {'login': 'openwiz[bot]'},
+                    'actor': {'__typename': 'Bot', 'login': 'openwiz'}}
+        merge_commit = {'oid': combined, 'parents': {'nodes': [{'oid': base}, {'oid': HEAD}]}}
+        old_merge_commit = {'oid': old_combined, 'parents': {'nodes': [{'oid': base}, {'oid': OTHER}]}}
+        base_only_commit = {'oid': old_combined, 'parents': {'nodes': [{'oid': HEAD}, {'oid': OTHER}]}}
+        drop = {'createdAt': REMOVED_AT, 'reason': 'failed_checks', 'actor': BOT, 'beforeCommit': merge_commit}
+        expected_drop = f'launch-fleet: merge dropped {HEAD}: failed_checks at {REMOVED_AT}'
+
+        with self.subTest('receipted removal matches merge-group second parent'):
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, enqueued=enqueued, removals=[drop]),
+                      comments={'7': [dict(comment(4000, self.receipt), created_at='2026-11-22T09:50:10Z')]})
+            project(w, PRINTS)
+            self.assertEqual(self.merge(w), (0, 'dropped; recorded 5001'))
+            self.assertEqual(w.writes(), [{'post': 7, 'body': expected_drop}])
+
+        with self.subTest('untied removal without receipt matches merge-group second parent'):
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, enqueued=enqueued, removals=[drop]))
+            project(w, PRINTS)
+            self.assertEqual(self.merge(w), (0, 'dropped; recorded 5001'))
+            self.assertEqual(w.writes(), [{'post': 7, 'body': expected_drop}])
+
+        with self.subTest('direct two-parent PR head still matches by oid'):
+            direct = dict(drop, beforeCommit={'oid': HEAD, 'parents': {'nodes': [{'oid': OTHER}, {'oid': base}]}})
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, enqueued=enqueued, removals=[direct]),
+                      comments={'7': [dict(comment(4000, self.receipt), created_at='2026-11-22T09:50:10Z')]})
+            project(w, PRINTS)
+            self.assertEqual(self.merge(w), (0, 'dropped; recorded 5001'))
+            self.assertEqual(w.writes(), [{'post': 7, 'body': expected_drop}])
+
+        with self.subTest('older head merge-group removal does not block newer head'):
+            old_drop = dict(drop, beforeCommit=old_merge_commit)
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, enqueued=enqueued, removals=[old_drop]))
+            project(w, PRINTS)
+            self.assertEqual(self.merge(w), (0, 'queued; recorded 5001'))
+            self.assertEqual(w.writes(), [{'enqueue': 'PR_synthetic7', 'head': HEAD},
+                                          {'post': 7, 'body': self.receipt}])
+
+        with self.subTest('first-parent match alone does not count as this head'):
+            base_drop = dict(drop, beforeCommit=base_only_commit)
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, enqueued=enqueued, removals=[base_drop]),
+                      comments={'7': [dict(comment(4000, self.receipt), created_at='2026-11-22T09:50:10Z')]})
+            project(w, PRINTS)
+            self.assertEqual(
+                self.merge(w),
+                (0, f'pending: its removal at {REMOVED_AT} took {old_combined} out of the queue, not {HEAD}; '
+                    'read it again next wake'))
+            self.assertEqual(w.writes(), [])
+
+        with self.subTest('null beforeCommit guard refuses when earlier merge-group removal named this head'):
+            approve = dict(comment(4010, f'VERDICT: APPROVE at {HEAD}\n\nNext: none open.'),
+                           created_at='2026-11-22T10:15:00Z')
+            null_removal = {'createdAt': REMOVED_AT, 'reason': 'merge_conflict', 'actor': BOT, 'beforeCommit': None}
+            earlier = {'createdAt': '2026-11-22T09:55:00Z', 'reason': 'failed_checks', 'actor': BOT,
+                       'beforeCommit': merge_commit}
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=[run_of('SUCCESS', '2026-11-22T10:10:00Z')],
+                                  removals=[earlier, null_removal]),
+                      comments={'7': [approve]})
+            project(w, PRINTS)
+            self.assertEqual(
+                self.merge(w),
+                (0, 'pending: the commit that last left the merge queue does not read; nothing was written, '
+                    'so read it again next wake'))
+            self.assertEqual(w.writes(), [])
+
+        for label, bad_commit in [
+                ('non-sha parent oid', {'oid': combined, 'parents': {'nodes': [{'oid': base}, {'oid': 'bad'}]}}),
+                ('non-dict parents', {'oid': combined, 'parents': 'bad'})]:
+            with self.subTest(malformed=label):
+                bad_drop = dict(drop, beforeCommit=bad_commit)
+                w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, enqueued=enqueued, removals=[bad_drop]),
+                          comments={'7': [dict(comment(4000, self.receipt), created_at='2026-11-22T09:50:10Z')]})
+                project(w, PRINTS)
+                self.assertEqual(
+                    self.merge(w),
+                    (1, 'unknown: the commit that left the merge queue could not be read; '
+                        'nothing was enqueued or recorded, so run it again next wake'))
+                self.assertEqual(w.writes(), [])
+
+    def test_4823_unreadable_earlier_removal_never_counts_as_non_match(self):
+        base = '1' * 40
+        combined = 'c' * 40
+        old_combined = 'd' * 40
+        green = [run_of('SUCCESS', '2026-11-22T10:10:00Z')]
+        approve = dict(comment(4010, f'VERDICT: APPROVE at {HEAD}\n\nNext: none open.'),
+                       created_at='2026-11-22T10:15:00Z')
+        null_removal = {'createdAt': REMOVED_AT, 'reason': 'merge_conflict', 'actor': BOT, 'beforeCommit': None}
+        other_removal = {'createdAt': REMOVED_AT, 'reason': 'failed_checks', 'actor': BOT,
+                         'beforeCommit': {'oid': old_combined,
+                                          'parents': {'nodes': [{'oid': base}, {'oid': OTHER}]}}}
+        pending_last = ('pending: the commit that last left the merge queue does not read; nothing was written, '
+                        'so read it again next wake')
+        pending_earlier = ('pending: an earlier commit that left the merge queue does not read; nothing was written, '
+                           'so read it again next wake')
+        unreadable_earlier = [
+            ('current oid with null parent node', {'oid': HEAD, 'parents': {'nodes': [None]}}),
+            ('null first parent with current head second', {'oid': combined, 'parents': {'nodes': [None, {'oid': HEAD}]}}),
+            ('null second parent', {'oid': combined, 'parents': {'nodes': [{'oid': base}, None]}}),
+            ('malformed parents value', {'oid': combined, 'parents': 'bad'}),
+            ('earlier null beforeCommit', None),
+        ]
+        for label, bad_before in unreadable_earlier:
+            earlier = {'createdAt': '2026-11-22T09:55:00Z', 'reason': 'failed_checks', 'actor': BOT,
+                       'beforeCommit': bad_before}
+            with self.subTest(case=f'null-fallback: {label}',
+                              catches=f'{label} treated as confirmed non-match in null-beforeCommit fallback'):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[earlier, null_removal]),
+                          comments={'7': [approve]})
+                project(w, PRINTS)
+                self.assertEqual(self.merge(w), (0, pending_last))
+                self.assertEqual(w.writes(), [])
+            with self.subTest(case=f'readable-latest: {label}',
+                              catches=f'{label} treated as confirmed non-match before a readable other-head removal'):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[earlier, other_removal]),
+                          comments={'7': [approve]})
+                project(w, PRINTS)
+                self.assertEqual(self.merge(w), (0, pending_earlier))
+                self.assertEqual(w.writes(), [])
+
+        with self.subTest(case='null oid with non-null parents',
+                          catches='null oid with populated parents bypasses pending guard'):
+            weird_null = dict(null_removal,
+                              beforeCommit={'oid': None, 'parents': {'nodes': [{'oid': base}, {'oid': HEAD}]}})
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[weird_null]),
+                      comments={'7': [approve]})
+            project(w, PRINTS)
+            self.assertEqual(self.merge(w), (0, pending_last))
+            self.assertEqual(w.writes(), [])
+
+        with self.subTest(case='confirmed other-head merge-group removal before null removal enqueues',
+                          catches='valid confirmed non-match merge-group removal wrongly blocked by null fallback'):
+            earlier_other = {'createdAt': '2026-11-22T09:55:00Z', 'reason': 'failed_checks', 'actor': BOT,
+                             'beforeCommit': {'oid': old_combined,
+                                              'parents': {'nodes': [{'oid': base}, {'oid': OTHER}]}}}
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[earlier_other, null_removal]),
+                      comments={'7': [approve]})
+            project(w, PRINTS)
+            self.assertEqual(self.merge(w), (0, 'queued; recorded 5001'))
+            self.assertEqual(w.writes(), [{'enqueue': 'PR_synthetic7', 'head': HEAD},
+                                          {'post': 7, 'body': self.receipt}])
 
 
 class SharedCheckEvaluation(unittest.TestCase):

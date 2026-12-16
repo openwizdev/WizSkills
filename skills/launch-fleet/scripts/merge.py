@@ -102,7 +102,7 @@ QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
     mergedBy { login } mergeQueueEntry { headCommit { oid parents(first: 2) { nodes { oid } } } } repository { nameWithOwner }
     closingIssuesReferences(first: 50) { pageInfo { hasNextPage } nodes { number body repository { nameWithOwner } } }
     timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], last: 100) {
-      nodes { ... on RemovedFromMergeQueueEvent { createdAt reason beforeCommit { oid } } } }
+      nodes { ... on RemovedFromMergeQueueEvent { createdAt reason beforeCommit { oid parents(first: 2) { nodes { oid } } } } } }
     enqueued: timelineItems(itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT], last: 1) {
       nodes { ... on AddedToMergeQueueEvent { id createdAt enqueuer { login } actor { __typename login } } } }
     commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage endCursor }
@@ -1169,23 +1169,60 @@ def approved_after(repo, number, head, after):
                 and isinstance(at, str) and TIME.fullmatch(at) and at > after)
 
 
+def removed_commit(before):
+    if not isinstance(before, dict):
+        return None
+    oid = before.get('oid')
+    if not (isinstance(oid, str) and SHA.fullmatch(oid)):
+        return None
+    if 'parents' not in before:
+        return (oid, None)
+    parents = before['parents']
+    nodes = parents.get('nodes') if isinstance(parents, dict) else None
+    if not isinstance(nodes, list):
+        return None
+    parent_oids = []
+    for item in nodes:
+        poid = item.get('oid') if isinstance(item, dict) else None
+        if not (isinstance(poid, str) and SHA.fullmatch(poid)):
+            return None
+        parent_oids.append(poid)
+    return (oid, parent_oids[1] if len(parent_oids) == 2 else None)
+
+
+def removal_match(before, head):
+    info = removed_commit(before)
+    if info is None:
+        return None
+    return head in info
+
+
 def tied(repo, p, head, number=None):
     nodes = [n if isinstance(n, dict) else {} for n in (p.get('timelineItems') or {}).get('nodes') or []]
-    before = nodes[-1].get('beforeCommit') if nodes else None
-    oid = before.get('oid') if isinstance(before, dict) else (head if not nodes else None)
-    if not (isinstance(oid, str) and SHA.fullmatch(oid)):
-        null_before = before is None or (isinstance(before, dict) and before.get('oid') is None)
+    if not nodes:
+        return None
+    before = nodes[-1].get('beforeCommit')
+    if removed_commit(before) is None:
+        null_before = (before is None
+                       or (isinstance(before, dict) and before.get('oid') is None
+                           and ('parents' not in before or before['parents'] is None)))
         if (null_before
-                and not any(isinstance(n.get('beforeCommit'), dict) and n['beforeCommit'].get('oid') == head
-                            for n in nodes)
+                and all(removal_match(n.get('beforeCommit'), head) is False for n in nodes[:-1])
                 and approved_after(repo, number, head, nodes[-1].get('createdAt'))):
             return None
         return ('pending: the commit that last left the merge queue does not read; nothing was written, '
                 'so read it again next wake')
-    exact = [n for n in nodes if (n.get('beforeCommit') or {}).get('oid') == head]
+    matches = [(n, removal_match(n.get('beforeCommit'), head)) for n in nodes]
+    exact = [i for i, (_, matched) in enumerate(matches) if matched is True]
     if not exact:
+        if any(matched is None for _, matched in matches):
+            return ('pending: an earlier commit that left the merge queue does not read; nothing was written, '
+                    'so read it again next wake')
         return None
-    left = exact[-1].get('createdAt')
+    if any(matched is None for _, matched in matches[exact[-1] + 1:]):
+        return ('pending: an earlier commit that left the merge queue does not read; nothing was written, '
+                'so read it again next wake')
+    left = matches[exact[-1]][0].get('createdAt')
     added = ((p.get('enqueued') or {}).get('nodes') or [None])[-1]
     added = added if isinstance(added, dict) else {}
     at, login = added.get('createdAt'), enqueued_login(added)
@@ -1219,12 +1256,12 @@ def removal(head, line, p):
             if isinstance(n, dict) and n.get('createdAt') == at and n.get('reason') == reason]
     if not left:
         return f'pending: its removal at {at} does not read on the pull request yet; read it again next wake'
-    oid = (left[-1].get('beforeCommit') or {}).get('oid')
-    if not (isinstance(oid, str) and SHA.fullmatch(oid)):
+    info = removed_commit(left[-1].get('beforeCommit'))
+    if info is None:
         raise Stop('unknown: the commit that left the merge queue could not be read; nothing was enqueued or '
                    'recorded, so run it again next wake')
-    if oid != head:
-        return f'pending: its removal at {at} took {oid} out of the queue, not {head}; read it again next wake'
+    if head not in info:
+        return f'pending: its removal at {at} took {info[0]} out of the queue, not {head}; read it again next wake'
     return 'launch-fleet: merge ' + line
 
 
@@ -1354,8 +1391,8 @@ def merge(repo, number, head, checks, body, ticket, checked, extra):
     on = p['isMergeQueueEnabled'] is True or since is not None
     kept, drops, claims = records_at(repo, number, head) if on else ([], [], [])
     if (kept or drops or claims) and '; it left the queue at ' in state:
-        left = (((p.get('timelineItems') or {}).get('nodes') or [{}])[-1].get('beforeCommit') or {}).get('oid')
-        if not (isinstance(left, str) and SHA.fullmatch(left)):
+        left = (((p.get('timelineItems') or {}).get('nodes') or [{}])[-1]).get('beforeCommit')
+        if removed_commit(left) is None:
             raise Stop('unknown: the commit that left the merge queue could not be read; nothing was enqueued or '
                        'recorded, so run it again next wake')
     if since and since.startswith('pending: '):

@@ -28,3 +28,4 @@ The user starts this skill by typing `/wiz` with a task. Show **no banner** and 
 2. **Missing capability** (the task needs a driver, skill, or tool that is not installed): run `python3 -I <this skill's folder>/scripts/wiz.py market --query <terms>` (or check `openwiz help --agent` for `market search`, falling back to `openwiz --help` usage, and run `openwiz market search --json -- <terms>` only when listed).
    - When `openwiz` is missing or does not list `market search`, skip the market search silently with no error and continue the task.
    - When matches are returned, summarize them plainly and ask before installing anything.
+3. **`/wiz audit`**: follow [audit.md](references/audit.md).

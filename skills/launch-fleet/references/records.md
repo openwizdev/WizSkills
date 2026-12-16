@@ -10,6 +10,7 @@ The loop's memory: comments on GitHub, each starting `launch-fleet:`. Edit a cla
 | --- | --- | --- |
 | A ticket | `launch-fleet: starting` | A start is claimed |
 | | `launch-fleet: started` | Its builder started; when launched from home settings, carries a separate `settings: v<N>` line (preserved on `start checked, branch <branch>` and carried after `Driver review:` on `review started <commit>`) |
+| | `launch-fleet: lease <builder login> until <time>` | A heartbeat renews the builder’s claim until the UTC expiry (`YYYY-MM-DDTHH:MM:SSZ`) |
 | | `launch-fleet: builder fallback due, branch <branch>` | The single builder fallback is reserved |
 | | `launch-fleet: start checked, branch <branch>` | Thread, ticket and branch checked |
 | | `launch-fleet: start refused: <reason>` / `start not tried: <why>` / `start failed: <why>` / `start withdrawn` | No builder: it stays on the frontier (a refused or untried start after 10 minutes) |
@@ -25,6 +26,7 @@ The loop's memory: comments on GitHub, each starting `launch-fleet:`. Edit a cla
 | | `launch-fleet: archived` | Its builder and reviewer are archived |
 | | `launch-fleet: old builder archived, start <start comment id>` | The orchestrator archived that builder, from before the spec's fleet thread, so the fleet thread may start its own (a takeover) |
 | A pull request | `launch-fleet: review starting <commit>` / `review started <commit>` / `review refused <commit>: <reason>` / `review failed <commit>: <why>` / `review withdrawn <commit>` | Its reviewer for that commit |
+| | `launch-fleet: reap <reason>` | The lease expired, the pull request was closed and the ticket was re-queued |
 | | `launch-fleet: re-check sent <commit>` | The same reviewer asked to re-check |
 | | `launch-fleet: review told again <commit>` / `review given up <commit>: <why>` | A quiet reviewer was told again, or given up on (its thread archived) |
 | | `launch-fleet: CI failure sent <commit>` / `findings sent <commit>` | The builder was told |
@@ -33,6 +35,7 @@ The loop's memory: comments on GitHub, each starting `launch-fleet:`. Edit a cla
 | | `launch-fleet: merge main asked <commit>` | Its builder was told to merge `main` in, as its re-test ran on an old `main` |
 | | `launch-fleet: merge dropped <commit>: <reason> at <time>` | The merge queue dropped it at that head, for GitHub's reason; one automatic re-queue per head once the cause is gone, claimed first by `launch-fleet: merge re-queue claimed <commit>: <reason> at <time>` (the earliest claim counts, and a claimed re-queue is never tried again) |
 | | `launch-fleet: merge blocked <commit>: <why>` | The merge waits for someone |
+| A ticket or pull request | `launch-fleet: standing <class>: <evidence>` | Records use of a pre-approved class. The classes are `reviewed-merge`, `dead-bot-reap` and `lock-sync`. |
 | A spec | `launch-fleet: needs approval: <what changed>` / `spec summary` | The user was asked, or told it is done |
 | | `launch-fleet: spec changed for #<N>: <reason>` | A truly necessary spec change the fleet granted itself for that ticket |
 | | `launch-fleet: late look asked #<P> at <commit>` | The evidence ask: the final merge of a user-visible spec waits for the owner's late look at that head ([references/reviews.md](reviews.md), "The late look") |

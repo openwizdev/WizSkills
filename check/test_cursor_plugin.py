@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
-"""The Cursor plugin manifest, `.cursor-plugin/plugin.json` (openwizdev/OpenWiz#5977).
-
-Applies the plugin rules of Cursor's published template validator
-(github.com/cursor/plugin-template @ 46216072ac5750f782f95bb325b4d12b7c3ae9c9,
-scripts/validate-template.mjs) and this repository's own: the manifest
-lists only the install skill, carries no hooks, and its version equals
-`.claude-plugin/plugin.json`'s. Read-only; standard library only.
-"""
+# External: Cursor's plugin template validator, whose plugin rules this check applies:
+# https://github.com/cursor/plugin-template/blob/46216072ac5750f782f95bb325b4d12b7c3ae9c9/scripts/validate-template.mjs
 import hashlib
 import json
 import os
@@ -24,14 +18,11 @@ CLAUDE = '.claude-plugin/plugin.json'
 SKILLS = ['./skills/install']
 DESCRIPTION = 'Install OpenWiz'
 AGENTS_LINE = 'Claude Code, Codex, Cursor or another coding agent'
-# validate-template.mjs: pluginNamePattern and the manifest's path fields.
-NAME = re.compile(r'[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?')
+CURSOR_PLUGIN_NAME = re.compile(r'[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?')
 PATH_FIELDS = ('logo', 'rules', 'skills', 'agents', 'commands', 'hooks', 'mcpServers')
 KEYS = {'name', 'displayName', 'version', 'description', 'author', 'homepage',
         'repository', 'license', 'keywords', 'skills'}
-# Cursor's default component locations at a plugin root; any of them would
-# expose more than the install skill.
-DEFAULTS = ('hooks/hooks.json', 'mcp.json', 'rules', 'agents', 'commands')
+CURSOR_DEFAULT_COMPONENTS = ('hooks/hooks.json', 'mcp.json', 'rules', 'agents', 'commands')
 
 
 def unique_object(pairs):
@@ -58,27 +49,24 @@ def load(root, rel, out):
     return data
 
 
-def path_values(value):
-    # validate-template.mjs extractPathValues: strings, arrays, or {path|file}.
+def cursor_path_values(value):
     if isinstance(value, str):
         return [value]
     if isinstance(value, list):
-        return [v for item in value for v in path_values(item)]
+        return [v for item in value for v in cursor_path_values(item)]
     if isinstance(value, dict):
         return [value[k] for k in ('path', 'file') if isinstance(value.get(k), str)]
     return []
 
 
-def safe_relative(value):
-    # Stricter than isSafeRelativePath: no URL, no drive or root, no `..` anywhere.
+def relative_without_url_drive_or_dotdot(value):
     if not isinstance(value, str) or not value or '://' in value or re.match(r'[A-Za-z]:', value):
         return False
     parts = PurePosixPath(value.replace('\\', '/')).parts
     return not value.replace('\\', '/').startswith('/') and '..' not in parts
 
 
-def frontmatter(text):
-    # validate-template.mjs parseFrontmatter.
+def cursor_frontmatter(text):
     text = text.replace('\r\n', '\n')
     end = text.find('\n---\n', 4)
     if not text.startswith('---\n') or end == -1:
@@ -98,7 +86,7 @@ def validate(root):
     if data is None:
         return out
     name = data.get('name')
-    if not isinstance(name, str) or not NAME.fullmatch(name):
+    if not isinstance(name, str) or not CURSOR_PLUGIN_NAME.fullmatch(name):
         out.append(f'{CURSOR}: "name" must be lowercase alphanumerics, hyphens and periods')
     for key in ('version', 'description', 'skills'):
         if key not in data:
@@ -106,8 +94,8 @@ def validate(root):
     for key in sorted(set(data) - KEYS):
         out.append(f'{CURSOR}: field "{key}" is not allowed (install skill only, no hooks)')
     for field in PATH_FIELDS:
-        for value in path_values(data.get(field)):
-            if not safe_relative(value):
+        for value in cursor_path_values(data.get(field)):
+            if not relative_without_url_drive_or_dotdot(value):
                 out.append(f'{CURSOR}: field "{field}" has invalid path "{value}"')
                 continue
             target = (root / value).resolve()
@@ -121,13 +109,13 @@ def validate(root):
         out.append(f'{CURSOR}: "description" must be "{DESCRIPTION}"')
     if AGENTS_LINE not in (data.get('keywords') if isinstance(data.get('keywords'), list) else []):
         out.append(f'{CURSOR}: "keywords" must carry "{AGENTS_LINE}"')
-    for rel in DEFAULTS:
+    for rel in CURSOR_DEFAULT_COMPONENTS:
         if (root / rel).exists():
             out.append(f'{rel}: Cursor would load it by default; only the install skill may ship')
     skills = root / 'skills'
     for path in sorted(skills.rglob('SKILL.md')) if skills.is_dir() else []:
         try:
-            fields = frontmatter(path.read_text(encoding='utf-8'))
+            fields = cursor_frontmatter(path.read_text(encoding='utf-8'))
         except (OSError, UnicodeDecodeError) as e:
             out.append(f'{path.relative_to(root)}: unreadable ({e.__class__.__name__})')
             continue
@@ -142,6 +130,17 @@ def validate(root):
         if not isinstance(version, str) or version != claude.get('version'):
             out.append(f'{CURSOR}: version {version!r} differs from {CLAUDE} {claude.get("version")!r}')
     return out
+
+
+def catches(reason):
+    if not reason.startswith('catches: '):
+        raise ValueError(reason)
+
+    def mark(fn):
+        fn.catches = reason
+        return fn
+
+    return mark
 
 
 def good_manifest():
@@ -169,12 +168,12 @@ class Tree(unittest.TestCase):
         found = validate(self.root)
         self.assertTrue(any(needle in f for f in found), f'{needle!r} not in {found}')
 
+    @catches('catches: a rule that refuses a valid manifest, so the red cases below prove nothing.')
     def test_good_fixture_passes(self):
-        """catches: a rule that refuses a valid manifest, so the red cases below prove nothing."""
         self.assertEqual(validate(self.root), [])
 
+    @catches('catches: an absolute, `..`, drive, URL or empty path accepted in any path field.')
     def test_unsafe_paths_fail(self):
-        """catches: an absolute, `..`, drive, URL or empty path accepted in any path field."""
         for bad in ('/skills/install', '../skills/install', './skills/../../x', 'skills/../skills/install',
                     'C:\\skills\\install', '..\\x', 'https://example.com/skill', ''):
             with self.subTest(bad=bad):
@@ -183,8 +182,8 @@ class Tree(unittest.TestCase):
         self.manifest(good_manifest(), logo={'path': '/etc/logo.svg'})
         self.fails('field "logo" has invalid path "/etc/logo.svg"')
 
+    @catches('catches: a listed skill that is missing, not a folder with SKILL.md, or a link out of the tree.')
     def test_missing_skill_fails(self):
-        """catches: a listed skill that is missing, not a folder with SKILL.md, or a link out of the tree."""
         self.manifest(good_manifest(), skills=['./skills/nope'])
         self.fails('references missing path "./skills/nope"')
         self.write('skills/empty/README.md', 'x')
@@ -197,8 +196,8 @@ class Tree(unittest.TestCase):
         self.manifest(good_manifest(), skills=['./skills/escape'])
         self.fails('references missing path "./skills/escape"')
 
+    @catches("catches: a Cursor version drifting from, or kept when missing, the Claude Code manifest's.")
     def test_version_must_match_claude(self):
-        """catches: a Cursor version drifting from, or kept when missing, the Claude Code manifest's."""
         for version in ('9.8.8', None, 987):
             with self.subTest(version=version):
                 self.manifest(good_manifest(), version=version)
@@ -207,13 +206,15 @@ class Tree(unittest.TestCase):
         (self.root / CLAUDE).unlink()
         self.fails('.claude-plugin/plugin.json: missing')
 
+    @catches('catches: a second skill, a hooks field or a default-loaded hooks, MCP or rules file shipping.')
     def test_only_install_and_no_hooks(self):
-        """catches: a second skill, a hooks field or a default-loaded hooks, MCP or rules file shipping."""
         self.write('skills/grill/SKILL.md', '---\nname: grill\ndescription: Grill.\n---\n')
         self.manifest(good_manifest(), skills=['./skills/install', './skills/grill'])
         self.fails('"skills" must be exactly ["./skills/install"]')
-        self.manifest(good_manifest(), skills='./skills/install')
-        self.fails('"skills" must be exactly')
+        for value in ('./skills/install', [], ['skills/install']):
+            with self.subTest(skills=value):
+                self.manifest(good_manifest(), skills=value)
+                self.fails('"skills" must be exactly')
         self.manifest(good_manifest(), hooks='./hooks/hooks.json')
         self.fails('field "hooks" is not allowed')
         self.manifest(good_manifest())
@@ -222,8 +223,8 @@ class Tree(unittest.TestCase):
                 self.write(rel, '{}')
                 self.fails(f'{rel.split("/a.")[0]}: Cursor would load it by default')
 
+    @catches("catches: a missing or bad name, missing fields, or listing copy other than the ticket's.")
     def test_required_fields_and_copy(self):
-        """catches: a missing or bad name, missing fields, or listing copy other than the ticket's."""
         for key in ('name', 'version', 'description', 'skills'):
             with self.subTest(key=key):
                 data = good_manifest()
@@ -237,8 +238,8 @@ class Tree(unittest.TestCase):
         self.manifest(good_manifest(), keywords=[])
         self.fails('"keywords" must carry')
 
+    @catches('catches: a crash or a silent pass on a missing, broken, BOM, non-object or duplicate-key manifest.')
     def test_unreadable_manifest_is_a_finding(self):
-        """catches: a crash or a silent pass on a missing, broken, BOM, non-object or duplicate-key manifest."""
         cases = {'': 'invalid JSON', '{': 'invalid JSON', '[]': 'not a JSON object',
                  '\ufeff{}': 'invalid JSON', '{"version": "1.0.0", "version": "9.8.7"}': 'duplicate key'}
         for text, needle in cases.items():
@@ -250,8 +251,8 @@ class Tree(unittest.TestCase):
         (self.root / CURSOR).unlink()
         self.assertEqual(validate(self.root), [f'{CURSOR}: missing'])
 
+    @catches("catches: a SKILL.md under skills/ without the name and description Cursor's validator needs.")
     def test_skill_frontmatter(self):
-        """catches: a SKILL.md under skills/ without the name and description Cursor's validator needs."""
         self.write('skills/install/SKILL.md', '---\r\nname: install\r\ndescription: Install it.\r\n---\r\n')
         self.assertEqual(validate(self.root), [])
         self.write('skills/install/SKILL.md', '---\nname: install\n---\n')
@@ -261,8 +262,8 @@ class Tree(unittest.TestCase):
 
 
 class Real(unittest.TestCase):
+    @catches("catches: the shipped manifest missing, breaking Cursor's rules or drifting from the Claude version.")
     def test_shipped_manifest_passes_and_is_untouched(self):
-        """catches: the shipped manifest missing, breaking Cursor's rules or drifting from the Claude version."""
         before = {p: hashlib.sha256(p.read_bytes()).hexdigest()
                   for p in (ROOT / CURSOR, ROOT / CLAUDE) if p.is_file()}
         self.assertEqual(validate(ROOT), [])

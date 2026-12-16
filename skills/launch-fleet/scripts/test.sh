@@ -3979,7 +3979,7 @@ elif hour; then
   fi
   # Nothing lost: each kind of line the timer printed about each item, the
   # wakes printed too, at 12:56 at the latest.
-  kinds() { sed -E 's/^12:[0-9]+ ([a-zA-Z -]+) #([0-9]+).*/\1 #\2/' "$1" | sort -u; }
+  kinds() { sed -E 's/^12:[0-9]+ ([a-zA-Z -]+) #([0-9]+).*/\1 #\2/; s/^12:[0-9]+ (no CI): [^ ]+#([0-9]+): .*/\1 #\2/' "$1" | sort -u; }
   kinds "$H/lines-timer" > "$H/kinds-timer" && kinds "$H/lines-wakes" > "$H/kinds-wakes" \
     && comm -23 "$H/kinds-timer" "$H/kinds-wakes" > "$H/lost" || : > "$H/lost.failed"
   cases=$((cases + 1))

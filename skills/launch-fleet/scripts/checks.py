@@ -93,6 +93,31 @@ def group_checks(items):
     return groups
 
 
+def check_source(item):
+    kind = check_kind(item)
+    if kind == 'StatusContext':
+        login = (item.get('creator') or {}).get('login')
+        return None if 'creator' in item and not login else (kind, login)
+    suite = item.get('checkSuite') or {}
+    app = suite.get('app') or {}
+    workflow = (suite.get('workflowRun') or {}).get('workflow') or {}
+    app_id = app.get('id') or app.get('slug')
+    workflow_id = workflow.get('id') or workflow.get('name')
+    if 'checkSuite' in item and not (app_id or workflow_id):
+        return None
+    return kind, app_id, workflow_id
+
+
+def required_sources(groups, names):
+    for name in names:
+        sources = {}
+        for index, item in enumerate(groups.get(name, [])):
+            key = check_source(item)
+            sources.setdefault(key if key is not None else index, []).append(item)
+        for group in sources.values() or [[]]:
+            yield name, group
+
+
 def latest_check(group):
     if not group:
         return None
@@ -105,6 +130,10 @@ def latest_check(group):
     if kind == 'CheckRun':
         if all(type(c.get('databaseId')) is int for c in group):
             keys = [c['databaseId'] for c in group]
+            times = [iso_stamp(c.get('startedAt')) for c in group]
+            newest = max(keys)
+            if all(t is not None for t, i in zip(times, keys) if i == newest):
+                keys = [(t is not None, t, i) for t, i in zip(times, keys)]
         else:
             times = [iso_stamp(c.get('startedAt')) for c in group]
             jobs = [action_job_id(c) for c in group]
@@ -124,5 +153,8 @@ def latest_check(group):
         return None
     top = max(times)
     winners = [c for c, t in zip(group, times) if t == top]
+    if all(isinstance(c.get('id'), str) and c['id'] for c in winners):
+        newest = max(c['id'] for c in winners)
+        winners = [c for c in winners if c['id'] == newest]
     outcomes = {c.get('state') for c in winners}
     return winners[0] if len(outcomes) == 1 else None

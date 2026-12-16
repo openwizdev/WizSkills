@@ -234,11 +234,12 @@ def skills(args):
     if pinned:
         return []
     installer = Path(args.openwiz) / 'tools/install/install'
-    fix = ('python3 -I %s install --assets <download folder> --target <target> --root <root>'
-           % shlex.quote(str(installer))
+    state_path = Path(args.state_dir)
+    state_root = str(state_path.resolve() if not state_path.is_absolute() or '..' in state_path.parts else state_path)
+    repair = 'install --assets <download folder> --target <target> --root <root> --state-root %s' % shlex.quote(state_root)
+    fix = ('python3 -I %s %s' % (shlex.quote(str(installer)), repair)
            if installer.is_file() else
-           'clone the OpenWiz release tag into <openwiz> and run python3 -I <openwiz>/tools/install/install '
-           'install --assets <download folder> --target <target> --root <root>')
+           'clone the OpenWiz release tag into <openwiz> and run python3 -I <openwiz>/tools/install/install %s' % repair)
     return [('the build at %s is missing its skills' % args.build, fix)]
 
 

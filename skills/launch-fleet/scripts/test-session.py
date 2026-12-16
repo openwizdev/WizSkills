@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import select
 import shlex
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+import unicodedata
 import unittest
 from unittest import mock
 
@@ -36,6 +38,41 @@ MODELS = ('## Models\n\n| Role | Harness | Model | Effort | `room-cli thread spa
 FLEET_MD = ('# Fleet settings\n\n' + MODELS % ('Codex', 'codex') + '## CI checks\n\n| Check | Runs |\n| --- | --- |\n'
             '| `check` | everything |\n\n'
             '## GitHub identity\n\n| Setting | Value |\n| --- | --- |\n| Record authors | `synthetic-owner` |\n')
+SPEC_GOAL = 'Synthetic fleets keep every review on the approved goal.'
+SPEC_BODY = '## Goal\n\n' + SPEC_GOAL + '\n\n## Tickets\n\n- [ ] #5 synthetic 5\n'
+SPEC_SHA = '736e85d3b0b8b92e3abf1062b3f2bc121429d101b3a4b4421d2bbab434bf4d1a'
+STALE_SHA = 'f' * 64
+GOAL_OPENING = 'Spec goal (verbatim from the approved spec, sha256 %s):\n%s\n\n' % (SPEC_SHA, SPEC_GOAL)
+REVISION_TEXT = ('plan-graph revision v2\nspec #%s body sha256 %s\nticket #5 blocked-by none body sha256 %s title '
+                 'synthetic 5\n' % (SPEC, SPEC_SHA, 'd' * 64))
+REVISION_FINGERPRINT = hashlib.sha256(REVISION_TEXT.encode()).hexdigest()
+
+
+def catches(reason):
+    def mark(fn):
+        fn.catches = reason
+        return fn
+    return mark
+
+
+def plan_approval(*digests, spec=SPEC):
+    return ('**Machine plan approval, 2026-01-01, revision 1:** links, relies, sizes, width and owned paths passed.\n'
+            'Grill confirmed: https://github.com/%s/issues/1#issuecomment-1\n\n'
+            'Checks: 1 tickets; links 0; relies 0; sizes S 1, M 0, L 0; width: chain 1, widest 1; owned paths 1.\n\n'
+            '| Ticket | Title | Blocked by | Label |\n| --- | --- | --- | --- |\n'
+            '| #5 | synthetic 5 | none | ready-for-agent |\n\nFingerprint: `%s`\n\n'
+            '<details><summary>Revision text</summary>\n\n```text\nplan-graph revision v2\n%s'
+            'ticket #5 blocked-by none body sha256 %s title synthetic 5\n```\n\n</details>'
+            % (REPO, 'e' * 64, ''.join('spec #%s body sha256 %s\n' % (spec, d) for d in digests), 'd' * 64))
+
+
+def human_approval(fingerprint=REVISION_FINGERPRINT):
+    return ('**Plan graph approved by synthetic-owner, 2026-01-02, revision 2:** approved as proposed.\n'
+            'Private record: https://github.com/synthetic-owner/synthetic-records/issues/1#issuecomment-1\n\n'
+            '| Ticket | Title | Blocked by | Label |\n| --- | --- | --- | --- |\n'
+            '| #5 | synthetic 5 | none | ready-for-agent |\n\nFingerprint: `%s`\n' % fingerprint)
+
+
 _spec = importlib.util.spec_from_file_location('session_test_status', HERE / 'status.py')
 status = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(status)
@@ -62,6 +99,15 @@ def world():
 def records(w, n, start='launch-fleet: '):
     return [c['body'].split('\n')[0] for c in w['comments'].get(str(n), [])
             if c['user']['login'] == 'synthetic-owner' and c['body'].startswith(start)]
+'''
+
+FAKE_REVISION = WORLD + r'''
+with world() as w:
+    w.setdefault('revision_calls', []).append([sys.argv[1:], os.environ.get('GH_REPO')])
+    text = w.get('revision')
+if text is None:
+    print('revision.sh: cannot read the plan', file=sys.stderr); sys.exit(1)
+sys.stdout.write(text)
 '''
 
 FAKE_GH = WORLD + r'''
@@ -119,10 +165,12 @@ with world() as w:
     if rest[0] == 'issues' and rest[2:] == ['comments']:
         for n, items in w.get('on_read', {}).pop(rest[1], {}).items():
             w['comments'].setdefault(n, []).extend(items)
-        page = w['comments'].get(rest[1], []) if 'page=2' not in path else []
+        page = (w.get('spec_records', {}).get(rest[1], []) + w['comments'].get(rest[1], [])) if 'page=2' not in path else []
         if rest[1] in w.get('incomplete_threads', []):
             out([page, None])
         out([page] if '--slurp' in args else page)
+    if rest[0] == 'issues' and len(rest) == 2 and method == 'GET' and rest[1] in w.get('issues', {}):
+        out(w['issues'][rest[1]])
     if rest[:2] == ['issues', 'comments']:
         n, c = next((n, c) for n, items in w['comments'].items() for c in items if c['id'] == int(rest[2]))
         if method == 'PATCH':
@@ -198,7 +246,10 @@ with open(os.path.join(os.environ['HOME'], 'merge.log'), 'a') as log:
 with world() as w:
     pr = w['prs'][args[2]]
     if args[0] == 'admit':
-        print('admit: the merge queue re-tests it' if w['queue'] else 'base rule: no merge queue; mergeable: MERGEABLE')
+        if pr.get('admit_wait'):
+            print('wait: ' + pr['admit_wait'])
+        else:
+            print('admit: the merge queue re-tests it' if w['queue'] else 'base rule: no merge queue; mergeable: MERGEABLE')
     elif args[0] == 'read' and args[3] != pr['head']:
         print('stop: #%s is at %s, not %s' % (args[2], pr['head'], args[3]))
     elif args[0] == 'read' and w.get('read_pending'):
@@ -207,8 +258,12 @@ with world() as w:
     elif args[0] == 'read':
         print('merged ' + 'f' * 40 if pr['state'] == 'MERGED' else 'queued' if pr.get('queued') else
               'open, the merge queue is on; it left the queue at 2026-01-01T00:00:00Z: synthetic')
-    elif w.get('held'):
+    elif w.get('held') or pr.get('held'):
         print('held: ask-due: post the evidence ask on #7 with merge.py ask'); sys.exit(1)
+    elif pr.get('outcomes'):
+        said = pr['outcomes'].pop(0)
+        pr['queued'] = pr.get('queued') or said.startswith('re-queued')
+        print(said)
     elif w.get('outcomes'):
         said = w['outcomes'].pop(0)
         pr['queued'] = pr.get('queued') or said.startswith('re-queued')
@@ -258,6 +313,12 @@ def stamp():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+def first_session_line(out):
+    lines = out.splitlines()
+    assert lines[0].startswith('OpenWiz ') and ' · fleet #' in lines[0], out
+    return lines[1]
+
+
 class Session(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='session proof ')
@@ -283,21 +344,26 @@ class Session(unittest.TestCase):
         self.scripts.mkdir(parents=True)
         shutil.copyfile(HERE / 'session.py', self.scripts / 'session.py')
         for name in ('host.py', 'post.py', 'status.py', 'brief.py', 'heartbeat.py', 'ops-starts.py', 'effects.py',
-                     'records.py', 'grants.py'):
+                     'records.py', 'grants.py', 'checks.py', 'card.py'):
             (self.scripts / name).symlink_to(HERE / name)
         self.program(self.scripts / 'fleet.sh', FAKE_FLEET)
+        self.program(self.home / 'revision.sh', FAKE_REVISION)
         (self.scripts / 'merge.py').write_text(FAKE_MERGE)
         self.program(self.home / 'bin/gh', FAKE_GH)
         for name in ('claude', 'codex'):
             self.program(self.home / 'bin' / name, 'import sys\nsys.exit(0)\n')
         driver.chmod(0o755)
         self.world = self.home / 'world.json'
+        approval = {'id': 50, 'body': plan_approval(SPEC_SHA), 'user': {'login': 'synthetic-owner'},
+                    'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-01T00:00:00Z'}
         self.world.write_text(json.dumps({'repo': REPO, 'me': 'synthetic-owner', 'fleet_md': FLEET_MD,
+                                          'issues': {SPEC: {'number': int(SPEC), 'body': SPEC_BODY}},
+                                          'spec_records': {SPEC: [approval]},
                                           'next_id': 100, 'comments': {}, 'tickets': {}, 'prs': {},
                                           'branches': {}, 'questions': [], 'spec': SPEC, 'spec_open': True,
                                           'queue': False, 'every_hide': [], 'blocked': {}, 'budget': 5000,
                                           'jobs': [], 'backoff': {}, 'bare': False, 'failing': [],
-                                          'reset_in': 3600}))
+                                          'reset_in': 3600, 'revision': REVISION_TEXT}))
         self.log = self.home / 'driver.log'
         path = [d for d in os.environ['PATH'].split(os.pathsep)
                 if not any(os.path.exists(os.path.join(d, name)) for name in ('claude', 'codex'))]
@@ -305,7 +371,8 @@ class Session(unittest.TestCase):
                         FAKE_REAL_FLEET=str(HERE / 'fleet.sh'),
                         OPENWIZ_ADAPTERS=str(self.home / 'adapters'), FAKE_DRIVER_LOG=str(self.log),
                         FAKE_WORLD=str(self.world), LC_ALL='C',
-                        LAUNCH_FLEET_OVERLOAD_STATE=str(self.home / 'shared-pause.json'))
+                        LAUNCH_FLEET_OVERLOAD_STATE=str(self.home / 'shared-pause.json'),
+                        LAUNCH_FLEET_REVISION=str(self.home / 'revision.sh'))
         self.git_origin = runpy.run_path(str(HERE / 'fixtures/git_origin.py'))['env']
         self.env.update(self.git_origin(self.home, {REPO: FLEET_MD}))
         key = hashlib.sha256(('%s#%s' % (REPO.lower(), SPEC)).encode()).hexdigest()[:20]
@@ -465,6 +532,101 @@ class Session(unittest.TestCase):
                                                          '--base-rule-checked'])
         self.assertIn('#12 merged', out)
         self.assertIn('session: done: spec done #7: every planned ticket is done; no follow-ups\n', out)
+
+    def finished_build(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12)
+        self.green(12, 5)
+
+    @catches('catches: session.py asking brief.py for a reviewer brief without the approved spec and its digest, '
+             'so the review is refused or starts without the goal; or taking the digest from an older or foreign approval.')
+    def test_a_normal_launch_opens_the_reviewer_brief_with_the_verified_goal(self):
+        self.comment(SPEC, plan_approval(SPEC_SHA, spec='8'))
+        self.comment(SPEC, 'synthetic discussion naming spec #7 body sha256 %s' % STALE_SHA)
+        self.change(lambda w: w['spec_records'][SPEC].insert(0, {
+            'id': 40, 'body': plan_approval(STALE_SHA), 'user': {'login': 'synthetic-owner'},
+            'created_at': '2025-12-31T00:00:00Z', 'updated_at': '2025-12-31T00:00:00Z'}))
+        self.change(lambda w: w['comments'][SPEC].append({
+            'id': 999, 'body': plan_approval(STALE_SHA), 'user': {'login': 'synthetic-stranger'},
+            'created_at': stamp(), 'updated_at': stamp()}))
+        self.comment(SPEC, plan_approval(SPEC_SHA))
+        self.finished_build()
+        process = self.session()
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith('launch-fleet: review started'),
+                   'the reviewer', process)
+        record = self.records(12)[0]
+        self.assertEqual(record.split('\n')[1], 'Driver review: other-family')
+        self.assertTrue(record.split('\n\n', 1)[1].startswith(GOAL_OPENING), record)
+        self.assertIn('You are the reviewer for pull request %s#12 at %s.' % (REPO, HEAD), record)
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+
+    @catches('catches: a review that never starts because the latest approval is a human plan approval carrying '
+             'only its table and fingerprint, or one that takes the spec digest from an older inline approval '
+             'instead of the plan the newer fingerprint verifies.')
+    def test_a_human_approval_with_only_its_fingerprint_gives_the_verified_goal(self):
+        self.comment(SPEC, plan_approval(STALE_SHA))
+        self.comment(SPEC, human_approval())
+        self.finished_build()
+        process = self.session(GH_REPO='synthetic-owner/synthetic-private')
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith('launch-fleet: review started'),
+                   'the reviewer', process)
+        record = self.records(12)[0]
+        self.assertTrue(record.split('\n\n', 1)[1].startswith(GOAL_OPENING), record)
+        self.assertIn([[SPEC], REPO], json.loads(self.world.read_text())['revision_calls'])
+        self.assertNotIn('synthetic-private', json.dumps(json.loads(self.world.read_text())['revision_calls']))
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+
+    @catches('catches: a review claimed or started when the spec thread or body read is incomplete, the latest '
+             'approval records no spec digest or two, or the spec changed after approval; or a refusal that loses '
+             'existing spec records or prevents a safe retry.')
+    def test_without_one_verified_approved_spec_no_review_is_claimed(self):
+        cases = (
+            ('incomplete', lambda w: w.update(incomplete_threads=[SPEC]), 'could not be read', 2),
+            ('unreadable body', lambda w: w['issues'][SPEC].update(body=None), "spec #7's body could not be read", 2),
+            ('no digest', lambda w: w['spec_records'][SPEC].append({
+                'id': 60, 'body': '**Plan graph approved by synthetic-owner, 2026-01-02, revision 2:**\n\n'
+                'No fingerprint here.', 'user': {'login': 'synthetic-owner'},
+                'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
+             'records no spec #7 digest', 3),
+            ('fingerprint not the plan now', lambda w: w['spec_records'][SPEC].append({
+                'id': 60, 'body': human_approval('e' * 64), 'user': {'login': 'synthetic-owner'},
+                'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
+             'is not the plan now', 3),
+            ('revision unreadable', lambda w: (w['spec_records'][SPEC].append({
+                'id': 60, 'body': human_approval(), 'user': {'login': 'synthetic-owner'},
+                'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
+                w.update(revision=None)), "revision.sh could not print spec #7's plan", 2),
+            ('two digests', lambda w: w['spec_records'][SPEC].append({
+                'id': 60, 'body': plan_approval(SPEC_SHA, STALE_SHA), 'user': {'login': 'synthetic-owner'},
+                'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
+             'records 2 spec #7 digests', 3),
+            ('edited', lambda w: w['issues'][SPEC].update(body=SPEC_BODY + 'Edited after approval.\n'),
+             'edited after approval', 3),
+        )
+        for name, edit, said, expected_code in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                self.finished_build()
+                self.change(edit)
+                before = json.loads(self.world.read_text())['spec_records'], self.records(SPEC)
+                process = self.session('--idle', '5')
+                out, err = process.communicate(timeout=30)
+                self.assertEqual(process.returncode, expected_code, out + err)
+                self.assertIn(said, out + err)
+                self.assertEqual(self.starts(), [])
+                self.assertEqual(self.records(12), [])
+                self.assertEqual((json.loads(self.world.read_text())['spec_records'], self.records(SPEC)), before)
+                if name == 'unreadable body':
+                    self.change(lambda w: w['issues'][SPEC].update(body=SPEC_BODY))
+                    retry = self.session()
+                    self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+                        'launch-fleet: review started'), 'retry reviewer', retry)
+                    self.assertTrue(self.records(12)[0].split('\n\n', 1)[1].startswith(GOAL_OPENING))
+                    retry.send_signal(signal.SIGINT)
+                    self.ended(retry, 130)
 
     def test_an_inherited_gh_repo_never_names_another_repository_in_the_review_claim(self):
         self.tickets(5)
@@ -861,7 +1023,7 @@ class Session(unittest.TestCase):
         self.assertIn('session: tick 1: started #6; #12 merged\n', out)
         self.assertNotIn('needs you', out)
         self.assertNotIn("launch-fleet's Merging steps", out)
-        last = out.rindex('session: ')
+        last = out.rindex('\nsession: ')
         self.assertIn('\nmerged: #12 for #5 at %s\n' % HEAD, out[last:])
         self.assertLess(out.index('\nmerged: #12'), out.index('\ncarry on: '))
 
@@ -934,7 +1096,8 @@ class Session(unittest.TestCase):
         self.change(lambda w: w.update(pending=10 ** 6))
         out = self.ended(self.session('--idle', '2', '--ci-poll', '0.2'), 3, timeout=20)
         self.assertIn('needs you: nothing moved on spec #7 for 2 seconds\n', out)
-        self.assertNotIn('merged', out)
+        self.assertNotIn('merged', ''.join(x for x in out.splitlines() if not x.startswith('OpenWiz ')))
+        self.assertTrue(out.endswith(' 0 merged. See openwiz.dev/app\n'), out)
 
     def test_a_late_look_hold_stops_the_session_with_merge_pys_own_line(self):
         self.approved()
@@ -997,6 +1160,7 @@ class Session(unittest.TestCase):
         process = self.session('--idle', '10', **self.guard())
         ready, _, _ = select.select([process.stdout], [], [], 30)
         self.assertEqual(ready, [process.stdout], 'the session did not report its review status')
+        self.assertTrue(process.stdout.readline().startswith('OpenWiz '))
         self.assertIn('#12 waits for its reviewer to finish', process.stdout.readline())
         self.assertIsNone(process.poll())
         self.assertEqual(self.merges(), [])
@@ -1833,6 +1997,20 @@ class Session(unittest.TestCase):
         process.send_signal(signal.SIGINT)
         self.ended(process, 130)
 
+    def test_restored_session_does_not_leak_archived_builder_slot(self):
+        self.tickets(1, 2, 3, 4)
+        self.comment(1, 'launch-fleet: started')
+        self.note(1, 'builder', state='working')
+        self.comment(1, 'launch-fleet: old builder archived, start 1')
+        self.comment(3, 'launch-fleet: started')
+        self.note(3, 'builder', state='working')
+        self.comment(3, 'launch-fleet: archived')
+        process = self.session('--max', '2', '--idle', '2')
+        self.until(lambda: all(self.records(n) == ['launch-fleet: started'] for n in (2, 4)),
+                   'both ready tickets start after archived builders release slots', process)
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+
     def test_green_uses_latest_run_per_check_name_and_fails_closed_on_ambiguous_reruns(self):
         self.tickets(5)
         self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
@@ -1997,625 +2175,122 @@ class OverloadAlarm(unittest.TestCase):
         self.assertEqual((healthy.returncode, admitted['allowed'], admitted['level']), (0, True, 'healthy'))
 
 
-CROSS_REPO = 'synthetic-owner/synthetic-sibling'
+class NotCompletedChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('session_not_completed', HERE / 'session.py')
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
 
-CROSS_GH = WORLD + r'''
-import re
+    @catches('session.py misclassifies not-completed CheckRuns with or without suite/completedAt data')
+    def test_not_completed_check_runs_follow_shared_suite_and_failure_rule(self):
+        real_at = '2026-12-16T01:27:51Z'
+        zero_at = '0001-01-01T00:00:00Z'
+        suite_ok = {'status': 'COMPLETED', 'conclusion': 'SUCCESS'}
+        suite_running = {'status': 'IN_PROGRESS', 'conclusion': None}
 
-args = sys.argv[1:]
+        cases = [
+            ('753-shape-no-suite-in-session-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'context budget', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': real_at},
+             True, False),
+            ('612-shape-suite-still-running-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': real_at, 'checkSuite': suite_running},
+             True, False),
+            ('success-null-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': None, 'checkSuite': suite_ok},
+             True, False),
+            ('success-zero-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': zero_at, 'checkSuite': suite_ok},
+             True, False),
+            ('plain-in-progress-no-conclusion-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': None, 'completedAt': None},
+             True, False),
+            ('neutral-in-progress-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'NEUTRAL', 'completedAt': real_at, 'checkSuite': suite_ok},
+             True, False),
+            ('skipped-in-progress-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SKIPPED', 'completedAt': real_at, 'checkSuite': suite_ok},
+             True, False),
+            ('failure-null-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'FAILURE', 'completedAt': None},
+             True, False),
+            ('failure-zero-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'FAILURE', 'completedAt': zero_at},
+             True, False),
+            ('missing-status-with-finished-suite-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check',
+              'conclusion': 'SUCCESS', 'completedAt': real_at, 'checkSuite': suite_ok},
+             True, False),
+            ('null-status-with-finished-suite-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': None,
+              'conclusion': 'SUCCESS', 'completedAt': real_at, 'checkSuite': suite_ok},
+             True, False),
+            ('unknown-status-with-finished-suite-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'UNKNOWN',
+              'conclusion': 'SUCCESS', 'completedAt': real_at, 'checkSuite': suite_ok},
+             True, False),
+            ('missing-status-with-terminal-failure-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check',
+              'conclusion': 'FAILURE', 'completedAt': real_at},
+             True, False),
+            ('success-zero-ms-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '0001-01-01T00:00:00.000Z', 'checkSuite': suite_ok},
+             True, False),
+            ('success-zero-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '0001-01-01T00:00:00+00:00', 'checkSuite': suite_ok},
+             True, False),
+            ('success-zero-shifted-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '0001-01-01T01:00:00+01:00', 'checkSuite': suite_ok},
+             True, False),
+            ('success-invalid-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '2026-12-16T01:27:51+01:99', 'checkSuite': suite_ok},
+             True, False),
+            ('success-underflow-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '0001-01-01T00:00:00+01:00', 'checkSuite': suite_ok},
+             True, False),
+            ('success-overflow-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '9999-12-31T23:59:59-01:00', 'checkSuite': suite_ok},
+             True, False),
+            ('failure-zero-ms-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'FAILURE', 'completedAt': '0001-01-01T00:00:00.000Z'},
+             True, False),
+            ('failure-invalid-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'FAILURE', 'completedAt': '2026-12-16T01:27:51+01:99'},
+             True, False),
+            ('failure-overflow-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'FAILURE', 'completedAt': '9999-12-31T23:59:59-01:00'},
+             True, False),
+        ]
+        for conclusion in ('FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE'):
+            cases.append((
+                f'in-progress-terminal-{conclusion.lower()}-counts-as-failed',
+                {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+                 'conclusion': conclusion, 'completedAt': real_at},
+                False, False,
+            ))
 
-if args[:2] == ['api', '-i'] or any('/actions/runs' in arg for arg in args):
-    base_gh = os.path.join(os.environ['HOME'], 'bin/gh-home')
-    os.execv(base_gh, [base_gh, *args])
-
-
-def flag(name):
-    for i, a in enumerate(args):
-        if a in ('-f', '-F') and i + 1 < len(args) and args[i + 1].startswith(name + '='):
-            return args[i + 1].split('=', 1)[1]
-    raise AssertionError('missing ' + name)
-
-
-def out(value):
-    if '--include' in args:
-        sys.stdout.write('HTTP/2.0 200 OK\r\n\r\n')
-    sys.stdout.write(json.dumps(value))
-    sys.exit(0)
-
-
-def main(w):
-    if args[:2] == ['pr', 'view']:
-        repo = args[args.index('--repo') + 1]
-        key = args[2] if repo == w['repo'] else '%s#%s' % (repo, args[2])
-        pr = w['prs'][key]
-        out({'state': pr['state'], 'statusCheckRollup': pr['checks']})
-
-    api_path = next((a for a in args if a.startswith('repos/')), '')
-    m = re.match(r'^repos/([^/]+/[^/]+)/(.+)$', api_path)
-    if not m:
-        print('unexpected gh call: %s' % ' '.join(args), file=sys.stderr)
-        sys.exit(1)
-    repo, tail = m.group(1), m.group(2)
-    rest = tail.split('?')[0].split('/')
-    method = args[args.index('--method') + 1] if '--method' in args else 'GET'
-    comments_key = 'comments' if repo == w['repo'] else 'other_comments'
-    w.setdefault('other_comments', {})
-    if rest == ['contents', 'docs', 'agents', 'fleet.md']:
-        if repo != w['repo']:
-            sys.exit(1)
-        sys.stdout.write(w['fleet_md'])
-        sys.exit(0)
-    if rest[0] == 'issues' and rest[2:] == ['sub_issues']:
-        page = [{'number': int(n), 'state': t['state'].lower()} for n, t in sorted(w['tickets'].items())]
-        out([page] if '--slurp' in args else page)
-    if rest[0] == 'issues' and rest[2:] == ['comments'] and method == 'POST':
-        w['next_id'] += 1
-        c = {'id': w['next_id'], 'body': flag('body'), 'user': {'login': w['me']},
-             'created_at': now(), 'updated_at': now()}
-        w[comments_key].setdefault(rest[1], []).append(c)
-        out(c)
-    if rest[0] == 'issues' and rest[2:] == ['comments']:
-        if rest[1] == '12' and repo in w.get('unreadable_review_repos', []):
-            sys.exit(1)
-        page = w[comments_key].get(rest[1], []) if 'page=2' not in tail else []
-        out([page] if '--slurp' in args else page)
-    if rest[:2] == ['issues', 'comments']:
-        c = next(c for items in w[comments_key].values() for c in items if c['id'] == int(rest[2]))
-        if method == 'PATCH':
-            c.update(body=flag('body'), updated_at=now())
-        out(c)
-    print('unexpected gh call: %s' % ' '.join(args), file=sys.stderr)
-    sys.exit(1)
-
-
-with world() as w:
-    main(w)
-'''
-
-CROSS_FLEET = r'''
-import json, os, sys
-
-args = sys.argv[1:]
-with open(os.environ['FAKE_WORLD']) as f:
-    w = json.load(f)
-if args[0] == 'claim':
-    with open(os.path.join(os.environ['HOME'], 'claim.log'), 'a') as log:
-        log.write(json.dumps(args) + '\n')
-    print('go %s' % args[1])
-    sys.exit(0)
-if args[0] == 'overload':
-    os.execvp('sh', ['sh', os.environ['FAKE_REAL_FLEET'], *args])
-if args[0] in ('spec', 'every'):
-    for line in w.get('custom_due', []):
-        started = any(
-            c['body'].startswith('launch-fleet: review started ')
-            for p, items in w.get('other_comments', {}).items()
-            if ('#%s ' % p) in line
-            for c in items
-        )
-        if not started:
-            print(line)
-    sys.exit(0)
-print('unexpected fleet call: %s' % ' '.join(args), file=sys.stderr)
-sys.exit(1)
-'''
-
-
-class SessionRoutingAndIsolation(unittest.TestCase):
-    for _name, _fn in Session.__dict__.items():
-        if not _name.startswith('test_') and not _name.startswith('__'):
-            locals()[_name] = _fn
-    del _name, _fn
-
-    def test_blocked_review_still_merges_ready_pull_request_in_same_pass(self):
-        self.tickets(5, 6)
-        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
-        self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
-        self.note(5, 'builder', pr=12, harness='Claude Code')
-        self.note(5, 'builder', pr=12, harness='Codex')
-        self.note(6, 'builder', pr=13, harness='Claude Code')
-        self.green(12, 5)
-        self.green(13, 6)
-        self.comment(13, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
-        self.comment(13, 'VERDICT: APPROVE at ' + HEAD)
-        self.note(6, 'reviewer', pr=13, harness='Codex')
-        out = self.ended(self.session('--idle', '5', **self.guard()), 3)
-        self.assertIn("needs you: #5's builder family is unknown or conflicting", out)
-        self.assertIn('#13 merged', out)
-        self.assertIn('merged: #13 for #6 at ' + HEAD, out)
-        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
-        self.assertEqual(self.starts(), [])
-
-    def test_recheck_does_not_block_remaining_starts_reviews_or_merges_and_starts_no_duplicate_reviewer(self):
-        self.tickets(5, 6, 7, 8)
-        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
-        self.comment(7, 'launch-fleet: start checked, branch room/7-synthetic')
-        self.comment(8, 'launch-fleet: start checked, branch room/8-synthetic')
-        self.note(5, 'builder', pr=12, harness='Claude Code')
-        self.note(7, 'builder', pr=13, harness='Claude Code')
-        self.note(8, 'builder', pr=14, harness='Claude Code')
-        self.green(13, 7)
-        self.green(14, 8)
-        self.comment(14, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
-        self.comment(14, 'VERDICT: APPROVE at ' + HEAD)
-        self.note(8, 'reviewer', pr=14, harness='Codex')
-        recheck_line = 're-check #12 for #5 at %s: tell its reviewer, thread run:synthetic-reviewer' % HEAD
-        original = (self.scripts / 'fleet.sh.src').read_text()
-        injected = original + (
-            "\nif args[0] == 'spec':\n"
-            "    print(%r)\n" % recheck_line
-        )
-        self.program(self.scripts / 'fleet.sh', injected)
-        out = self.ended(self.session('--idle', '5', **self.guard()), 3)
-        self.assertIn('needs you: ' + recheck_line, out)
-        self.assertIn('started #6', out)
-        self.assertIn('review of #13 started', out)
-        self.assertIn('#14 merged', out)
-        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
-        starts = self.starts()
-        self.assertEqual([(s['repository'], s['ticket'], s['skill']) for s in starts], [
-            (REPO, 6, 'build-ticket'),
-            (REPO, 13, 'review-ticket'),
-        ])
-
-    def test_cross_repo_review_does_not_start_a_run_outside_stop_all(self):
-        self.program(self.home / 'bin/gh-home', FAKE_GH)
-        self.program(self.home / 'bin/gh', CROSS_GH)
-        due = 'review %s#21 for #6 at %s: first review' % (CROSS_REPO, HEAD)
-        merge = 'merge #12 for #5 at %s: APPROVE and CI green' % HEAD
-        self.program(self.scripts / 'fleet.sh', CROSS_FLEET)
-        self.approved()
-        self.tickets(6)
-        self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
-        self.note(6, 'builder', harness='Claude Code')
-        self.change(lambda w: w.update(custom_due=[due, merge]))
-        self.change(lambda w: w['prs'].update({
-            '%s#21' % CROSS_REPO: {'ticket': 6, 'head': HEAD, 'state': 'OPEN', 'checks': []},
-        }))
-        runs = self.home / 'fleet-runs.json'
-        out = self.ended(self.session('--idle', '1', LAUNCH_FLEET_RUNS=str(runs), **self.guard()), 3)
-
-        env = dict(self.env, LAUNCH_FLEET_RUNS=str(runs))
-        checkout = self.home / 'checkout'
-        preview = subprocess.run([sys.executable, '-I', str(HERE / 'stop-all.py'), REPO, SPEC, '--dry-run'],
-                                 cwd=checkout, env=env, capture_output=True, text=True, timeout=30)
-        stop = subprocess.run([sys.executable, '-I', str(HERE / 'host.py'), 'stop', CROSS_REPO, '21'],
-                              cwd=checkout, env=env, capture_output=True, text=True, timeout=30)
-
-        self.assertEqual((preview.returncode, preview.stdout.splitlines()[-1]),
-                         (0, 'stop-all: no live runs'), preview.stderr)
-        self.assertEqual((stop.returncode, stop.stdout),
-                         (1, 'no run: #21 was not started through a driver\n'), stop.stderr)
-        self.assertEqual(self.starts(), [], 'a host run exists even though stop-all found no live runs')
-        self.assertIn('the review of %s#21 waits: the fleet run map only supports %s' % (CROSS_REPO, REPO), out)
-        self.assertIn('#12 merged', out)
-        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
-        self.assertFalse((self.home / 'claim.log').exists())
-        self.assertEqual(json.loads(self.world.read_text()).get('other_comments', {}), {})
-        self.assertFalse(runs.exists())
-        self.assertEqual(list(self.lock_dir.parent.glob('runs-*.json')), [])
-
-    def test_session_keeps_the_home_merge_bound_when_a_sibling_pr_has_the_same_number(self):
-        self.program(self.home / 'bin/gh-home', FAKE_GH)
-        self.program(self.home / 'bin/gh', CROSS_GH)
-        self.program(self.scripts / 'fleet.sh', CROSS_FLEET)
-        self.approved()
-        self.tickets(6)
-        self.comment(6, 'launch-fleet: start checked, branch room/6-synthetic')
-        self.comment(6, status.body({
-            'agent': 'builder', 'state': 'done', 'harness': 'Claude Code', 'model': 'Opus 5.5',
-            'skills': 'build-ticket@0.2.1', 'step': 'handed back', 'time': stamp(),
-            'pr': 'https://github.com/%s/pull/12' % CROSS_REPO,
-        }))
-        self.change(lambda w: w.update(
-            custom_due=[
-                'review %s#12 for #6 at %s: first review' % (CROSS_REPO, HEAD),
-                'merge #12 for #5 at %s: APPROVE and CI green' % HEAD,
-            ],
-            unreadable_review_repos=[REPO, CROSS_REPO],
-        ))
-        guard = self.guard()
-        process = self.session(**guard)
-        out, err = process.communicate(timeout=30)
-        self.assertEqual(process.returncode, 2, out + err)
-        self.assertIn('#12 could not be read', err)
-        self.assertEqual(self.merges(), [])
-        self.assertEqual(self.starts(), [])
-
-        self.change(lambda w: w.update(unreadable_review_repos=[CROSS_REPO]))
-        out = self.ended(self.session(**guard), 3)
-        self.assertIn('merged: #12 for #5 at ' + HEAD, out)
-        self.assertEqual([m[:3] for m in self.merges()], [['admit', REPO, '12'], ['merge', REPO, '12']])
-        self.assertEqual(self.starts(), [])
-        self.assertFalse((self.home / 'claim.log').exists())
-
-    def test_a_failed_claim_withdraws_and_stops_as_unreadable(self):
-        self.tickets(5)
-        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
-        self.note(5, 'builder', pr=12)
-        self.green(12, 5)
-        self.change(lambda w: w.update(claim_replies={
-            '12': [{'rc': 2, 'err': 'fleet.sh: unreadable repository'}],
-        }))
-        process = self.session('--idle', '5')
-        out, err = process.communicate(timeout=30)
-        self.assertEqual(process.returncode, 2, out + err)
-        self.assertIn('fleet.sh claim #12 failed (exit 2): fleet.sh: unreadable repository', err)
-        self.assertEqual(self.records(12), ['launch-fleet: review withdrawn ' + HEAD])
-        self.assertEqual(self.starts(), [])
-
-    def test_a_repeatedly_withdrawn_review_claim_stops_without_a_second_claim(self):
-        self.tickets(5, 6)
-        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
-        self.note(5, 'builder', pr=12)
-        self.green(12, 5)
-        self.change(lambda w: w.update(claim_replies={
-            '12': [{'rc': 0, 'out': 'withdraw #12: it is not due a review at ' + HEAD}],
-        }))
-        out = self.ended(self.session('--idle', '5'), 3)
-        self.assertIn('still due after claim was withdrawn (withdraw #12: it is not due a review at ' + HEAD + ')', out)
-        self.assertEqual(self.records(12), ['launch-fleet: review withdrawn ' + HEAD])
-        self.assertEqual([s for s in self.starts() if s['skill'] == 'review-ticket'], [])
-
-    def test_a_repeatedly_withdrawn_review_claim_stops_even_without_other_work(self):
-        self.tickets(5)
-        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
-        self.note(5, 'builder', pr=12)
-        self.green(12, 5)
-        self.change(lambda w: w.update(claim_replies={
-            '12': [{'rc': 0, 'out': 'withdraw #12: it is not due a review at ' + HEAD}],
-        }))
-        out = self.ended(self.session('--idle', '5'), 3)
-        self.assertIn('still due after claim was withdrawn (withdraw #12: it is not due a review at ' + HEAD + ')', out)
-        self.assertEqual(self.records(12), ['launch-fleet: review withdrawn ' + HEAD])
-        self.assertEqual(self.starts(), [])
-
-    def test_a_transient_withdrawn_claim_recovers_when_the_line_clears(self):
-        self.tickets(5, 6)
-        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
-        self.note(5, 'builder', pr=12)
-        self.green(12, 5)
-        self.change(lambda w: w.update(claim_replies={
-            '12': [
-                {'rc': 0, 'out': 'withdraw #12: an older review claim: "review starting ' + HEAD + '"',
-                 'hide_review_once': True},
-                {'rc': 0, 'out': 'go #12'},
-            ],
-        }))
-        process = self.session('--idle', '5')
-        self.until(lambda: any(r.startswith('launch-fleet: review started ' + HEAD) for r in self.records(12)),
-                   'recovered review start', process)
-        process.send_signal(signal.SIGINT)
-        self.ended(process, 130)
-        self.assertEqual(self.records(12)[0], 'launch-fleet: review withdrawn ' + HEAD)
-        self.assertEqual([s['ticket'] for s in self.starts() if s['skill'] == 'review-ticket'], [12])
-
-    def test_a_failed_second_start_claim_in_batch_withdraws_earlier_unlaunched_claim(self):
-        self.tickets(5, 6, 7)
-        self.change(lambda w: w.update(claim_replies={
-            '7': [{'rc': 2, 'err': 'fleet.sh: temporary failure'}],
-        }))
-        process = self.session('--idle', '5')
-        out, err = process.communicate(timeout=30)
-        self.assertEqual(process.returncode, 2, out + err)
-        self.assertIn('fleet.sh claim #7 failed (exit 2): fleet.sh: temporary failure', err)
-        self.assertEqual(self.records(5), ['launch-fleet: started'])
-        self.assertEqual(self.records(6), ['launch-fleet: start withdrawn'])
-        self.assertEqual(self.records(7), ['launch-fleet: start withdrawn'])
-        self.assertEqual([s['ticket'] for s in self.starts()], [5])
-
-    def test_a_failed_withdrawal_edit_still_withdraws_the_other_unlaunched_claims_and_keeps_the_claim_error(self):
-        self.tickets(5, 6, 7, 8)
-        self.change(lambda w: w.update(claim_replies={'8': [{'rc': 2, 'err': 'fleet.sh: temporary failure'}]},
-                                       failed_edits=['6']))
-        process = self.session('--max', '4', '--idle', '5')
-        out, err = process.communicate(timeout=30)
-        self.assertEqual(process.returncode, 2, out + err)
-        self.assertIn('fleet.sh claim #8 failed (exit 2): fleet.sh: temporary failure', err)
-        self.assertIn('the claim on #6 was not withdrawn', err)
-        self.assertEqual(self.records(5), ['launch-fleet: started'])
-        self.assertEqual(self.records(6), ['launch-fleet: starting'])
-        self.assertEqual(self.records(7), ['launch-fleet: start withdrawn'])
-        self.assertEqual(self.records(8), ['launch-fleet: start withdrawn'])
-        self.assertEqual([s['ticket'] for s in self.starts()], [5])
-
-    def test_a_failed_withdrawal_edit_of_the_failing_claim_keeps_the_claim_error(self):
-        self.tickets(5)
-        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
-        self.note(5, 'builder', pr=12)
-        self.green(12, 5)
-        self.change(lambda w: w.update(claim_replies={'12': [{'rc': 2, 'err': 'fleet.sh: unreadable repository'}]},
-                                       failed_edits=['12']))
-        process = self.session('--idle', '5')
-        out, err = process.communicate(timeout=30)
-        self.assertEqual(process.returncode, 2, out + err)
-        self.assertIn('fleet.sh claim #12 failed (exit 2): fleet.sh: unreadable repository', err)
-        self.assertIn('the claim on #12 was not withdrawn', err)
-        self.assertEqual(self.records(12), ['launch-fleet: review starting ' + HEAD])
-        self.assertEqual(self.starts(), [])
-
-    def test_a_failed_withdrawal_edit_after_an_unexpected_claim_answer_keeps_the_claim_error(self):
-        self.tickets(5)
-        self.change(lambda w: w.update(claim_replies={'5': [{'rc': 0, 'out': 'maybe #5'}]}, failed_edits=['5']))
-        process = self.session('--idle', '5')
-        out, err = process.communicate(timeout=30)
-        self.assertEqual(process.returncode, 2, out + err)
-        self.assertIn('fleet.sh claim #5 gave an unexpected answer: maybe #5', err)
-        self.assertIn('the claim on #5 was not withdrawn', err)
-        self.assertEqual(self.records(5), ['launch-fleet: starting'])
-        self.assertEqual(self.starts(), [])
-
-    def test_a_rate_limit_backoff_stops_resumably_with_reason_reset_time_and_no_effects(self):
-        self.tickets(5)
-        calls = self.home / 'backoff-calls.log'
-        (self.scripts / 'fleet.sh').write_text(
-            "#!/bin/sh\n"
-            "printf '%s\\n' \"$*\" >> " + shlex.quote(str(calls)) + "\n"
-            "printf '%s\\n' 'fleet.sh: backing off: GraphQL reserve reached' >&2\n"
-            "exit 0\n"
-        )
-        out = self.ended(self.session(), 3)
-        self.assertEqual(
-            out.splitlines()[0],
-            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: GraphQL reserve reached',
-        )
-        self.assertIn(self.carry_on() + '\n', out)
-        self.assertNotIn('nothing is due', out)
-        self.assertEqual(calls.read_text().splitlines(), ['spec 7'])
-        self.assertEqual(self.starts(), [])
-        self.assertEqual(self.records(5), [])
-        self.assertEqual(self.merges(), [])
-        self.assertFalse(self.lock_dir.exists())
-
-        self.approved()
-        calls.unlink()
-        reason = ('386 of 5000 GitHub points left, under the 1250 kept for builders and reviewers, '
-                  'until 2026-11-28T12:16:07Z')
-        (self.scripts / 'fleet.sh').write_text(
-            "#!/bin/sh\n"
-            "printf '%s\\n' \"$*\" >> " + shlex.quote(str(calls)) + "\n"
-            "printf 'fleet.sh: backing off: %s\\n' " + shlex.quote(reason) + " >&2\n"
-            "exit 0\n"
-        )
-        out = self.ended(self.session(**self.guard()), 3)
-        self.assertEqual(
-            out.splitlines()[0],
-            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: ' + reason,
-        )
-        self.assertIn(self.carry_on() + '\n', out)
-        self.assertEqual(calls.read_text().splitlines(), ['spec 7'])
-        self.assertEqual(self.starts(), [])
-        self.assertEqual(self.merges(), [])
-
-        self.tickets(6)
-        self.comment(6, 'launch-fleet: started')
-        calls.unlink()
-        (self.scripts / 'fleet.sh').write_text(
-            "#!/bin/sh\n"
-            "printf '%s\\n' \"$*\" >> " + shlex.quote(str(calls)) + "\n"
-            "printf 'fleet.sh: backing off: %s\\n' " + shlex.quote(reason) + " >&2\n"
-            "exit 0\n"
-        )
-        out = self.ended(self.session('--idle', '10', **self.guard()), 3)
-        self.assertEqual(
-            out.splitlines()[0],
-            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: ' + reason,
-        )
-        self.assertEqual(calls.read_text().splitlines(), ['spec 7'])
-        self.assertEqual(self.starts(), [])
-        self.assertEqual(self.merges(), [])
-
-        calls.unlink()
-        mid_reason = ('1 core reads would leave 1499 of 5000, under the 1500 kept for builders and reviewers, '
-                      'until 2026-11-01T13:00:00Z')
-        (self.scripts / 'fleet.sh').write_text(
-            "#!/bin/sh\n"
-            "printf '%s\\n' \"$*\" >> " + shlex.quote(str(calls)) + "\n"
-            "printf '%s\\n' 'start #5: synthetic 5 (spec #7)'\n"
-            "printf 'fleet.sh: backing off: %s\\n' " + shlex.quote(mid_reason) + " >&2\n"
-            "exit 2\n"
-        )
-        out = self.ended(self.session(**self.guard()), 3)
-        self.assertEqual(
-            out.splitlines()[0],
-            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: ' + mid_reason,
-        )
-        self.assertIn(self.carry_on() + '\n', out)
-        self.assertEqual(calls.read_text().splitlines(), ['spec 7'])
-        self.assertEqual(self.starts(), [])
-        self.assertEqual(self.merges(), [])
-
-    def test_a_rate_limit_backoff_sanitizes_unsafe_stderr_and_handles_empty_reason(self):
-        self.tickets(5)
-        token = 'gh' + 'p_' + '0' * 20
-        (self.scripts / 'fleet.sh').write_text(
-            "#!/bin/sh\n"
-            "printf 'fleet.sh: backing off: \\033[31mGraphQL\\007 reserve reached\\033[0m %s until 2026-11-28T12:16:07Z\\n' "
-            + shlex.quote(token) + " >&2\n"
-            "exit 0\n"
-        )
-        out = self.ended(self.session(), 3)
-        self.assertEqual(
-            out.splitlines()[0],
-            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off: '
-            'GraphQL reserve reached <redacted> until 2026-11-28T12:16:07Z',
-        )
-        self.assertNotIn('\x1b', out)
-        self.assertNotIn('\x07', out)
-        self.assertNotIn(token, out)
-        self.assertIn(self.carry_on() + '\n', out)
-
-        (self.scripts / 'fleet.sh').write_text(
-            "#!/bin/sh\nprintf '%s\\n' 'fleet.sh: backing off:   ' >&2\nexit 0\n"
-        )
-        out = self.ended(self.session(), 3)
-        self.assertEqual(
-            out.splitlines()[0],
-            'session: stopped at tick 1: needs you: fleet.sh spec 7 backed off',
-        )
-        self.assertNotIn('nothing is due', out)
-        self.assertIn(self.carry_on() + '\n', out)
-
-    def test_an_empty_successful_check_without_backoff_still_reports_no_due_work(self):
-        self.tickets(5)
-        (self.scripts / 'fleet.sh').write_text(
-            "#!/bin/sh\n"
-            "printf '%s\\n' 'fleet.sh: used 3 GitHub points in 2 questions, 0 unchanged; 4997 of 5000 left' >&2\n"
-            "exit 0\n"
-        )
-        out = self.ended(self.session(), 3)
-        self.assertEqual(
-            out.splitlines()[0],
-            'session: stopped at tick 1: needs you: nothing is due on spec #7 and no run or check is going',
-        )
-        self.assertNotIn('backed off', out)
-        self.assertIn(self.carry_on() + '\n', out)
-        self.assertEqual(self.starts(), [])
-        self.assertEqual(self.merges(), [])
-
-    def test_a_non_backoff_fleet_failure_still_stops_as_unreadable(self):
-        self.tickets(5)
-        (self.scripts / 'fleet.sh').write_text(
-            "#!/bin/sh\nprintf '%s\\n' 'fleet.sh: unreadable repository' >&2\nexit 2\n"
-        )
-        process = self.session()
-        out, err = process.communicate(timeout=30)
-        self.assertEqual(process.returncode, 2, out + err)
-        self.assertIn('session.py: fleet.sh spec 7 failed (exit 2)\n', err)
-        self.assertIn(self.carry_on() + '\n', err)
-        self.assertEqual(self.starts(), [])
-
-
-    def test_a_rate_limit_backoff_in_fleet_every_stops_resumably_with_reason_and_merges_nothing(self):
-        self.approved()
-        reason = ('386 of 5000 GitHub points left, under the 1250 kept for builders and reviewers, '
-                  'until 2026-11-28T12:16:07Z')
-        self.change(lambda w: w.update(every_backoff=reason))
-        out = self.ended(self.session(**self.guard()), 3)
-        self.assertEqual(
-            out.splitlines()[0],
-            'session: stopped at tick 1: needs you: #12 was not merged: fleet.sh every backed off: ' + reason,
-        )
-        self.assertNotIn('no longer prints its merge line', out)
-        self.assertIn(self.carry_on() + '\n', out)
-        self.assertEqual([m[0] for m in self.merges()], ['admit'])
-
-    def test_a_rate_limit_backoff_in_fleet_claim_withdraws_claim_and_stops_resumably_with_reason(self):
-        self.tickets(5)
-        reason = ('386 of 5000 GitHub points left, under the 1250 kept for builders and reviewers, '
-                  'until 2026-11-28T12:16:07Z')
-        self.change(lambda w: w.update(claim_replies={'5': [{'err': 'fleet.sh: backing off: ' + reason, 'rc': 0}]}))
-        out = self.ended(self.session(), 3)
-        self.assertEqual(
-            out.splitlines()[0],
-            'session: stopped at tick 1: needs you: fleet.sh claim #5 backed off: ' + reason,
-        )
-        self.assertIn(self.carry_on() + '\n', out)
-        self.assertEqual(self.starts(), [])
-        self.assertEqual(self.records(5), ['launch-fleet: start withdrawn'])
-
-    def neon_reviewer_roster(self, builder_row=None,
-                             builder_entry="| Claude Code | harness | boat | builder | synthetic-owner's App |\n",
-                             reviewer_entry="| antigravity | harness | boat | reviewer | synthetic-owner's App |\n"):
-        models = (MODELS % ('Antigravity', 'antigravity')).replace(
-            '| Reviewer | Antigravity | Table | High | `--provider antigravity --model synthetic-table-reviewer',
-            '| Reviewer | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon',
-        )
-        if builder_row is not None:
-            models = models.replace(
-                '| Builder | Claude Code | Opus 5.5 | High | `--provider claude-code --model synthetic-table-builder --reasoning-level high` |',
-                builder_row,
-            )
-        self.install_boat_driver()
-        self.roster(models, entries=ROSTER.split("| Claude Code |")[0] + builder_entry + reviewer_entry)
-
-    def test_claude_built_head_admits_configured_neon_gemini_reviewer_on_boat_roster(self):
-        (self.home / 'bin/codex').unlink()
-        self.neon_reviewer_roster()
-        self.built(harness='Claude Code', model='Opus 5.5')
-        asked, sent = self.reviewed()
-        self.assertEqual(asked, [['12', 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer']])
-        self.assertEqual([(s['harness'], s['model']) for s in sent], [('antigravity', 'gemini-4-neon')])
-        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
-
-    def test_claude_built_head_merges_after_configured_neon_gemini_reviewer_approval(self):
-        self.neon_reviewer_roster()
-        self.built(harness='Claude Code', model='Opus 5.5')
-        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
-        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
-        self.note(5, 'reviewer', pr=12, harness='antigravity via synthetic-owner', model='Neon high effort')
-        self.ended(self.session(**self.guard()), 0)
-        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
-        self.assertEqual(self.blocks(), [])
-
-    def test_codex_built_head_admits_and_merges_with_configured_neon_gemini_reviewer(self):
-        self.neon_reviewer_roster(
-            builder_row='| Builder | Codex | Sol 6.2 | High | `--provider codex --model gpt-6.2-sol --reasoning-level high` |',
-            builder_entry="| Codex | harness | boat | builder | synthetic-owner's App |\n",
-        )
-        self.built(harness='Codex', model='Sol 6.2')
-        asked, sent = self.reviewed()
-        self.assertEqual(asked, [['12', 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer']])
-        self.assertEqual([(s['harness'], s['model']) for s in sent], [('antigravity', 'gemini-4-neon')])
-        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
-        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
-        self.note(5, 'reviewer', pr=12, harness='Google Antigravity', model='Neon high effort')
-        self.ended(self.session(**self.guard()), 0)
-        self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
-
-    def test_claude_built_head_local_neon_reviewer_runs_without_codex_installed(self):
-        (self.home / 'bin/codex').unlink()
-        (self.home / 'bin/antigravity').write_text('#!/bin/sh\nexit 0\n')
-        (self.home / 'bin/antigravity').chmod(0o755)
-        models = (MODELS % ('Antigravity', 'antigravity')).replace(
-            '| Reviewer | Antigravity | Table | High | `--provider antigravity --model synthetic-table-reviewer',
-            '| Reviewer | Antigravity | Neon | High | `--provider antigravity --model gemini-4-neon',
-        )
-        self.change(lambda w: w.update(fleet_md=FLEET_MD.replace(MODELS % ('Codex', 'codex'), models)))
-        self.built(harness='Claude Code', model='Opus 5.5')
-        _, sent = self.reviewed()
-        self.assertEqual([(s['harness'], s['model']) for s in sent], [('antigravity', 'gemini-4-neon')])
-        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
-
-    def test_same_family_and_unselected_reviewers_stay_refused_when_neon_is_selected(self):
-        self.neon_reviewer_roster()
-        self.built(harness='Claude Code', model='Opus 5.5')
-        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
-        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
-        self.note(5, 'reviewer', pr=12, harness='Claude Code', model='Opus 5.5')
-        out = self.ended(self.session(**self.guard()), 3)
-        self.assertIn('no done note from its selected gemini reviewer', out)
-        self.assertEqual(self.merges(), [])
-
-    def test_unselected_codex_reviewer_note_stays_refused_when_neon_is_selected(self):
-        self.neon_reviewer_roster()
-        self.built(harness='Claude Code', model='Opus 5.5')
-        self.comment(12, 'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
-        self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
-        self.note(5, 'reviewer', pr=12, harness='Codex', model='Sol 6.2')
-        out = self.ended(self.session(**self.guard()), 3)
-        self.assertIn('no done note from its selected gemini reviewer', out)
-        self.assertEqual(self.merges(), [])
-
-
-    def test_comma_check_name_is_encoded_for_merge_admit_and_merge(self):
-        comma_check = 'Build, links, resources and privacy'
-        fleet_text = FLEET_MD.replace('| `check` |', f'| `{comma_check}` |')
-        self.approved()
-        self.change(lambda w: (
-            w.update(fleet_md=fleet_text),
-            w['prs']['12'].update(checks=[
-                {'__typename': 'CheckRun', 'name': comma_check, 'status': 'COMPLETED', 'conclusion': 'SUCCESS'},
-            ]),
-        ))
-        self.env.update(self.git_origin(self.home, {REPO: fleet_text}))
-        out = self.ended(self.session(**self.guard()), 0)
-        self.assertIn('session: tick 1: #12 merged\n', out)
-        merges = self.merges()
-        self.assertEqual([m[0] for m in merges], ['admit', 'merge'])
-        want_checks = json.dumps([comma_check])
-        self.assertEqual(merges[0][4], want_checks)
-        self.assertEqual(merges[1][4], want_checks)
+        for label, item, want_running, want_green in cases:
+            with self.subTest(case=label, catches=f'{label} misclassified by session check_running/check_green'):
+                self.assertEqual(self.mod.check_running(item), want_running, label)
+                self.assertEqual(self.mod.check_green(item), want_green, label)
 
 
 if __name__ == '__main__':

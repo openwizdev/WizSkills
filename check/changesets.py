@@ -18,7 +18,7 @@ BUNDLE = 'wizskills'
 BUMPS = ('patch', 'minor', 'major')
 NAME = r'[a-z0-9]+(?:-[a-z0-9]+)*'
 RELEASE_LINE = re.compile(rf'(?:"({NAME})"|\'({NAME})\'|({NAME})): (\S+)')
-VERSION_LINE = re.compile(r'version: *["\']?([^"\'\s]+)["\']? *')
+VERSION_LINE = re.compile(r"""( *)version: +(["']?)([^"'\s]+)\2 *""")
 PLAIN = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)')
 SHAPE = 'opens with `---`, one `"<skill>": patch|minor|major` line each, then `---` and a summary'
 CHANGESETS = 'node_modules/@changesets/cli/bin.js'
@@ -88,9 +88,9 @@ def note_kind(rel):
 
 def without_version(text):
     lines = text.split('\n')
-    if lines[:1] == ['---'] and '---' in lines[1:]:
-        end = lines.index('---', 1)
-        lines = [lines[0], *(l for l in lines[1:end] if not l.startswith('version:')), *lines[end:]]
+    field = version_field(lines)
+    if field:
+        del lines[field[0]]
     return '\n'.join(lines)
 
 
@@ -204,13 +204,33 @@ def check(base):
     return 0
 
 
-def skill_version(path):
-    lines = path.read_text(encoding='utf-8').split('\n')
+def version_field(lines):
     end = lines.index('---', 1) if lines[:1] == ['---'] and '---' in lines[1:] else 0
-    found = [VERSION_LINE.fullmatch(l) for l in lines[1:end] if l.startswith('version:')]
-    if len(found) != 1 or not found[0]:
+    found = []
+    metadata = False
+    for i in range(1, end):
+        line = lines[i]
+        if not line.startswith(' '):
+            metadata = line == 'metadata:'
+        if line.lstrip().startswith('version:'):
+            match = VERSION_LINE.fullmatch(line)
+            if not match or (match[1] and not (metadata and match[1] == '  ')):
+                return None
+            found.append((i, match))
+    return found[0] if len(found) == 1 else None
+
+
+def version_source(path):
+    lines = path.read_text(encoding='utf-8').split('\n')
+    field = version_field(lines)
+    if not field:
         raise Unusable(f'{path.relative_to(ROOT).as_posix()} has no valid `version:`: run check/run.py')
-    return found[0].group(1)
+    return lines, *field
+
+
+def skill_version(path):
+    _, _, match = version_source(path)
+    return match[3]
 
 
 def stamped_brief(version):
@@ -290,10 +310,10 @@ def market_body(previous, version):
 
 
 def rewritten_skill(path, version):
-    lines = path.read_text(encoding='utf-8').split('\n')
-    end = lines.index('---', 1)
-    return '\n'.join(f'version: {version}' if 0 < i < end and line.startswith('version:') else line
-                     for i, line in enumerate(lines))
+    lines, index, match = version_source(path)
+    start, end = match.span(3)
+    lines[index] = lines[index][:start] + version + lines[index][end:]
+    return '\n'.join(lines)
 
 
 @contextmanager

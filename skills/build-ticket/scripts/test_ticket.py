@@ -3,6 +3,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -137,7 +138,10 @@ class Case(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def commit(self, message='change', **extra):
+    def commit(self, message='change', trailer='Built-by: claude-opus-5-5', **extra):
+        if trailer and not re.search(r'^(?:Built-by|Fixed-by):', message, re.I | re.M):
+            sep = '\n' if '\n\n' in message else '\n\n'
+            message = f'{message}{sep}{trailer}'
         self.git('add', '-A')
         self.git('commit', '-q', '-m', message, **extra)
 
@@ -387,6 +391,134 @@ class Scope(Case):
         code, _, err = self.run_ticket('scope', REPO, '41', '--base', 'origin/missing')
         self.assertEqual(code, 2)
         self.assertIn('cannot read', err)
+
+    def base_fleet(self, text):
+        self.write('docs/agents/fleet.md', text)
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'base fleet')
+        self.git('push', '-q', 'origin', 'HEAD:main')
+        self.git('fetch', '-q', 'origin')
+
+    def grant(self, *lines):
+        return [('example[bot]', START)] + list(lines)
+
+    def comment_reads(self):
+        return [c[-1] for c in self.load()['calls'] if c[:1] == ['api'] and c[-1].endswith('/comments')]
+
+    def test_scope_counts_a_record_author_f4_grant_on_the_ticket_only(self):
+        self.write('notes/granted.md', 'x\n')
+        self.commit()
+        grant = '**F4 supporting edit granted:** `notes/granted.md`'
+        self.comments(41, *self.grant(('owner-1', grant)))
+        code, out, err = self.run_ticket('scope', REPO, '41')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+        self.assertIn('supporting: notes/granted.md (F4 grant)', out.splitlines())
+        self.assertEqual(self.comment_reads(), [f'repos/{REPO}/issues/41/comments'])
+        for name, body in (('this repository named', f'{grant} in `{REPO}`'),
+                           ('a backticked note after the path', f'{grant} (only the `scope` reader)')):
+            with self.subTest(name):
+                self.comments(41, *self.grant(('owner-1', body)))
+                code, out, err = self.run_ticket('scope', REPO, '41')
+                self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+        refused = {
+            'a pull request comment': (self.grant(), {'7': [('owner-1', grant)]}),
+            'another issue': (self.grant(), {'42': [('owner-1', grant)]}),
+            'an author outside Record authors': (self.grant(('stranger', grant)), {}),
+            'another repository': (self.grant(('owner-1', f'{grant} in `example/elsewhere`')), {}),
+            'another repository unquoted': (self.grant(('owner-1', f'{grant} in example/elsewhere')), {}),
+            'the marker quoted inside a line': (self.grant(('owner-1', f'Body: {grant}')), {}),
+            'a second path on the line': (self.grant(('owner-1', '**F4 supporting edit granted:** '
+                                                       '`src/other.py` and `notes/granted.md`')), {}),
+            'a comment the owned-paths check drops for naming another repository': (self.grant(
+                ('owner-1', '**F4 supporting edit granted:** `src/other.py` (the parsing stays in `lib/core`)\n'
+                 + grant)), {}),
+            'a deleted author': (self.grant((None, grant)), {}),
+        }
+        for name, (ticket_comments, elsewhere) in refused.items():
+            with self.subTest(name):
+                self.comments(41, *ticket_comments)
+                for number, items in elsewhere.items():
+                    self.comments(int(number), *items)
+                code, out, err = self.run_ticket('scope', REPO, '41')
+                self.assertEqual(code, 1, out + err)
+                self.assertIn('OUT: notes/granted.md', out.splitlines())
+                self.assertEqual(last(out), 'scope: 1 path(s) outside the owned paths: ask first')
+                self.assertTrue(all(p.endswith('/issues/41/comments') for p in self.comment_reads()))
+                for number in elsewhere:
+                    self.comments(int(number))
+
+    def test_scope_counts_fleet_md_supporting_edits_at_the_base_only(self):
+        self.base_fleet(FLEET + '\n## Supporting edits\n\n'
+                        '1. **Its changelog line** as `changes/<ticket>.md`.\n'
+                        '2. **Its own changeset** under `.changeset/`, naming only its skills.\n'
+                        '- `docs/bullet.md` is not a numbered item.\n')
+        value = issue()
+        value['milestone'] = {'title': '0.2.0'}
+        self.set_issue(41, value)
+        self.write('changes/41.md', 'x\n')
+        self.write('.changeset/41-scope.md', 'x\n')
+        self.commit()
+        code, out, err = self.run_ticket('scope', REPO, '41')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+        self.assertIn('supporting: changes/41.md (fleet.md)', out.splitlines())
+        self.assertIn('supporting: .changeset/41-scope.md (fleet.md)', out.splitlines())
+        self.assertEqual(self.comment_reads(), [])
+        self.write('.changeset/410-other.md', 'x\n')
+        self.write('.changeset/42-other.md', 'x\n')
+        self.write('.changeset/sub/41-deep.md', 'x\n')
+        self.write('docs/bullet.md', 'x\n')
+        self.write('docs/head-only.md', 'x\n')
+        self.write('docs/agents/fleet.md', FLEET + '\n## Supporting edits\n\n'
+                   '1. **Anything** in `docs/head-only.md`, `.changeset/` and `docs/bullet.md`.\n')
+        self.commit()
+        code, out, err = self.run_ticket('scope', REPO, '41')
+        self.assertEqual(code, 1, out + err)
+        for path in ('.changeset/410-other.md', '.changeset/42-other.md', '.changeset/sub/41-deep.md',
+                     'docs/bullet.md', 'docs/head-only.md', 'docs/agents/fleet.md'):
+            self.assertIn(f'OUT: {path}', out.splitlines())
+        self.assertIn('supporting: changes/41.md (fleet.md)', out.splitlines())
+        self.assertEqual(last(out), 'scope: 6 path(s) outside the owned paths: ask first')
+
+    def test_scope_grants_fail_closed_on_untrusted_or_unreadable_sources(self):
+        self.write('notes/granted.md', 'x\n')
+        self.commit()
+        self.comments(41, *self.grant(('owner-1', '**F4 supporting edit granted:** `notes/granted.md`')))
+        with self.subTest('a failed comment read stops the scope'):
+            self.update(rest_rate_limit=True)
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 3, out + err)
+            self.assertNotIn('scope: ok', out.splitlines())
+            self.assertNotIn('supporting: notes/granted.md (F4 grant)', out.splitlines())
+            self.update(rest_rate_limit=False)
+        with self.subTest('a malformed Record authors row trusts no grant'):
+            self.base_fleet('# Fleet\n\n## GitHub identity\n\n| Record authors | owner-1 |\n')
+            self.write('notes/granted.md', 'y\n')
+            self.commit()
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('OUT: notes/granted.md', out.splitlines())
+            self.assertIn('scope: note: malformed Record authors row: no F4 grant is trusted', out.splitlines())
+        with self.subTest('two Record authors rows trust no grant'):
+            self.base_fleet(FLEET + '| Record authors | `stranger` |\n')
+            self.write('notes/granted.md', 'w\n')
+            self.commit()
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('OUT: notes/granted.md', out.splitlines())
+            self.assertIn('scope: note: no single Record authors row in the GitHub identity table: '
+                          'no F4 grant is trusted', out.splitlines())
+        with self.subTest('no fleet.md at the base trusts no grant'):
+            self.git('rm', '-q', 'docs/agents/fleet.md')
+            self.git('commit', '-q', '-m', 'drop fleet')
+            self.git('push', '-q', 'origin', 'HEAD:main')
+            self.git('fetch', '-q', 'origin')
+            self.write('notes/granted.md', 'z\n')
+            self.commit()
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('OUT: notes/granted.md', out.splitlines())
+            self.assertIn('scope: note: no docs/agents/fleet.md at origin/main: no F4 grant is trusted',
+                          out.splitlines())
 
 
 SIZED = BODY.replace('Ticket X1 of spec #40.', 'Ticket X1 of spec #40. Size: S.')
@@ -1041,6 +1173,66 @@ class Identity(Case):
         self.assertEqual(self.remote_work('work-synth-thread').split()[0], self.git('rev-parse', 'HEAD').strip())
         self.assertTrue(ok_receipt.exists())
 
+    def test_push_refuses_non_merge_commit_without_family_trailer(self):
+        self.git('checkout', '-q', '-b', 'work-no-trailer', 'main')
+        self.write('src/export/run.py', 'x = 40\n')
+        self.commit('#9999: red: trailerless commit', trailer=None)
+        sha = self.git('rev-parse', 'HEAD').strip()
+        receipt = self.dir / 'r-no-trailer.txt'
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} is missing a Built-by: or '
+                                                'Fixed-by: model-family trailer; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-no-trailer'), receipt.exists()), ('', False))
+
+        self.write('src/export/run.py', 'x = 41\n')
+        self.commit('#9999: green: follow-up with trailer', trailer='Built-by: gemini-4-neon')
+        code, out, err = self.run_ticket('push', str(receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {sha[:12]} is missing a Built-by: or '
+                                                'Fixed-by: model-family trailer; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-no-trailer'), receipt.exists()), ('', False))
+
+        self.git('checkout', '-q', '-b', 'work-unknown-family', 'main')
+        self.write('src/export/run.py', 'x = 42\n')
+        self.commit('#9999: green: unknown model', trailer='Built-by: unknown-bot')
+        usha = self.git('rev-parse', 'HEAD').strip()
+        ureceipt = self.dir / 'r-unknown-family.txt'
+        code, out, err = self.run_ticket('push', str(ureceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {usha[:12]} Built-by:/Fixed-by: trailer '
+                                                'names no recognized model family; nothing pushed'), err)
+        self.assertEqual((self.remote_work('work-unknown-family'), ureceipt.exists()), ('', False))
+
+        self.git('checkout', '-q', '-b', 'work-body-only-trailer', 'main')
+        self.write('src/export/run.py', 'x = 43\n')
+        self.commit('#9999: Built-by: claude-opus-5-5 in body only\n\nBody paragraph without trailer block.',
+                    trailer=None)
+        bsha = self.git('rev-parse', 'HEAD').strip()
+        breceipt = self.dir / 'r-body-only.txt'
+        code, out, err = self.run_ticket('push', str(breceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual((code, last(out)), (1, f'push refused: commit {bsha[:12]} is missing a Built-by: or '
+                                                'Fixed-by: model-family trailer; nothing pushed'), err)
+
+        for idx, trailer in enumerate(('Built-by: gemini-4-neon', 'Fixed-by: OpenAI Codex sol-medium'), 1):
+            with self.subTest(trailer=trailer):
+                branch = f'work-ok-trailer-{idx}'
+                self.git('checkout', '-q', '-b', branch, 'main')
+                self.write('src/export/run.py', f'x = {50 + idx}\n')
+                self.commit(f'#9999: green: ok {idx}', trailer=trailer)
+                ok_receipt = self.dir / f'r-ok-trailer-{idx}.txt'
+                code, out, err = self.run_ticket('push', str(ok_receipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(self.remote_work(branch).split()[0], self.git('rev-parse', 'HEAD').strip())
+
+        self.git('checkout', '-q', 'main')
+        self.write('src/other.py', 'y = 44\n')
+        self.commit('upstream without trailer', trailer=None)
+        self.git('push', '-q', 'origin', 'main')
+        self.git('checkout', '-q', '-b', 'work-merge-no-trailer', 'work-ok-trailer-1')
+        self.git('merge', '-q', '--no-edit', 'main')
+        mreceipt = self.dir / 'r-merge-no-trailer.txt'
+        code, out, err = self.run_ticket('push', str(mreceipt), '--', 'git', 'push', '-q', 'origin', 'HEAD')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.remote_work('work-merge-no-trailer').split()[0], self.git('rev-parse', 'HEAD').strip())
+
 
 class Seed(Case):
     source = 'example/public-history'
@@ -1351,6 +1543,97 @@ class PaginatedLinks(Case):
         code, out, err = self.run_ticket('read', REPO, '41')
         self.assertEqual((code, out), (2, ''))
         self.assertIn('incomplete blocker data in blocking', err)
+
+
+class ChangelogMilestone(Case):
+    def test_read_reports_semver_non_semver_and_missing_milestone(self):
+        for ms, expected in (
+            ({'title': '0.2.0'}, 'milestone: 0.2.0'),
+            ({'title': '0.2.x'}, 'milestone: 0.2.x (not a version milestone)'),
+            (None, 'milestone: none'),
+        ):
+            with self.subTest(ms=ms):
+                value = issue()
+                value['milestone'] = ms
+                self.set_issue(41, value)
+                code, out, err = self.run_ticket('read', REPO, '41')
+                self.assertEqual(code, 0, err)
+                self.assertIn(expected, out.splitlines())
+
+        self.update(
+            graphql_rate_limit=True,
+            rest_issues={'41': {
+                'number': 41, 'title': 'Export refuses an existing destination', 'state': 'open',
+                'labels': [{'name': 'ready-for-agent'}], 'body': BODY, 'milestone': {'title': '0.2.x'},
+            }},
+            rest_blocked_by={'41': []},
+            rest_blocking={'41': [{'number': 44, 'state': 'open'}]},
+            rest_parent={'41': {'number': 40}},
+        )
+        code, out, err = self.run_ticket('read', REPO, '41')
+        self.assertEqual(code, 0, err)
+        self.assertIn('milestone: 0.2.x (not a version milestone)', out.splitlines())
+
+    def test_scope_refuses_changelog_line_without_version_milestone_and_allows_semver_or_removal(self):
+        self.write('src/export/run.py', 'x = 2\n')
+        self.write('changes/41.md', 'kind: fixed\n\nSynthetic fix.\n')
+        self.commit()
+
+        for ms, label in ((None, 'none'), ({'title': '0.2.x'}, '0.2.x')):
+            with self.subTest(ms=ms):
+                value = issue()
+                value['milestone'] = ms
+                self.set_issue(41, value)
+                code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(f'ticket #41 has no version milestone (milestone: {label})', out)
+                self.assertNotIn('scope: ok', out.splitlines())
+
+        valid = issue()
+        valid['milestone'] = {'title': '0.2.0'}
+        self.set_issue(41, valid)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+
+        self.write('changes/42.md', 'kind: fixed\n\nSecond ticket fix.\n')
+        self.commit()
+        other = issue(number=42)
+        other['milestone'] = None
+        self.set_issue(42, other)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md',
+                                         '--supporting', 'changes/42.md')
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('changes/42.md: ticket #42 has no version milestone (milestone: none)', out)
+        self.assertNotIn('scope: ok', out.splitlines())
+
+        self.git('rm', '-q', 'changes/42.md')
+        self.commit()
+        other_unreadable = self.load()
+        del other_unreadable['issues']['42']
+        self.save(other_unreadable)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+
+        self.write('changes/42.md', 'kind: fixed\n\nMissing ticket.\n')
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md',
+                                         '--supporting', 'changes/42.md')
+        self.assertEqual(code, 2, out + err)
+        self.assertNotIn('scope: ok', out.splitlines())
+
+    def test_scope_allows_deleting_an_unversioned_changelog_line_from_base(self):
+        self.git('checkout', '-q', 'main')
+        self.write('changes/41.md', 'kind: fixed\n\nOld unversioned line.\n')
+        self.commit('add unversioned line on main')
+        self.git('push', '-q', 'origin', 'main')
+        self.git('fetch', '-q', 'origin')
+        self.git('checkout', '-q', '-b', 'cleanup')
+        self.git('rm', '-q', 'changes/41.md')
+        self.commit('remove unversioned line')
+        unversioned = issue()
+        unversioned['milestone'] = None
+        self.set_issue(41, unversioned)
+        code, out, err = self.run_ticket('scope', REPO, '41', '--supporting', 'changes/41.md')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
 
 
 if __name__ == '__main__':

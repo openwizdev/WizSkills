@@ -211,10 +211,16 @@ PATTERNS = (
                                r'|(?<![A-Za-z0-9])(?i:bearer)[ \t]+(?=[A-Za-z0-9._~+/-]*[0-9])[A-Za-z0-9._~+/-]{20,}')),
     ('private key', re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')),
     ('password', re.compile(
-        r'''(?i)(?<![A-Za-z0-9])(?:password|passwd|pwd)\b["'\x60]?[ \t]*[:=]'''
+        r'''(?i)(?:(?<![A-Za-z0-9])(?:password|passwd|pwd)\b["'\x60]?[ \t]*[:=]'''
         r'''(?:(?P<q>["'\x60])(?![<$%{*\s])(?:(?!(?P=q)).){8,}(?P=q)'''
         r'''|[ \t]+(?P<s>["'\x60])[ \t]*(?![<$%{*\s])(?:(?!(?P=s)).){8,}(?P=s)'''
-        r'''|[ \t]*["'\x60]?(?![<$%{*])[^\s"'\x60<>]{8,})''')),
+        r'''|[ \t]*["'\x60]?(?![<$%{*])[^\s"'\x60<>]{8,})'''
+        r'''|(?:(?<![A-Za-z0-9])(?:password|passwd|pwd)\b["'\x60][ \t]*[:=]'''
+        r'''|(?<![A-Za-z0-9"'\x60])(?:password|passwd|pwd)\b[ \t]*[:=]'''
+        r'''|(?<=["])(?:password|passwd|pwd)\b[ \t]*[:=](?=['\x60])'''
+        r'''|(?<=['])(?:password|passwd|pwd)\b[ \t]*[:=](?=["\x60])'''
+        r'''|(?<=[\x60])(?:password|passwd|pwd)\b[ \t]*[:=](?=["']))'''
+        r'''(?P<l>["'\x60])[ \t]+(?![<$%{*\s])(?:(?!(?P=l)).){8,}(?P=l))''')),
     ('quoted decision words', re.compile(r'(?<!\*)\*\*(?=\S)(?:(?!\*\*).)+?:\*\*[ \t]*\\?["“”]')),
     ('Cursor agent session URL', re.compile(
         r'(?<![A-Za-z0-9.-])(?:https?://)?(?:www\.)?cursor\.com/(?:agents/bc-|background-agent\?[^\s"\'`<>)\]]*?\bbcId=bc-)'
@@ -224,7 +230,7 @@ PATTERNS = (
 HOME = re.compile(r'''/(?:Users|home)/([^/\s"'\x60>:;,()\[\]{}]+)''')
 EMAIL = re.compile(r'(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@([A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,})')
 EXAMPLE_DOMAINS = {'example.com', 'example.org', 'example.net', 'example.invalid', 'users.noreply.github.com'}
-CLOSEDWIZ_URL = re.compile(r'''https?://github\.com/jparker2006/ClosedWiz/[^\s"'\x60<>)\]]+''', re.I)
+CLOSEDWIZ_URL = re.compile(r'''https?://github\.com/jparker2006/ClosedWiz/[^\s"'\x60<>)\]|]+''', re.I)
 CLOSEDWIZ_POINTER = re.compile(
     r'https://github\.com/jparker2006/ClosedWiz/(?:issues|pull)/[1-9][0-9]*#issuecomment-[1-9][0-9]*')
 OPENWIZDEV_REPO = re.compile(r'(?<![A-Za-z0-9._-])openwizdev/([A-Za-z0-9._-]+)', re.I)
@@ -232,9 +238,14 @@ PUBLIC_OPENWIZDEV_REPOS = {
     '.github', 'driver-template', 'lakers', 'marketplace', 'openwiz',
     'todo-demo', 'wizloops', 'wizmarket', 'wizplugins', 'wizsite', 'wizskills',
 }
-GRILL_PATH = re.compile(r'''(?<![A-Za-z0-9._-])docs/grills/[^\s"'\x60<>()\[\]{}]*''')
-PRIVATE_PATH = re.compile(r'''(?<![A-Za-z0-9._-])private/[^\s"'\x60<>()\[\]{}]*''')
-URL_SPAN = re.compile(r'''https?://[^\s"'\x60<>)\]]+''', re.I)
+BARE_WIZ_NAME = re.compile(r'(?<![A-Za-z0-9._/-])(Wiz[A-Z][A-Za-z0-9_-]*)(?![A-Za-z0-9_-])(#[0-9]+)?')
+PUBLIC_WIZ_NAMES = PUBLIC_OPENWIZDEV_REPOS | {
+    'wizbar', 'wizpro', 'wizchat', 'wizmemory', 'wizhome', 'wizdev', 'wizfleet',
+    'wizskillsintegrity', 'wizskillsroute',
+}
+GRILL_PATH = re.compile(r'''(?<![A-Za-z0-9._-])docs/grills/[^\s"'\x60<>()\[\]{}|]*''')
+PRIVATE_PATH = re.compile(r'''(?<![A-Za-z0-9._-])private/[^\s"'\x60<>()\[\]{}|]*''')
+URL_SPAN = re.compile(r'''https?://[^\s"'\x60<>)\]|]+''', re.I)
 MACOS_PRIVATE_SYSTEM = {'tmp', 'var', 'etc'}
 PROSE_PUNCTUATION = '.,;:!?'
 
@@ -248,11 +259,16 @@ def is_allowed_openwizdev_repo(raw):
     return name in {'example', 'synthetic'} or name.startswith(('example-', 'synthetic-', 'driver-'))
 
 
+def is_allowed_bare_wiz_name(name, shorthand):
+    lower = name.lower()
+    return lower in (PUBLIC_OPENWIZDEV_REPOS if shorthand else PUBLIC_WIZ_NAMES)
+
+
 def is_macos_system_private(line, match, path):
     start = match.start()
     if start < 1 or line[start - 1] != '/':
         return False
-    if start >= 2 and line[start - 2] not in ' \t"\'`(<[=:,;':
+    if start >= 2 and line[start - 2] not in ' \t"\'`(<[=:,;|':
         return False
     first = path[len('private/'):].split('/', 1)[0]
     return first in MACOS_PRIVATE_SYSTEM
@@ -270,13 +286,15 @@ def private_kinds(line):
         yield 'email address'
     if any(not CLOSEDWIZ_POINTER.fullmatch(url.rstrip(PROSE_PUNCTUATION)) for url in CLOSEDWIZ_URL.findall(line)):
         yield 'non-pointer ClosedWiz URL'
-    if any(not is_allowed_openwizdev_repo(repo) for repo in OPENWIZDEV_REPO.findall(line)):
+    non_url = URL_SPAN.sub(' ', line)
+    if (any(not is_allowed_openwizdev_repo(repo) for repo in OPENWIZDEV_REPO.findall(line))
+            or any(not is_allowed_bare_wiz_name(name, shorthand)
+                   for name, shorthand in BARE_WIZ_NAME.findall(non_url))):
         yield 'unlisted openwizdev repository'
     grill_paths = (path.rstrip(PROSE_PUNCTUATION) for path in GRILL_PATH.findall(line))
     if any(path != 'docs/grills/' and path.partition('#')[0] != 'docs/grills/README.md'
            for path in grill_paths):
         yield 'private grill path'
-    non_url = URL_SPAN.sub(' ', line)
     if any(path != 'private/' and not is_macos_system_private(non_url, match, path)
            for match in PRIVATE_PATH.finditer(non_url)
            for path in (match.group(0).rstrip(PROSE_PUNCTUATION),)):

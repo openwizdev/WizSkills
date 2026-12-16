@@ -27,6 +27,7 @@ OPEN = ("still open after the ", "disputed, kept: ")
 USER = re.compile(r"User path: \S.*")
 CLASS = re.compile(r"Class: (.*)")
 CLASS_WORD = re.compile(r"input|error-path|guard|output|state|files|process|credential|other: [a-z]+(?:-[a-z]+)*")
+GUARD_LINE = re.compile(r"^[ \t]*Class:[ \t]*guard[ \t]*$", re.M | re.I)
 RISK = re.compile(r"Risk: (?:security|privacy|data loss): \S.*")
 POLISH = re.compile(r"Polish issue: #[1-9][0-9]*\.?$")
 PRE = re.compile(r"Pre-existing issue: #[1-9][0-9]*\.?$")
@@ -48,6 +49,8 @@ DECISION = re.compile(rf"\*\*Orchestrator decision:\*\* (fix once more|log and m
 ADDITIONAL = re.compile(r"\*\*Additional\b[^*\n]*? check: `([^`]+)`")
 CLOSES = re.compile(r"(?im)^\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+((?:[\w.-]+/[\w.-]+)?#[1-9][0-9]*)\b")
 TICKET = re.compile(r"[A-Za-z0-9](?:-?[A-Za-z0-9])*/[A-Za-z0-9._-]+#[1-9][0-9]*")
+PART_OF = re.compile(rf"^[ \t]*Part of[ \t]+({TICKET.pattern})[ \t]*$")
+EXPLICIT_REF = re.compile(rf"^[ \t]*(?:Refs|Part of)[ \t]+({TICKET.pattern})[ \t]*$")
 LOGIN = r"`[A-Za-z0-9](?:-?[A-Za-z0-9])*(?:\[bot\])?`"
 AUTHORS_CELL = re.compile(rf"\s*{LOGIN}(?:\s*,\s*{LOGIN})*\s*")
 FACT_FIELD = re.compile(r"(?:[-*+] +)?(\*\*[A-Za-z][A-Za-z /-]*:\*\*|[A-Za-z][A-Za-z /-]*:)[ \t]*(.*)")
@@ -57,6 +60,12 @@ SECTION_END = re.compile(r" {0,3}#{1,2}(?:[ \t]|$)")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 PROBE = re.compile(r"`[^`]+`.*\bprinted\b[^A-Za-z0-9`]*[A-Za-z0-9`]|\bn/a:[^A-Za-z0-9]*[A-Za-z0-9]")
 PRIVATE = re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bthr_[A-Za-z0-9]{4,}|(?i:\bbearer\s+[A-Za-z0-9._-]{8,})")
+FAMILY_TRAILER = re.compile(r"^(?:Built-by|Fixed-by):[ \t]+(\S.*)$", re.I)
+MODEL_FAMILY = re.compile(
+    r"\b(?:claude|anthropic|opus|sonnet|fable|haiku|codex|openai|gpt|sol"
+    r"|gemini|google|neon|antigravity|grok|xai|deepseek|qwen|kimi|glm|llama|mistral)\b",
+    re.I,
+)
 
 
 class Refusal(Exception):
@@ -267,6 +276,8 @@ def check(text, description, mode, head, earlier, decision=None, changed=None, c
             problems.append(f"{i}: keeps its Risk: line")
         if f["logged"] and (f["risk"] or not blocking):
             problems.append(f"{i}: a Risk: blocker is never logged" if f["risk"] else f"{i}: only a blocker is logged")
+        elif f["logged"] and "guard" in f["classes"]:
+            problems.append(f"{i}: a Class: guard blocker is never logged; it goes to the fresh round like a Risk: blocker")
         elif blocking and not f["new"] and (f["logged"] or (f["status"] or "").startswith(OPEN)) \
                 and not (f["user"] or f["risk"]):
             problems.append(f"{i}: an open or logged blocker restates its User path: or Risk: line")
@@ -278,7 +289,7 @@ def check(text, description, mode, head, earlier, decision=None, changed=None, c
     if counts is not None:
         counts.update(late=len(late), held=held)
     opened = open_blockers(r)
-    risky = {f["id"] for f in r["findings"] if f["risk"]}
+    risky = {f["id"] for f in r["findings"] if f["risk"] or "guard" in f["classes"]}
     if mode != "full":
         problems += [f"{i}: only a Risk: blocker goes to the fresh round; log a User path: blocker"
                      for i in opened if i not in risky]
@@ -325,6 +336,10 @@ def same(comment, text):
     return (comment.get("body") or "").replace("\r\n", "\n").strip() == text.strip()
 
 
+def unfenced_matches(pattern, text):
+    return [m[1] for _, line in unfenced(text) if (m := pattern.fullmatch(line))]
+
+
 def pull_snapshot(repo, number, assigned, ticket):
     if ticket is not None and not TICKET.fullmatch(ticket):
         raise Refusal(f"--ticket must be OWNER/NAME#N, not {ticket!r}")
@@ -336,12 +351,16 @@ def pull_snapshot(repo, number, assigned, ticket):
         raise Stop("stop: draft")
     body = (pr.get("body") or "").replace("\r\n", "\n")
     if ticket is not None:
-        if not re.search(rf"(?m)^[ \t]*Refs[ \t]+{re.escape(ticket)}[ \t]*$", body):
+        if ticket not in unfenced_matches(EXPLICIT_REF, body):
             raise Stop(f"stop: no Refs {ticket} line names the assigned ticket")
-    elif not (closes := CLOSES.search(body)):
-        raise Stop("stop: no Closes line names a ticket")
-    else:
+    elif closes := CLOSES.search(body):
         ticket = closes[1] if not closes[1].startswith("#") else repo + closes[1]
+    elif parts := list(dict.fromkeys(unfenced_matches(PART_OF, body))):
+        if len(parts) > 1:
+            raise Stop(f"stop: multiple Part of lines name different tickets ({', '.join(parts)})")
+        ticket = parts[0]
+    else:
+        raise Stop("stop: no Closes line names a ticket")
     if head != assigned:
         raise Stop(f"stop: the head is {head}, not the assigned {assigned}")
     return pr, ticket
@@ -571,6 +590,29 @@ def self_check_misses(description):
             "nor n/a: <why>" for n, x in lines if not PROBE.search(x)]
 
 
+def family_trailer_misses(base):
+    raw = git("--no-replace-objects", "log", "--reverse", "-z",
+              "--format=%H%x1f%P%x1f%B", f"{base}..HEAD")
+    misses = []
+    for record in raw.split("\0"):
+        if not record:
+            continue
+        fields = record.split("\x1f", 2)
+        if len(fields) != 3:
+            raise Refusal(f"cannot read {base}..HEAD with git")
+        sha, parents, message = fields
+        if len(parents.split()) >= 2:
+            continue
+        paragraphs = [part for part in re.split(r"\r?\n[ \t]*\r?\n", message.strip()) if part.strip()]
+        trailer_lines = paragraphs[-1].splitlines() if len(paragraphs) >= 2 else []
+        values = [m[1].strip() for line in trailer_lines for m in (FAMILY_TRAILER.fullmatch(line.strip()),) if m]
+        if not values:
+            misses.append(f"commit {sha[:12]} is missing a Built-by: or Fixed-by: model-family trailer")
+        elif not any(MODEL_FAMILY.search(v) for v in values):
+            misses.append(f"commit {sha[:12]} Built-by:/Fixed-by: trailer names no recognized model family")
+    return misses
+
+
 def self_check(path, base):
     try:
         description = Path(path).read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -579,8 +621,13 @@ def self_check(path, base):
     head = git("rev-parse", "--verify", "HEAD^{commit}").strip()
     diff = git("-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", f"{base}...HEAD")
     misses, rulings = [], rulings_lines(description)
-    if not CLOSES.search(description):
+    has_closes = bool(CLOSES.search(description))
+    explicit = list(dict.fromkeys(unfenced_matches(EXPLICIT_REF, description)))
+    parts = list(dict.fromkeys(unfenced_matches(PART_OF, description)))
+    if not has_closes and not explicit:
         misses.append("no Closes line names the ticket; the review cannot start")
+    elif not has_closes and len(parts) > 1:
+        misses.append(f"multiple Part of lines name different tickets ({', '.join(parts)})")
     if rulings is None or not (description_rulings(description) or {"none", "`none`"} & set(rulings)):
         misses.append("no ## Rulings section with numbered rulings or exactly none")
     facts = facts_fields(description)
@@ -601,6 +648,7 @@ def self_check(path, base):
         elif not header and line.startswith("+") and PRIVATE.search(line) and name not in leaks:
             leaks.append(name)
     misses += [f"private material (a token or thread id) in {x}" for x in leaks]
+    misses += family_trailer_misses(base)
     lines = [f"miss: {m}" for m in misses]
     return lines + [f"self-check: {len(misses)} miss{'es' if len(misses) != 1 else ''}" if misses else "self-check: ok"]
 
@@ -684,6 +732,14 @@ def follow_up_repo_info(repo, pr_repo):
 
 
 def follow_up(a):
+    finding = Path(a.finding).read_text(encoding="utf-8").strip()
+    if a.class_word is not None and not a.logged:
+        raise Refusal("--class is only for a --logged blocker")
+    if a.class_word is not None and not CLASS_WORD.fullmatch(a.class_word):
+        raise Refusal(f"--class {a.class_word!r} is not a word from references/verdict.md")
+    if a.logged and (a.class_word == "guard" or GUARD_LINE.search(finding)):
+        raise Refusal("a Class: guard blocker is never logged; "
+                      "it stays open for a fresh, stronger builder like a Risk: blocker")
     repo = a.repo
     pr_repo = parse_pr_repo(a.pr, repo)
     repo_info = follow_up_repo_info(repo, pr_repo)
@@ -694,7 +750,6 @@ def follow_up(a):
         raise Refusal("docs/agents/triage-labels.md names no single needs-triage label; the project needs the setup skill")
     if re.search(r"[`$\"]", a.title):
         raise Refusal("keep backticks, $ and double quotes out of the title")
-    finding = Path(a.finding).read_text(encoding="utf-8").strip()
     finding += "" if finding.endswith(".") else "."
     marker = f"Follow-up of #{a.ticket} (spec #{a.spec})"
     head = marker + "\n\n"
@@ -849,7 +904,8 @@ DESCRIPTION = (
     '  verify FILE                               refuse when HEAD or the working tree moved since snapshot\n'
     '\n'
     'pin, check and post take --ticket OWNER/NAME#N for an explicitly assigned\n'
-    "ticket, admitted only by an exact `Refs OWNER/NAME#N` line; without it a Closes line names it.\n"
+    "ticket, admitted by an exact `Refs OWNER/NAME#N` or `Part of OWNER/NAME#N` line;\n"
+    "without it, a Closes line or an unambiguous exact `Part of OWNER/NAME#N` line names it.\n"
     'Each review command admits the pull request (open, ready, a ticket, the assigned\n'
     'head, every required check green there). Post checks these again before writing.\n'
     'Self-check reads only the local checkout and description. Settings are read from\n'
@@ -954,6 +1010,7 @@ def main(argv=None):
         f.add_argument("--" + name, required=True)
     f.add_argument("--logged", choices=("re-check", "final check"))
     f.add_argument("--user-path")
+    f.add_argument("--class", dest="class_word", help="a logged blocker's Class: word; guard is refused")
     c = sub.add_parser("self-check")
     c.add_argument("description", help="the pull request description you will hand back, as a file")
     c.add_argument("--base", default="origin/main")

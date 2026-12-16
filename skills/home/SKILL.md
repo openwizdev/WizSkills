@@ -1,7 +1,8 @@
 ---
 name: home
 description: Boot Wiz in the owner's T3 home thread. Check the machine, pin Wiz, and read the handoff and loop acknowledgments. Use when the owner says boot wiz.
-version: 0.2.0
+metadata:
+  version: 0.2.0
 ---
 
 # Home

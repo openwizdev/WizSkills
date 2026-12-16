@@ -8,7 +8,7 @@ The skills coding agents follow to run an [OpenWiz](https://github.com/openwizde
 
 ## Install (Claude Code, release v0.6.0)
 
-```sh
+```sh no-run: needs Claude Code and network access to install the plugin
 claude plugin marketplace add https://github.com/openwizdev/WizSkills.git#v0.6.0
 claude plugin install openwiz@wizskills --scope project
 ```

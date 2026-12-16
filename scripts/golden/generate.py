@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import importlib.util
 import io
@@ -275,8 +276,11 @@ def plan(work):
     yield 'decision-request/spec-confirmation-open.md', request, {
         'made_by': 'script', 'writer': REQUEST, 'kind': 'spec_confirmation', 'state': 'open'}
     (folder / 'revision.txt').write_text(revision)
+    (folder / 'drafts.json').write_text(json.dumps(tickets))
     meta |= {'id': 'golden-plan', 'tickets': [{k: t[k] for k in ('number', 'title', 'blockers')} for t in tickets]}
-    request = run([sys.executable, '-I', str(ROOT / REQUEST), '--revision', str(folder / 'revision.txt')],
+    request = run([sys.executable, '-I', str(ROOT / REQUEST), '--revision', str(folder / 'revision.txt'),
+                   '--drafts', str(folder / 'drafts.json'),
+                   '--width-override', 'Export reads the ordered list produced by #41'],
                   input=json.dumps(meta).encode())
     yield 'decision-request/plan-approval-open.md', request, {
         'made_by': 'script', 'writer': REQUEST, 'kind': 'plan_approval', 'state': 'open'}
@@ -375,10 +379,16 @@ FORMS = (
 )
 
 
-def records():
+def records(*, parallel=False):
     with tempfile.TemporaryDirectory(prefix='wizskills-golden-') as tmp:
         work = Path(tmp)
-        made = [*status_notes(), *grill_requests(work), *plan(work), *fleet(work), *video()]
+        writers = (status_notes, lambda: grill_requests(work), lambda: plan(work), lambda: fleet(work), video)
+        if parallel:
+            with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+                batches = pool.map(lambda writer: list(writer()), writers)
+                made = [record for batch in batches for record in batch]
+        else:
+            made = [record for writer in writers for record in writer()]
     files = {path: text for path, text, _ in made}
     forms = []
     for name, picks in FORMS:
@@ -458,7 +468,7 @@ def write(folder, given):
 
 
 def stale(folder):
-    want = {rel: text.encode() for rel, text in records().items()}
+    want = {rel: text.encode() for rel, text in records(parallel=True).items()}
     have = on_disk(folder) if folder.is_dir() else {}
     problems = [f'missing: {rel}' for rel in sorted(set(want) - set(have))]
     problems += [f'not made by a writer: {rel}' for rel in sorted(set(have) - set(want))]

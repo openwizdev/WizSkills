@@ -8,13 +8,8 @@
 # case sets it; for exit 2, an empty stdout and the expected reason on stderr.
 # Any mismatch, any setup step that fails and any missing case is counted, and
 # the run exits 1. FLEET_SH=<file> runs the same cases against another script;
-# TEST_BEFORE_189=1 also takes an empty stderr, as fleet.sh printed before
-# #189, for a red run against it; TEST_ONLY=<a case's name> runs just that
 # case or shell pattern (for example TEST_ONLY="contexts:*"); TEST_ONLY=loop runs the four loop cases; TEST_ONLY=fleet-loop runs the two spec-loop cases; an `again` case runs only with the case
 # before it). A pattern also sets TEST_EXPECTED to its exact case count.
-# HOUR_BEFORE=<file> runs the hour's timer (ClosedWiz#259) on
-# another fleet.sh, to measure it; one from before #259 needs the fake gh of
-# its day, before the search for issues outside specs.
 #
 # A full run (no TEST_ONLY) runs the cases in TEST_JOBS workers at once (by
 # default one per CPU the container allows; ClosedWiz#1254). Each worker runs
@@ -26,7 +21,6 @@
 # line there (`-` prints them, as on GitHub Actions).
 # TEST_SHARD=K/N (#743) runs only shard K's groups of N, for CI's parallel
 # members: TEST_SHARD_MAP=<file> gives each group its shard ("GROUP SHARD"
-# lines, from ci/shard/lanes.py); a group past the map's last goes to shard
 # ((GROUP - 1) mod N) + 1. It writes TEST_SHARD_RAN=<file>: its case count,
 # the run's total ($CASES) and group count, and each group it ran with its
 # milliseconds; the ci job checks the shards' counts add up to the total.
@@ -35,7 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1156
+CASES=1261
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -54,12 +48,7 @@ if [ -n "${TEST_SHARD:-}" ]; then
   case $SHARD_K$SHARD_N in *[!0-9]*) echo "FAIL TEST_SHARD is not K/N: $TEST_SHARD"; exit 1 ;; esac
   [ "$SHARD_K" -le "$SHARD_N" ] || { echo "FAIL TEST_SHARD is not K/N: $TEST_SHARD"; exit 1; }
   [ -z "${TEST_ONLY:-}" ] || { echo "FAIL TEST_SHARD runs a whole run's share, not TEST_ONLY"; exit 1; }
-  [ -z "${TEST_SHARD_MAP:-}" ] || [ -r "$TEST_SHARD_MAP" ] \
-    || { echo "FAIL TEST_SHARD_MAP is not readable: $TEST_SHARD_MAP"; exit 1; }
-  # Every line "GROUP SHARD", each group once, each shard 1 to N: the last group mapped.
-  [ -z "${TEST_SHARD_MAP:-}" ] || SHARD_MAPPED=$(awk -v n="$SHARD_N" 'NF != 2 || $1 !~ /^[1-9][0-9]*$/ || $2 !~ /^[1-9][0-9]*$/ || $2 > n || seen[$1]++ { bad = 1 }
-    $1 > max { max = $1 } END { if (bad) exit 1; print max + 0 }' "$TEST_SHARD_MAP") \
-    || { echo "FAIL TEST_SHARD_MAP is not one \"GROUP SHARD\" line a group: $TEST_SHARD_MAP"; exit 1; }
+  if [ -n "$WORKER" ]; then SHARD_MAPPED=${TEST_SHARED_MAPPED:?}; fi
 fi
 if [ -n "$WORKER" ]; then
   # A worker: its own folder in the run's; what it prints outside a group goes
@@ -71,8 +60,24 @@ else
   trap 'rm -rf "$tmp"' EXIT
   SHARED=$tmp
   if [ -n "$SHARD_K" ]; then
-    mkdir "$tmp/mine" && awk -v k="$SHARD_K" '$2 == k { print $1 }' "${TEST_SHARD_MAP:-/dev/null}" | while read -r g; do : > "$tmp/mine/$g"; done \
-      || { echo "FAIL setup: the shard's groups"; exit 1; }
+    if [ -n "${TEST_SHARD_MAP:-}" ]; then
+      [ -f "$TEST_SHARD_MAP" ] && [ -r "$TEST_SHARD_MAP" ] \
+        || { echo "FAIL TEST_SHARD_MAP is not readable: $TEST_SHARD_MAP"; exit 1; }
+      awk -v k="$SHARD_K" -v n="$SHARD_N" '
+        NF != 2 || $1 !~ /^[1-9][0-9]*$/ || $2 !~ /^[1-9][0-9]*$/ || $2 > n || seen[$1]++ { bad = 1 }
+        $1 > max { max = $1 }
+        $2 == k { mine[$1] = 1 }
+        END {
+          if (bad || !NR || max != NR) exit 1
+          print NR
+          for (g in mine) print g
+        }' < "$TEST_SHARD_MAP" > "$tmp/groups" \
+        || { echo "FAIL TEST_SHARD_MAP is not one \"GROUP SHARD\" line a group: $TEST_SHARD_MAP"; exit 1; }
+      {
+        read -r SHARD_MAPPED && mkdir "$tmp/mine" && while read -r g; do : > "$tmp/mine/$g"; done
+      } < "$tmp/groups" || { echo "FAIL setup: the shard's groups"; exit 1; }
+    fi
+    export TEST_SHARED_MAPPED="$SHARD_MAPPED"
   fi
 fi
 mkdir "$tmp/bin" "$tmp/nojq" || { echo "FAIL setup"; exit 1; }
@@ -278,11 +283,8 @@ base_world() {
   cat "$tmp/base-$1"
 }
 
-# points_only FILE: FILE is exactly the points line (or, with
-# TEST_BEFORE_189=1, empty).
 points_only() {
-  if [ ! -s "$1" ]; then [ "${TEST_BEFORE_189:-}" = 1 ]; return; fi
-  [ "$(grep -c '' "$1")" = 1 ] && grep -qxE "$POINTS" "$1"
+  [ -s "$1" ] && [ "$(grep -c '' "$1")" = 1 ] && grep -qxE "$POINTS" "$1"
 }
 # GI7 (#2549): loop.sh without the App key's secret says so first, then the points line.
 loop_points() {
@@ -450,7 +452,7 @@ take() {
 
 # only_reads LOG...: every gh call in these logs was one of fleet.sh's reads.
 only_reads() {
-  grep -h -v -E '^(repo view|nightly runs branch=[^ ]+|commit comments [0-9a-f]{40}|contents docs/agents/(fleet|triage-labels)\.md|graphql (Specs|Merged) cursor=[0-9a-z]+|graphql Spec number=[0-9]+( size=[0-9]+)?|graphql (Singles|Search) cursor=[0-9a-z]+|files [0-9]+|refs heads/room/[0-9]+-|graphql (Nodes|Blockers) count=[0-9]+|graphql Writer login=[a-z0-9-]+|graphql Facts count=[0-9]+|graphql Comments number=[0-9]+ before=[0-9a-zA-Z=+/_-]+|rate limit|graphql Checks oid=[0-9a-f]{40} cursor=[0-9]+|graphql Item number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|graphql ClaimPull repo=[A-Za-z0-9._/-]+ number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|issue view [0-9]+ (subIssues|body|number,title,blockedBy)|issues page=[0-9]+|search issues page=[0-9]+|issue comments [0-9]+ page=[0-9]+|detail [0-9]+|dependencies [0-9]+ page=[0-9]+|repo clone|repository|user|installation repositories|sub issues [0-9]+ page=[0-9]+|timeline [0-9]+ page=[0-9]+|(check runs|status) [0-9a-f]{40}|check runs [^ ]+|ref heads/[A-Za-z0-9._/-]+)$' "$@" 2> /dev/null \
+  grep -h -v -E '^(repo view|nightly runs branch=[^ ]+|commit comments [0-9a-f]{40}|contents docs/agents/(fleet|triage-labels)\.md|graphql (Specs|Merged) cursor=[0-9a-z]+|graphql Spec number=[0-9]+( size=[0-9]+)?|graphql (Singles|Search) cursor=[0-9a-z]+|files [0-9]+|refs heads/room/[0-9]+-|graphql (Nodes|Blockers) count=[0-9]+|graphql Writer login=[a-z0-9-]+|graphql Facts count=[0-9]+|graphql Comments number=[0-9]+ before=[0-9a-zA-Z=+/_-]+|rate limit|graphql Checks oid=[0-9a-f]{40} cursor=([0-9]+|none)|graphql Item number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|graphql ClaimPull repo=[A-Za-z0-9._/-]+ number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|issue view [0-9]+ (subIssues|body|number,title,blockedBy)|issues page=[0-9]+|search issues page=[0-9]+|issue comments [0-9]+ page=[0-9]+|detail [0-9]+|dependencies [0-9]+ page=[0-9]+|repo clone|repository|user|installation repositories|sub issues [0-9]+ page=[0-9]+|timeline [0-9]+ page=[0-9]+|(check runs|status) [0-9a-f]{40}|check runs [^ ]+|ref heads/[A-Za-z0-9._/-]+)$' "$@" 2> /dev/null \
     | sed 's/^/    /' > "$tmp/odd-calls"
   if [ -s "$tmp/odd-calls" ]; then bad 'only reads' "unexpected gh calls:"; cat "$tmp/odd-calls"; else echo "ok   every gh call was one of fleet.sh's reads"; fi
 }
@@ -823,6 +825,36 @@ EOF
 expect 'review subject: older open claim still withdraws' 0 check.json "$LONG31 | pr_say(31; 3104; \"11:58\"; \"launch-fleet: review starting \(sha(31))\") | $LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: an older review claim: "review starting $S31"
 EOF
+MERGE_GREEN31='pr31
+  | .files["docs/agents/fleet.md"] = "## CI checks\n| `ci` | selected suites | `main` |\n\n## GitHub identity\n\n| Record authors | `synthetic-factory[bot]` |\n"
+  | pull(31; .headline = "Merge origin/main into fix/12-widget"
+      | .message = "Merge origin/main into fix/12-widget"
+      | .parents = [{oid: sha(99), message: "#12: widget proof green"}, {oid: sha(90), message: "main tip"}]
+      | .checks = [{name: "ci", status: "COMPLETED", conclusion: "SUCCESS"}])'
+expect 'review subject: merge of default branch over green parent emits review' 0 check.json "$MERGE_GREEN31" -- check <<EOF
+review #31 for #12 at $S31: first review
+EOF
+expect 'review subject: merge of default branch over green parent allows claim' 0 check.json "$MERGE_GREEN31 | $LONG_CLAIM" -- claim 31 3105 <<EOF
+go #31
+EOF
+MERGE_BRANCH31="$MERGE_GREEN31"' | pull(31; .headline = "Merge branch '\''main'\'' into fix/12-widget" | .message = "Merge branch '\''main'\'' into fix/12-widget")'
+expect 'review subject: Merge branch default over green parent emits review' 0 check.json "$MERGE_BRANCH31" -- wake 31 <<EOF
+review #31 for #12 at $S31: first review
+EOF
+MERGE_REMOTE31="$MERGE_GREEN31"' | pull(31; .headline = "Merge remote-tracking branch '\''origin/main'\'' into fix/12-widget" | .message = "Merge remote-tracking branch '\''origin/main'\'' into fix/12-widget")'
+expect 'review subject: Merge remote-tracking default over green parent emits review' 0 check.json "$MERGE_REMOTE31" -- check <<EOF
+review #31 for #12 at $S31: first review
+EOF
+MERGE_VERDICT31="$MERGE_GREEN31"' | pull(31; .parents = [{oid: sha(99), message: "#12: widget fix"}, {oid: sha(90), message: "main tip"}]) | pr_say(31; 3101; "10:30"; "launch-fleet: review started \(sha(99)), thread thr_synrev31") | pr_say(31; 3102; "11:20"; "VERDICT: APPROVE at \(sha(99))")'
+expect 'review subject: merge of default branch over exact-verdict parent emits re-check' 0 check.json "$MERGE_VERDICT31" -- check <<EOF
+re-check #31 for #12 at $S31: tell its reviewer, thread thr_synrev31
+EOF
+MERGE_WIP31="$MERGE_GREEN31"' | pull(31; .parents = [{oid: sha(99), message: "#12: wip\n\ngreen only in body"}, {oid: sha(90), message: "main tip"}])'
+expect 'review subject: merge of default branch over non-green unreviewed parent stays quiet' 0 check.json "$MERGE_WIP31" -- check < /dev/null
+MERGE_ONE_PARENT31="$MERGE_GREEN31"' | pull(31; .parents = [{oid: sha(99), message: "#12: widget green"}])'
+expect 'review subject: single-parent commit with fake merge subject stays quiet' 0 check.json "$MERGE_ONE_PARENT31" -- check < /dev/null
+MERGE_OTHER31="$MERGE_GREEN31"' | pull(31; .headline = "Merge branch '\''other'\'' into fix/12-widget" | .message = "Merge branch '\''other'\'' into fix/12-widget")'
+expect 'review subject: merge of non-default branch stays quiet' 0 check.json "$MERGE_OTHER31" -- check < /dev/null
 expect 'duplicate verdict: bottom-line short approval withdraws claim' 0 check.json "$LONG31"' | pr_say(31; 3102; "11:30"; "Review complete.\n\nVERDICT: APPROVE at \(sha(31)[:7])") | '"$LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: it is not due a review at $S31
 EOF
@@ -870,8 +902,33 @@ withdraw #31: it is not due a review at $S31
 EOF
 expect 'a head not marked green is still being built' 0 check.json 'open_pr(31; 12; "#12: work in progress")' -- check < /dev/null
 expect '"green" must be a word' 0 check.json 'open_pr(31; 12; "#12: evergreen widgets")' -- check < /dev/null
+STALE_NONGREEN='open_pr(31; 12; "perf(ci): parallelize local harness tests") | pull(31; .committed = at("10:00"))'
+expect 'non-green subject with green CI >= 2h old raises look on check' 0 check.json "$STALE_NONGREEN" -- check <<EOF
+look #31: CI is green at $S31 without a green commit subject; confirm hand-back or add green to the head subject
+EOF
+expect 'non-green subject with green CI >= 2h old raises look on wake' 0 check.json "$STALE_NONGREEN" -- wake 31 <<EOF
+look #31: CI is green at $S31 without a green commit subject; confirm hand-back or add green to the head subject
+EOF
+expect 'non-green subject look is not repeated once recorded' 0 check.json "$STALE_NONGREEN | pr_say(31; 3101; \"11:55\"; \"launch-fleet: look: CI is green at \(sha(31)) without a green commit subject; confirm hand-back or add green to the head subject\")" -- check < /dev/null
+expect 'non-green subject with running CI >= 2h old still waits' 0 check.json "$STALE_NONGREEN | pull(31; running_ci)" -- check < /dev/null
+expect 'non-green subject >= 2h old still refuses review claim' 0 check.json "$STALE_NONGREEN | $LONG_CLAIM" -- claim 31 3105 <<EOF
+withdraw #31: it is not due a review at $S31
+EOF
 expect 'CI still running: wait' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks[1].status = "IN_PROGRESS" | .checks[1].conclusion = null)' -- check < /dev/null
-expect 'no CI at all: wait' 0 check.json 'pr31 | pull(31; .rollup = null)' -- check < /dev/null
+NO_CI31='no CI: synthetic-owner/synthetic-repo#31: the repository runs no pull request checks'
+expect 'no CI: a null rollup prints the no CI line (#6070; catches: a null rollup read as pending, so the pull request waited silently for ever)' 0 check.json 'pr31 | pull(31; .rollup = null)' -- check <<EOF
+$NO_CI31
+EOF
+same 'no CI: the next wake prints the line again (#6070; catches: the line shown on the first wake only, as a recorded look is)' . -- check
+expect 'no CI: an empty contexts list prints the no CI line (#6070; catches: a rollup with an empty contexts list still read as pending)' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks = [])' -- check <<EOF
+$NO_CI31
+EOF
+expect 'no CI: a head without a green subject prints the line too (#6070; catches: the line printed only for a head whose subject says green)' 0 check.json 'open_pr(31; 12; "#12: widget store") | pull(31; .rollup = null)' -- wake 31 <<EOF
+$NO_CI31
+EOF
+expect 'no CI: a draft prints nothing (#6070; catches: a draft, which prints no line of its own, printing this one)' 0 check.json 'pr31 | pull(31; .draft = true | .rollup = null)' -- check < /dev/null
+expect 'no CI: a check run that is not required is pending, not no CI (#6070; catches: any zero-required-check head read as no CI, hiding a run in progress)' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks = [{name: "lint", databaseId: 200, status: "IN_PROGRESS", conclusion: null}])' -- check < /dev/null
+expect 'no CI: a status context is pending, not no CI (#6070; catches: status contexts not counted, so a head with only a legacy status read as no CI)' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks = [{type: "StatusContext", context: "lint", createdAt: at("11:00"), state: "PENDING"}])' -- check < /dev/null
 expect 'a required check missing is not green CI' 0 check.json 'pr31 | pull(31; .checks = [.checks[0]])' -- check < /dev/null
 expect 'CI failed: tell the builder' 0 check.json 'pr31 | pull(31; .rollup = "FAILURE" | .checks[1].conclusion = "FAILURE")' -- check <<EOF
 CI failed #31 for #12 at $S31: tell its builder, thread thr_syn12
@@ -1112,6 +1169,140 @@ expect 'contexts R1: identical duplicate snapshots still page successfully' 0 ch
 review #31 for #12 at $S31: first review
 review #31 for #41 at $S31: first review
 EOF
+SINGLE_CLAIM70='own_approval(70; 7001; "10:00") | say(70; 7002; "11:55"; "launch-fleet: starting") | .issues += [{number: 71, title: "Unrelated single", state: "OPEN", parent: null, labels: ["ready-for-agent"], blockedBy: [], updatedAt: at("10:00"), body: "", comments: []}] | open_pr(31; 71; "#71: unrelated work, green") | pull(31; .checks = ([range(40) | {name: "optional-\(.)", status: "COMPLETED", conclusion: "SUCCESS"}] + .checks))'
+ADD_OPT40='pull(31; .checks += [{name: "optional-40", databaseId: 142, status: "COMPLETED", conclusion: "SUCCESS"}])'
+ADD_OPT41='pull(31; .checks += [{name: "optional-41", databaseId: 143, status: "COMPLETED", conclusion: "SUCCESS"}])'
+ADD_OPT42='pull(31; .checks += [{name: "optional-42", databaseId: 144, status: "COMPLETED", conclusion: "SUCCESS"}])'
+context_restart_case() {
+  name=$1 want_status=$2 want_text=$3 want_restarts=$4 want_seq=$5 world_spec=$6
+  shift 6
+  d=$tmp/case-$cases
+  mkdir -p "$d/bin" || { bad "$name" "setup"; return; }
+  widx=0
+  printf '%s\n' "$world_spec" | while IFS= read -r filt; do
+    [ -n "$filt" ] || continue
+    jq "$LIB $filt" "$FIX/check.json" > "$d/world-$widx.json" || exit 1
+    widx=$((widx + 1))
+  done || { bad "$name" "fixture"; return; }
+  cat > "$d/bin/gh" <<'WRAPPER'
+#!/bin/sh
+is_checks=no has_cursor=no nonnull_cursor=no
+prev=''
+for a in "$@"; do
+  case $prev in
+    -f|-F)
+      case $a in
+        query=*'query Checks('*) is_checks=yes
+          case $a in *'$cursor: String!'*) nonnull_cursor=yes ;; esac ;;
+        cursor=*) has_cursor=yes ;;
+      esac ;;
+  esac
+  prev=$a
+done
+if [ "$is_checks" = yes ]; then
+  if [ "$has_cursor" = no ] && [ "$nonnull_cursor" = yes ]; then
+    printf '{"data":null,"errors":[{"message":"Variable $cursor of type String! was provided invalid value"}]}\n'
+    exit 1
+  fi
+  n=0
+  [ -f "$FAKE_RESTART_DIR/step" ] && read -r n < "$FAKE_RESTART_DIR/step"
+  if [ "$has_cursor" = yes ]; then
+    n=$((n + 1))
+    printf '%s\n' "$n" > "$FAKE_RESTART_DIR/step"
+  fi
+  wf="$FAKE_RESTART_DIR/world-$n.json"
+  while [ ! -f "$wf" ] && [ "$n" -gt 0 ]; do n=$((n - 1)); wf="$FAKE_RESTART_DIR/world-$n.json"; done
+  export FAKE_GH_WORLD=$wf
+fi
+exec "$FAKE_BASE_BIN/gh" "$@"
+WRAPPER
+  chmod +x "$d/bin/gh" || { bad "$name" "wrapper"; return; }
+  (cd "$d" && env PATH="$d/bin:$tmp/bin:$PATH" FAKE_BASE_BIN="$tmp/bin" FAKE_RESTART_DIR="$d" \
+    GH_REPO=synthetic-owner/synthetic-repo OPENWIZ_STATE_DIR="$d/no-installation" \
+    FAKE_GH_WORLD="$d/world-0.json" FAKE_GH_LOG="$d/gh.log" LAUNCH_FLEET_NOW=$NOW \
+    LAUNCH_FLEET_CACHE="$d/cache" LAUNCH_FLEET_REVISION="$FIX/revision.sh" \
+    /bin/sh "$FLEET" "$@" > "$d/out" 2> "$d/err")
+  got_status=$?
+  if [ "$got_status" != "$want_status" ]; then
+    bad "$name" "exit $got_status, not $want_status; stdout: $(head -c 300 "$d/out"); stderr: $(head -c 300 "$d/err")"
+    return
+  fi
+  if [ "$want_status" = 0 ]; then
+    points_only "$d/err" || { bad "$name" "unexpected stderr: $(head -c 300 "$d/err")"; return; }
+    printf '%s\n' "$want_text" > "$d/want"
+    cmp -s "$d/want" "$d/out" || { bad "$name" "unexpected stdout: $(cat "$d/out")"; return; }
+  else
+    [ ! -s "$d/out" ] || { bad "$name" "stdout is not empty: $(head -c 300 "$d/out")"; return; }
+    grep -qF -- "$want_text" "$d/err" || { bad "$name" "stderr lacks '$want_text': $(head -c 300 "$d/err")"; return; }
+  fi
+  got_restarts=$(grep -c '^graphql Checks oid=.* cursor=none$' "$d/gh.log" 2> /dev/null || true)
+  [ "$got_restarts" = "$want_restarts" ] || { bad "$name" "restarts=$got_restarts, want $want_restarts"; return; }
+  if [ -n "$want_seq" ]; then
+    got_seq=$(sed -n 's/^graphql Checks oid=[^ ]* cursor=//p' "$d/gh.log" | tr '\n' ',' | sed 's/,$//')
+    [ "$got_seq" = "$want_seq" ] || { bad "$name" "Checks cursors '$got_seq', want '$want_seq'"; return; }
+  fi
+  echo "ok   $name"
+}
+n='contexts #6077: claim survives mid-read check growth on another PR (catches: check_contexts refusing when another PR adds a check between pages)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 0 'go #70' 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$SINGLE_CLAIM70" "$SINGLE_CLAIM70 | $ADD_OPT40")" claim 70 7002
+fi
+n='contexts #6077: check restarts on mid-read growth and reads every context once (catches: check_contexts dropping or duplicating contexts after restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 0 "CI failed #31 for #12 at $S31: tell its builder, thread room-12" 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$MANY31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub(\"thread thr_\" + \"syn12\"; \"thread room-12\")" "$MANY31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub(\"thread thr_\" + \"syn12\"; \"thread room-12\") | pull(31; .checks += [{name: \"test\", databaseId: 901, status: \"COMPLETED\", conclusion: \"FAILURE\"}])")" check
+fi
+n='contexts #6077: two mid-read count changes restart twice and succeed (catches: off-by-one restart limit refusing the second allowed restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 0 "review #31 for #12 at $S31: first review" 2 '20,none,20,none,20,40' \
+    "$(printf '%s\n%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40" "$MANY31 | $ADD_OPT40 | $ADD_OPT41")" check
+fi
+n='contexts #6077: count changing after two restarts refuses claim with Nodes error (catches: unbounded restarts or accepting drift after two restarts)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read REST issue facts for the GitHub query Nodes" 2 '20,none,20,none,20' \
+    "$(printf '%s\n%s\n%s\n%s\n' "$SINGLE_CLAIM70" "$SINGLE_CLAIM70 | $ADD_OPT40" "$SINGLE_CLAIM70 | $ADD_OPT40 | $ADD_OPT41" "$SINGLE_CLAIM70 | $ADD_OPT40 | $ADD_OPT41 | $ADD_OPT42")" claim 70 7002
+fi
+n='contexts #6077: restarted read still refuses missing page (catches: missing page accepted after a totalCount restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"40\": {nodes: null}})")" check
+fi
+n='contexts #6077: restarted read still refuses reused cursor (catches: reused cursor accepted after a totalCount restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"20\": {pageInfo: {hasNextPage: true, endCursor: \"20\"}}})")" check
+fi
+n='contexts #6077: restarted read still refuses duplicate id (catches: duplicate context id accepted after a totalCount restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"20\": {nodes: [{__typename: \"CheckRun\", id: \"CR_0\", name: \"test\", databaseId: 900, status: \"COMPLETED\", conclusion: \"SUCCESS\"}]}})")" check
+fi
+n='contexts #6077: restarted read still refuses short final count (catches: final count short of totalCount accepted after restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"40\": {nodes: []}})")" check
+fi
+n='contexts #6077: malformed non-integer count change does not restart (catches: malformed totalCount triggering a restart instead of failing closed)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 0 '20' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | pull(31; .contextPages = {\"20\": {totalCount: 43.5}})")" check
+fi
+n='contexts #6077: changed commit oid on restart fails closed (catches: commit oid check skipped on restarted first page)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextOids = {\"0\": sha(99)})")" check
+fi
 # #923: aggregate rollup state and non-required contexts do not decide CI.
 expect 'CI: cancelled non-required check cannot block three required successes' 0 check.json 'ci31 | pull(31; .rollup = "FAILURE" | .checks += [{name: "changelog", databaseId: 200, status: "COMPLETED", conclusion: "CANCELLED"}])' -- check <<EOF
 review #31 for #12 at $S31: first review
@@ -1212,6 +1403,11 @@ EOF
 expect 'CHANGES on this head: findings to the builder' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))\n\nFull review by a synthetic reviewer.\n\n- **R1 [medium]** a finding")' -- check <<EOF
 findings #31 for #12 at $S31: tell its builder, thread thr_syn12
 EOF
+expect 'CHANGES on this head without green subject: findings to the builder' 0 check.json 'reviewing31 | pull(31; .headline = "#12: align install docs") | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))\n\nFull review by a synthetic reviewer.\n\n- **R1 [medium]** a finding")' -- check <<EOF
+findings #31 for #12 at $S31: tell its builder, thread thr_syn12
+EOF
+expect 'CHANGES on this head without green subject: findings already sent stays quiet' 0 check.json 'reviewing31 | pull(31; .headline = "#12: align install docs") | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))") | pr_say(31; 3103; "11:35"; "launch-fleet: findings sent \(sha(31))")' -- check < /dev/null
+expect 'CHANGES on an older head without green subject: WIP head stays quiet' 0 check.json 'reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))") | pr_say(31; 3103; "11:35"; "launch-fleet: findings sent \(sha(31))") | pull(31; .head = ("31f" * 40)[:40] | .headline = "#12: wip fix")' -- check < /dev/null
 PARKED31='reviewing31 | pr_say(31; 3102; "11:30"; "VERDICT: CHANGES at \(sha(31))\n\nFinal check of R2, by a synthetic reviewer.\n\nNext: park R2 as a decision for Jake.") | pr_say(31; 3103; "11:35"; "launch-fleet: parked \(sha(31)): R2 for Jake")'
 expect 'decision: a decision on a parked head wakes the fleet' 0 check.json "$PARKED31"' | pr_say(31; 3104; "11:40"; "**Orchestrator decision:** fix once more: R2 at \(sha(31)). Why: synthetic.")' -- check <<EOF
 decision #31 for #12 at $S31: Jake's answer in comment 3104; act on it as references/reviews.md says
@@ -1617,6 +1813,124 @@ go #13
 EOF
 expect 'F6 claim: dot-prefixed repository still collides inside that same repository (#4824)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`profile/README.md` in `synthetic-owner/.github`") | ownb(70; "`profile/README.md` in `synthetic-owner/.github`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a running bare changes/ bullet does not withdraw a claim on changes/notes/ (#5832)' 0 check.json "$OWN13"' claim13 | own(13; "changes/notes/0.1.2.md") | own(70; "changes/") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: a running bare changes bullet with no slash does not withdraw a claim on changes/notes/ (#5832)' 0 check.json "$OWN13"' claim13 | own(13; "changes/notes/0.1.2.md") | own(70; "changes") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: a running bare changes/ bullet naming this repository does not withdraw a claim on changes/notes/ (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | own(13; "changes/notes/0.1.2.md") | ownb(70; "`changes/` in `synthetic-owner/Synthetic-Repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: two tickets with bare changes/ bullets do not collide (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/`\n- `changes/`") | ownb(70; "`src/other/`\n- `changes/`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: a claim with a bare changes/ bullet does not lose to an older claim with one (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/`\n- `changes/`") | ownb(70; "`src/other/`\n- `changes`") | say(70; 1300; "11:50"; "launch-fleet: starting")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: a running bare changes/ bullet still withdraws a claim on that ticket'"'"'s own changes file (#5832)' 0 check.json "$OWN13"' claim13 | own(13; "changes/70.md") | own(70; "changes/") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a claim'"'"'s bare changes/ bullet still collides with a running ticket on its own changes file (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/`\n- `changes/`") | own(70; "changes/13.md") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a bare changes/ bullet keeps its shared flag (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`changes/70.md` (shared: one line)") | ownb(70; "`changes/` (shared: its changelog line)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: two tickets owning the same explicit changes file still collide (#5832)' 0 check.json "$OWN13"' claim13 | own(13; "changes/70.md") | own(70; "changes/70.md") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a bare changes/ bullet in another repository is read as today (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`changes/notes/0.1.2.md` in `synthetic-owner/other-repo`") | ownb(70; "`changes/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a bullet naming changes/ with another path is read as today (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | own(13; "changes/notes/0.1.2.md") | ownb(70; "`changes/` and `src/other/`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a changes/notes/ bullet is read as today (#5832)' 0 check.json "$OWN13"' claim13 | own(13; "changes/notes/0.1.2.md") | own(70; "changes/notes/") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: duplicate bare changes bullets hold only that ticket'"'"'s own changes file (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | own(13; "changes/notes/0.1.2.md") | ownb(70; "`changes/`\n- `changes` (shared: its line)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: duplicate bare changes bullets still withdraw a claim on that ticket'"'"'s own changes file (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | own(13; "changes/70.md") | ownb(70; "`changes/`\n- `changes` (shared: its line)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a bare changes/ bullet whose history can'"'"'t be read stops the claim check (#5832)' 2 check.json "$OWN13"' claim13 | own(13; "changes/notes/0.1.2.md") | own(70; "changes/") | say(70; 7005; "11:00"; "launch-fleet: started")' FAKE_GH_FAIL=graphql_Facts -- claim 13 1301 <<EOF
+fleet.sh: the GitHub query Facts failed
+EOF
+expect 'F6 claim: two tickets with bare .changeset/ in another repository do not collide (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`skills/launch-fleet/scripts/status.py` in `synthetic-owner/other-repo`\n- `.changeset/` in `synthetic-owner/other-repo` (new changeset file)") | ownb(70; "`skills/launch-fleet/scripts/github-app/` in `synthetic-owner/other-repo`\n- `.changeset/` (one new note in `synthetic-owner/other-repo`)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: running bare .changeset with no slash does not withdraw explicit changeset or config (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/13-fix.md` in `synthetic-owner/other-repo`\n- `.changeset/config.json` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: running bare .changeset/ does not withdraw a shared bare .changeset/ claim (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/` in `synthetic-owner/other-repo` (shared: one new note)") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: two tickets with bare .changeset/ in this repository do not collide (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/`\n- `.changeset/`") | ownb(70; "`src/other/`\n- `.changeset`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: bare .changeset/ does not collide with a prefix-similar ticket changeset (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/700-other.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: running bare .changeset/ still withdraws a claim on its own numbered changeset (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/70-fix.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ still withdraws a claim on its own dotted changeset (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/70.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a claim'"'"'s bare .changeset/ still collides with a running ticket on its own numbered changeset (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/`\n- `.changeset/` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/13-fix.md` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a bare .changeset/ bullet keeps its shared flag (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/70-fix.md` in `synthetic-owner/other-repo` (shared: one line)") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo` (shared: its note)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: two tickets owning the same explicit .changeset/ file still collide (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/config.json` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/config.json` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a bullet naming .changeset/ with another path is read as today (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/config.json` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` and `src/other/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a .changeset/sub/ bullet is read as today (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/sub/a.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/sub/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: duplicate bare .changeset bullets hold only that ticket'"'"'s own changeset files (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/config.json` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`\n- `.changeset` in `synthetic-owner/other-repo` (shared: its note)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: duplicate bare .changeset bullets still withdraw a claim on that ticket'"'"'s own changeset (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/70-fix.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`\n- `.changeset` in `synthetic-owner/other-repo` (shared: its note)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 frontier: a running bare .changeset/ ticket does not hide a ready bare .changeset/ ticket (#6103)' 0 check.json "$OWN13$OWNB"' merge12 | ownb(13; "`skills/launch-fleet/scripts/status.py` in `synthetic-owner/other-repo`\n- `.changeset/` in `synthetic-owner/other-repo` (new changeset file)") | ownb(70; "`skills/launch-fleet/scripts/github-app/` in `synthetic-owner/other-repo`\n- `.changeset/` (one new note in `synthetic-owner/other-repo`)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- frontier <<EOF
+#13 W3: widget page
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on overlapping .changeset/*.md (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/*.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a claim'"'"'s bare .changeset/ withdraws against a running .changeset/*.md (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/`\n- `.changeset/` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/*.md` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on overlapping ? and * globs (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/7?-*.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on overlapping dotted glob (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/7?.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on overlapping suffix glob (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/*-fix.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on bracket glob (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/[0-9]*.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on overlapping ** glob (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/**/note.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 frontier: a running .changeset/*.md ticket hides a ready bare .changeset/ ticket (#6103 R1)' 0 check.json "$OWN13$OWNB"' merge12 | ownb(13; "`src/page/`\n- `.changeset/` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/*.md` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- frontier < /dev/null
+expect 'F6 claim: running bare .changeset/ does not collide with disjoint numbered glob (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/700-*.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: a shared bare .changeset/ claim does not collide with a running explicit other changeset (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/` in `synthetic-owner/other-repo` (shared: one new note)") | ownb(70; "`.changeset/70-fix.md` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
 EOF
 expect 'needs-info: a new question after the last one was asked' 0 check.json 'issue(12; .labels += ["needs-answer"]) | say(12; 1202; "11:00"; "Which store?") | say(12; 1203; "11:05"; "launch-fleet: asked the orchestrator") | say(12; 1204; "11:30"; "And one more thing?")' -- check <<EOF
 needs-info #12: a question for the orchestrator
@@ -2171,6 +2485,52 @@ EOF
 expect "cross-repository PR: foreign fleet.md HTTP 500 fails claim instead of false not-due withdraw (#655)" 2 check.json "pr31 | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\") | $TOOLS | $TOOLS_FLEET | pull(31; .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}])" FAKE_GH_FOREIGN_FLEET_HTTP=500 -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
 can't read docs/agents/fleet.md in synthetic-owner/synthetic-tools
 EOF
+expect 'no CI: an approved head is not merged (#6070; catches: no CI read as green, so an approved head was merged with nothing run)' 0 check.json 'store31 | pull(31; .rollup = null)' -- check <<EOF
+$NO_CI31
+EOF
+expect 'no CI: an approved head is not merged with the merge queue on (#6070; catches: the merge queue path admitting an approved head with nothing run)' 0 check.json 'store31 | pull(31; .queue = true | .rollup = "PENDING" | .checks = [])' -- check <<EOF
+$NO_CI31
+EOF
+expect 'no CI: a review claim is withdrawn (#6070; catches: no CI read as green, so a review claim went through)' 0 check.json "pr31 | pull(31; .rollup = null) | $LONG_CLAIM" -- claim 31 3105 <<EOF
+withdraw #31: it is not due a review at $S31
+EOF
+expect 'no CI: a receipted head keeps its drop reader line (#6070; catches: the new line replacing the drop reader line a pending head keeps today, FR14)' 0 check.json "$FR14_APPROVED | $FR14_RECEIPT | pull(31; .rollup = null)" -- check <<EOF
+$NO_CI31
+merge #31 for #12 at $S31: exact-head queue receipt; run merge.py merge to read the drop, skipping merge.py admit
+EOF
+expect "no CI: another repository's pull request is named with its repository (#6070; catches: the line naming the tracker repository for a pull request in another one)" 0 check.json "pr31 | $TOOLS | $TOOLS_FLEET | pull(31; .rollup = null)" -- check <<EOF
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
+EOF
+expect "no CI: unreadable required checks with a green subject and null rollup print no CI and keep their look (#6070; catches: missing settings masking a null rollup on a green head or dropping the settings warning)" 0 check.json "pr31 | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = null)" -- check <<EOF
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
+look #31: can't read required CI checks for synthetic-owner/synthetic-tools from docs/agents/fleet.md
+EOF
+expect "no CI: unreadable required checks with a green subject and empty contexts print no CI and keep their look (#6070; catches: missing settings masking an empty contexts list on a green head or dropping the settings warning)" 0 check.json "pr31 | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = \"PENDING\" | .checks = [])" -- check <<EOF
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
+look #31: can't read required CI checks for synthetic-owner/synthetic-tools from docs/agents/fleet.md
+EOF
+expect "no CI: unreadable required checks with a non-green subject and null rollup print no CI (#6070; catches: missing settings plus non-green subject hiding a null rollup completely)" 0 check.json "open_pr(31; 12; \"#12: widget store\") | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = null)" -- check <<EOF
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
+EOF
+expect "no CI: unreadable required checks with a non-green subject and empty contexts print no CI (#6070; catches: missing settings plus non-green subject hiding an empty contexts list completely)" 0 check.json "open_pr(31; 12; \"#12: widget store\") | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = \"PENDING\" | .checks = [])" -- check <<EOF
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
+EOF
+expect "no CI: unreadable required checks with an incomplete empty page stay closed (#6070; catches: missing settings turning an incomplete empty page into no CI)" 2 check.json "open_pr(31; 12; \"#12: widget store\") | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = \"PENDING\" | .checks = [] | .contextPages = {\"0\": {totalCount: 2}})" -- check <<EOF
+can't read the issues outside specs
+EOF
+expect "no CI: the same number in two repositories names the one with no checks (#6070; catches: the line landing on the other pull request with that number)" 0 check.json "$OTHER31 | .pulls[-1] |= (.repo = \"synthetic-owner/synthetic-tools\" | .rollup = null) | $TOOLS_FLEET" -- spec 10 <<EOF
+review #31 for #12 at $S31: first review
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
+EOF
+expect 'no CI: an empty page whose count says more is refused, not no CI (#6070; catches: an incomplete read of the checks shown as a repository with none)' 2 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks = [] | .contextPages = {"0": {totalCount: 2}})' -- check <<EOF
+can't read the issues outside specs
+EOF
+expect "no CI: a failed settings read prints no line (#6070; catches: a line printed from a read that failed)" 2 check.json "pr31 | $TOOLS | $TOOLS_FLEET | pull(31; .rollup = null)" FAKE_GH_FOREIGN_FLEET_HTTP=500 -- check <<EOF
+can't read docs/agents/fleet.md in synthetic-owner/synthetic-tools
+EOF
+again "no CI: the retry after a failed read prints the line (#6070; catches: a failed read leaving the pull request silent on the next wake)" . -- check <<EOF
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
+EOF
 expect "cross-repository PR: foreign fleet.md timeout/empty fails claim instead of false not-due withdraw (#655)" 2 check.json "pr31 | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\") | $TOOLS | $TOOLS_FLEET | pull(31; .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}])" FAKE_GH_FOREIGN_FLEET_HTTP=empty -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
 can't read docs/agents/fleet.md in synthetic-owner/synthetic-tools
 EOF
@@ -2243,6 +2603,51 @@ go #31
 EOF
 log_has 'PR review claim merges: same-repo review claim skips merges and file-list scan (#633)' 0 '^graphql Merged '
 log_has 'PR review claim merges: same-repo review claim skips merges and file-list scan (#633)' 0 '^files '
+
+expect "multi-repo PR: one open PR per repository routes both without duplicate look (#5559)" 0 check.json "pr31 | open_pr(32; 12; \"#12: tools companion, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\" | .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}]) | $TOOLS_FLEET" -- check <<EOF
+review #31 for #12 at $S31: first review
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
+expect "multi-repo PR: sibling-repo review claim goes through when primary PR is also open (#5559)" 0 check.json "pr31 | open_pr(32; 12; \"#12: tools companion, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\" | .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}]) | pr_say(32; 3205; \"11:59\"; \"launch-fleet: review starting \(sha(32))\") | $TOOLS_FLEET" -- claim synthetic-owner/synthetic-tools#32 3205 <<EOF
+go synthetic-owner/synthetic-tools#32
+EOF
+expect "multi-repo PR: closed sibling re-test PR still reopens while primary PR stays open (#5559)" 0 check.json "pr31 | open_pr(32; 12; \"#12: tools companion, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\" | .state = \"CLOSED\" | .closedAt = at(\"11:20\")) | pr_say(32; 3203; \"11:20\"; \"launch-fleet: re-test starting \(sha(32))\") | $TOOLS_FLEET" -- check <<EOF
+review #31 for #12 at $S31: first review
+reopen synthetic-owner/synthetic-tools#32 for #12 at $S32: closed by its re-test (comment 3203) and not reopened; reopen it
+EOF
+expect "multi-repo PR: two open PRs in the same sibling repository still emit a duplicate look (#5559)" 0 check.json "pr31 | $TOOLS | open_pr(32; 12; \"#12: duplicate tools PR, green\") | pull(32; .repo = \"synthetic-owner/synthetic-tools\")" -- check <<EOF
+look #12: more than one open pull request: synthetic-owner/synthetic-tools#31, synthetic-owner/synthetic-tools#32
+EOF
+TOOLS32='open_pr(32; 12; "#12: tools companion, green") | pull(32; .repo = "synthetic-owner/synthetic-tools" | .files = [changed("skills/tools.md"; "modified")] | .checks = [{name: "site-check", status: "COMPLETED", conclusion: "SUCCESS", run: at("11:00")}]) | '"$TOOLS_FLEET"
+TOOLS32_OK="$TOOLS32 | pr_say(32; 3201; \"11:10\"; \"launch-fleet: review started \(sha(32)), thread room-rev32\") | pr_say(32; 3202; \"11:30\"; \"VERDICT: APPROVE at \(sha(32))\")"
+MERGED31='store31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub("thread thr_" + "syn12"; "thread room-12") | (.pulls[] | select(.number == 31) | .comments[].body) |= gsub("thread thr_" + "synrev31"; "thread room-rev31") | pull(31; .state = "MERGED" | .mergedAt = at("11:55") | .updatedAt = at("11:55") | .mergeCommit = sha("31ec")) | issue(12; .state = "CLOSED")'
+expect "multi-repo PR: approved sibling holds its merge while another open sibling is unreviewed (#5559 R1)" 0 check.json "store31 | $TOOLS32" -- check <<EOF
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
+expect "multi-repo PR: approved sibling holds its merge while another open sibling is a draft (#5559 R1)" 0 check.json "store31 | $TOOLS32 | pull(32; .draft = true)" -- check < /dev/null
+expect "multi-repo PR: both siblings approved and green merge together in one pass (#5559 R1)" 0 check.json "store31 | $TOOLS32_OK" -- check <<EOF
+merge #31 for #12 at $S31: APPROVE and CI green
+merge synthetic-owner/synthetic-tools#32 for #12 at $S32: APPROVE and CI green
+EOF
+expect "multi-repo PR: approved sibling holds its merge when the other sibling needs re-test (#5559 R1)" 0 check.json "store31 | $TOOLS32_OK | main24(\"11:15\"; [changed(\"src/store/store.rs\"; \"modified\")])" -- check <<EOF
+re-test #31 for #12 at $S31: main changed src/store/store.rs in #24 after 2026-11-01T10:30:00Z, which its CI may not have tested; run its CI again on the latest main
+EOF
+expect "multi-repo PR: closed ticket after first sibling merges still routes open sibling without archiving or unblocking (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32" -- check <<EOF
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
+expect "multi-repo PR: sibling review claim succeeds after first sibling merged and closed the ticket (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32 | pr_say(32; 3205; \"11:59\"; \"launch-fleet: review starting \(sha(32))\")" -- claim synthetic-owner/synthetic-tools#32 3205 <<EOF
+go synthetic-owner/synthetic-tools#32
+EOF
+expect "multi-repo PR: closed ticket archives and unblocks once its last companion PR also merges (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32_OK | pull(32; .state = \"MERGED\" | .mergedAt = at(\"11:58\") | .updatedAt = at(\"11:58\") | .mergeCommit = sha(\"32ec\"))" -- check <<EOF
+archive #12: closed; archive room-12, room-rev31, room-rev32
+start #13: W3: widget page (spec #10)
+EOF
+expect "multi-repo PR: closed ticket after first sibling merges still reopens sibling closed by re-test (#5559 R1)" 0 check.json "$MERGED31 | $TOOLS32 | pull(32; .state = \"CLOSED\" | .closedAt = at(\"11:20\")) | pr_say(32; 3203; \"11:20\"; \"launch-fleet: re-test starting \(sha(32))\")" -- check <<EOF
+reopen synthetic-owner/synthetic-tools#32 for #12 at $S32: closed by its re-test (comment 3203) and not reopened; reopen it
+EOF
+expect "multi-repo PR: spec does not mark planned done while a closed ticket still has an open companion PR (#5559 R1)" 0 check.json "all_closed | issue(12; .comments |= map(select(.id != 1202))) | $TOOLS32" -- check <<EOF
+review synthetic-owner/synthetic-tools#32 for #12 at $S32: first review
+EOF
 expect 'PR review claim merges: cross-repo review claim skips merges and file-list scan (#633)' 0 check.json "$TOOLS_CLAIM | $CLAIM633_RELIES" FAKE_GH_FAIL=graphql_Merged -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
 go synthetic-owner/synthetic-tools#31
 EOF
@@ -3054,6 +3459,7 @@ start #41: G1: gadget reader (spec #40)
 start #45: G5: gadget import (spec #40)
 needs-info #47: a question for the orchestrator
 check start #48: thread thr_syn48, no branch 30 minutes after the start
+no CI: synthetic-owner/synthetic-repo#99: the repository runs no pull request checks
 start #55: G11: gadget filter (spec #40; retry after "start refused: plan limit reached")
 look #40: open sub-issue #57 is not in the approved plan
 look #40: planned #43 is closed without a verified merge
@@ -3102,6 +3508,7 @@ start #41: G1: gadget reader (spec #40)
 start #45: G5: gadget import (spec #40)
 needs-info #47: a question for the orchestrator
 check start #48: thread thr_syn48, no branch 30 minutes after the start
+no CI: synthetic-owner/synthetic-repo#99: the repository runs no pull request checks
 start #55: G11: gadget filter (spec #40; retry after "start refused: plan limit reached")
 look #40: open sub-issue #57 is not in the approved plan
 look #40: planned #43 is closed without a verified merge
@@ -3115,6 +3522,7 @@ start #41: G1: gadget reader (spec #40)
 start #45: G5: gadget import (spec #40)
 needs-info #47: a question for the orchestrator
 check start #48: thread thr_syn48, no branch 30 minutes after the start
+no CI: synthetic-owner/synthetic-repo#99: the repository runs no pull request checks
 start #55: G11: gadget filter (spec #40; retry after "start refused: plan limit reached")
 look #40: open sub-issue #57 is not in the approved plan
 look #40: planned #43 is closed without a verified merge
@@ -3457,6 +3865,23 @@ EOF
 EDITED31='pr31 | pr_say(31; 3101; "11:40"; "launch-fleet: review starting \(sha(31))") | pr_edit(31; 3101; "11:59"; "launch-fleet: review refused \(sha(31)): no reviewer free")'
 expect 'a review claimed 20 minutes ago and refused 1 minute ago waits: a wake (Sol R1)' 0 check.json "$EDITED31" -- wake 31 < /dev/null
 again 'a review claimed 20 minutes ago and refused 1 minute ago waits: the check (Sol R1)' . -- check < /dev/null
+USAGE_FALLBACK_ONE='pr31 | pr_say(31; 3101; "11:59"; "launch-fleet: review refused \(sha(31)): codex usage limit")'
+expect 'usage-limit fallback: first single-family usage-limit refusal retries at once (check)' 0 check.json "$USAGE_FALLBACK_ONE" -- check <<EOF
+review #31 for #12 at $S31: first review (retry after "review refused $S31: codex usage limit")
+EOF
+again 'usage-limit fallback: first single-family usage-limit refusal retries at once (wake)' . -- wake 31 <<EOF
+review #31 for #12 at $S31: first review (retry after "review refused $S31: codex usage limit")
+EOF
+USAGE_FALLBACK_TWO='pr31 | pr_say(31; 3101; "11:58"; "launch-fleet: review refused \(sha(31)): codex usage limit") | pr_say(31; 3102; "11:59"; "launch-fleet: review refused \(sha(31)): antigravity usage limit")'
+expect 'usage-limit fallback: second distinct family usage-limit refusal retries at once' 0 check.json "$USAGE_FALLBACK_TWO" -- check <<EOF
+review #31 for #12 at $S31: first review (retry after "review refused $S31: antigravity usage limit")
+EOF
+USAGE_FALLBACK_DUP='pr31 | pr_say(31; 3101; "11:58"; "launch-fleet: review refused \(sha(31)): codex usage limit") | pr_say(31; 3102; "11:59"; "launch-fleet: review refused \(sha(31)): gpt usage limit")'
+expect 'usage-limit fallback: repeated same canonical family usage-limit refusal waits' 0 check.json "$USAGE_FALLBACK_DUP" -- check < /dev/null
+USAGE_FALLBACK_TERM='pr31 | pr_say(31; 3101; "11:58"; "launch-fleet: review refused \(sha(31)): codex usage limit") | pr_say(31; 3102; "11:59"; "launch-fleet: review refused \(sha(31)): no reviewer free")'
+expect 'usage-limit fallback: non-usage-limit refusal after usage-limit refusal waits' 0 check.json "$USAGE_FALLBACK_TERM" -- check < /dev/null
+USAGE_FALLBACK_RECHECK='reviewing31 | pr_say(31; 3102; "11:20"; "VERDICT: CHANGES at \(sha(31))") | pr_say(31; 3103; "11:21"; "launch-fleet: findings sent \(sha(31))") | pull(31; .head = sha("31e")) | pr_say(31; 3104; "11:59"; "launch-fleet: review refused \(sha("31e")): codex usage limit")'
+expect 'usage-limit fallback: re-check usage-limit refusal still waits' 0 check.json "$USAGE_FALLBACK_RECHECK" -- check < /dev/null
 expect 'wake: a reviewer given up on gets a fresh one at once' 0 check.json 'quiet31' -- wake 31 <<EOF
 review #31 for #12 at $S31: a fresh reviewer (retry after "review failed $S31, thread thr_synrev31: no verdict 30 minutes after it was told again")
 EOF
@@ -3556,7 +3981,6 @@ hour_run() {
   shift 4
   hour_world "$regime" "$k" || return 1
   fleet=$FLEET
-  [ "$regime" = timer ] && fleet=${HOUR_BEFORE:-$FLEET}
   (cd "$H" && env PATH="$tmp/bin:$PATH" GH_REPO=synthetic-owner/synthetic-repo FAKE_GH_WORLD="$H/$regime-$k.json" \
     FAKE_GH_LOG="$H/gh-$regime.log" LAUNCH_FLEET_NOW=$((NOW + 60 * ${m#0})) LAUNCH_FLEET_CACHE="$c" \
     LAUNCH_FLEET_REVISION="$FIX/revision.sh" /bin/sh "$fleet" "$@" > "$H/out-$regime" 2> "$H/err-$regime") || return 1
@@ -3645,7 +4069,7 @@ elif hour; then
   fi
   # Nothing lost: each kind of line the timer printed about each item, the
   # wakes printed too, at 12:56 at the latest.
-  kinds() { sed -E 's/^12:[0-9]+ ([a-zA-Z -]+) #([0-9]+).*/\1 #\2/' "$1" | sort -u; }
+  kinds() { sed -E 's/^12:[0-9]+ ([a-zA-Z -]+) #([0-9]+).*/\1 #\2/; s/^12:[0-9]+ (no CI): [^ ]+#([0-9]+): .*/\1 #\2/' "$1" | sort -u; }
   kinds "$H/lines-timer" > "$H/kinds-timer" && kinds "$H/lines-wakes" > "$H/kinds-wakes" \
     && comm -23 "$H/kinds-timer" "$H/kinds-wakes" > "$H/lost" || : > "$H/lost.failed"
   cases=$((cases + 1))
@@ -4883,7 +5307,9 @@ expect 'merge admission: unapproved standalone PR without ready-for-agent stays 
 expect 'merge admission: standalone own-approved issue without ready-for-agent and no PR starts no builder' 0 check.json 'issue(70; .labels = []) | own_approval(70; 7001; "10:00")' -- check < /dev/null
 expect 'merge admission: short-SHA APPROVE without green in subject stays refused' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: short sha") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(71)[:7])")' -- check < /dev/null
 expect 'merge admission: stale-head APPROVE without green in subject stays refused' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: stale sha") | pr_say(71; 7101; "11:10"; "VERDICT: APPROVE at \(sha(99))")' -- check < /dev/null
-expect 'merge admission: CHANGES verdict without green in subject stays held' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: changes pending") | pr_say(71; 7101; "11:10"; "VERDICT: CHANGES at \(sha(71))")' -- check < /dev/null
+expect 'merge admission: CHANGES verdict without green in subject routes to findings instead of merging' 0 check.json 'own_approval(70; 7001; "10:00") | open_pr(71; 70; "Fix #70: changes pending") | pr_say(71; 7101; "11:10"; "VERDICT: CHANGES at \(sha(71))")' -- check <<EOF
+findings #71 for #70 at $S71: tell its builder
+EOF
 
 ### Every case ran, and every call was a read
 
@@ -4911,6 +5337,7 @@ case ${TEST_ONLY:-} in
   'base red:*') expected=29 ;;
   'FR9:*') expected=11 ;;
   'merge admission:*') expected=11 ;;
+  'usage-limit fallback:*') expected=6 ;;
 esac
 cases=$((cases - support))
 [ "$cases" = "$expected" ] || bad 'the selected cases ran' "$cases cases ran, not $expected: is \"$TEST_ONLY\" a case's name?"

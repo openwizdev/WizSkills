@@ -98,7 +98,6 @@ PATH_RE = re.compile(r'~/[^\s"\'<>:,;)]*'
 ID_RE = re.compile(r'\b(?:thr|prj|ses|sess|acct|acc|usr|user|org|ws|run|job|req)_[A-Za-z0-9_-]{4,}\b'
                    r'|\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b')
 SHELL_PROMPT_RE = re.compile(r'^[ \t]*(?:[A-Za-z0-9._-]+@[A-Za-z0-9._-]+(?::[^\s$#%>]*)?\s*[$#%>]|PS [A-Z]:\\[^>]*>|[$#%>])\s+')
-SKILL_VERSION_LINE = re.compile(r'^version:\s*["\']?([0-9]+\.[0-9]+\.[0-9]+)["\']?\s*$')
 
 
 def same_name(value, name):
@@ -407,16 +406,26 @@ def read_skill_version():
     skill_md = Path(__file__).resolve().parent.parent / 'SKILL.md'
     try:
         lines = skill_md.read_text(encoding='utf-8').split('\n')
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     if lines[:1] != ['---'] or '---' not in lines[1:]:
         return None
-    end = lines.index('---', 1)
-    for line in lines[1:end]:
-        m = SKILL_VERSION_LINE.fullmatch(line)
-        if m:
-            return f'feedback@{m.group(1)}'
-    return None
+    front = lines[1:lines.index('---', 1)]
+    found = []
+    metadata = False
+    for line in front:
+        if not line.startswith(' '):
+            metadata = line == 'metadata:'
+        if line.lstrip().startswith('version:'):
+            if not (line.startswith('version: ') or metadata and line.startswith('  version: ')):
+                return None
+            found.append(line.partition(':')[2].strip())
+    if len(found) != 1:
+        return None
+    value = found[0]
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        value = value[1:-1]
+    return f'feedback@{value}' if re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value) else None
 
 
 def read_wizskills_version():

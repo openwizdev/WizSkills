@@ -154,11 +154,19 @@ def installed(name):
     if lines[0] != '---' or '---' not in lines[1:]:
         return None
     front = lines[1:lines.index('---', 1)]
-    found = [line[len('version:'):].strip() for line in front if line.startswith('version:')]
+    found = []
+    metadata = False
+    for line in front:
+        if not line.startswith(' '):
+            metadata = line == 'metadata:'
+        if line.lstrip().startswith('version:'):
+            if not (line.startswith('version: ') or metadata and line.startswith('  version: ')):
+                return None
+            found.append(line.partition(':')[2].strip())
     if len(found) != 1:
         return None
     value = found[0]
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
         value = value[1:-1]
     return value if re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value) else None
 
@@ -327,7 +335,7 @@ EDITS = '''query($id: ID!, $n: Int!) {
 HISTORY = 20
 
 
-def replaced(made, fields, floor=None):
+def edit_history(made):
     try:
         found = gh('POST', 'graphql', {'query': EDITS, 'variables': {'id': made['node_id'], 'n': HISTORY}})
         nodes = found['data']['node']['userContentEdits']['nodes']
@@ -337,10 +345,16 @@ def replaced(made, fields, floor=None):
         raise Failed(f'note {made.get("id")} was edited but its edit history was not read: {error!r}')
     if not all(isinstance(x, str) for x in texts + stamps):
         raise Failed(f'note {made.get("id")} was edited but its edit history was not read')
+    return texts, stamps
+
+
+def replaced(made, fields, floor=None):
+    texts, stamps = edit_history(made)
     versions = [parse(x) for x in texts]
     k = next((j for j, v in enumerate(versions) if v == fields), None)
     if k is None:
         raise Failed(f'note {made.get("id")} was edited but its edit history does not hold the edit')
+    newer = texts[0] if k > 0 else None
     same = {key: value for key, value in fields.items() if key != 'time'}
     first = k = k + 1
     while (k < len(versions) and versions[k] and dict(versions[k], time=None) == dict(same, time=None)
@@ -353,11 +367,61 @@ def replaced(made, fields, floor=None):
             except ValueError:
                 raise Failed(f'note {made.get("id")} was edited but its edit history has no readable time')
             if not unread:
-                return texts[k - 1]
-        return texts[k]
+                return texts[k - 1], newer
+        return texts[k], newer
     if len(texts) >= HISTORY:
         raise Failed(f'note {made.get("id")} was edited but its edit history is too long to read past it')
-    return None
+    return None, newer
+
+
+def restore(repo, note_id, target, over, made):
+    want = target
+    for _ in range(4):
+        restored = send('PATCH', f'repos/{repo}/issues/comments/{note_id}', {'body': body(want)})
+        texts, _ = edit_history(restored or made)
+        versions = [parse(x) for x in texts]
+        k = next((j for j, v in enumerate(versions) if v == want), None)
+        if k is None:
+            raise Failed(f'note {note_id} was restored but its edit history does not hold the edit')
+        ahead = versions[0] if k > 0 else None
+        if k > 0 and ahead is None:
+            raise Failed(f'note {note_id} was changed to an unreadable body during restore')
+        u = k + 1
+        while u < len(versions) and versions[u] == want:
+            u += 1
+        under = versions[u] if u < len(versions) else None
+        if under != over:
+            if under is None:
+                raise Failed(f'note {note_id} was changed during restore')
+            if under['state'] not in CLAIMING or want['state'] in CLAIMING:
+                if ahead is not None and (ahead['state'] not in CLAIMING or under['state'] in CLAIMING):
+                    return ('released' if ahead['state'] not in CLAIMING else 'claiming'), ahead
+                want, over = under, versions[0]
+                continue
+        if ahead is not None:
+            if want['state'] not in CLAIMING and ahead['state'] in CLAIMING:
+                return 'released', want
+            return ('released' if ahead['state'] not in CLAIMING else 'claiming'), ahead
+        return ('released' if want['state'] not in CLAIMING else 'claiming'), want
+    raise Failed(f'note {note_id} changed repeatedly during restore')
+
+
+def recover_stale_beat(repo, note_id, made, fields, own_fields, seen):
+    if (seen is None or seen == fields or own_fields['state'] not in CLAIMING
+            or dict(fields, time=None) == dict(own_fields, time=None)
+            or dict(seen, time=None) != dict(own_fields, time=None)):
+        return False, None
+    texts, _ = edit_history(made)
+    versions = [parse(x) for x in texts]
+    k = next((j for j, v in enumerate(versions) if v == fields), None)
+    if k is None:
+        return False, None
+    if k == 0:
+        return True, versions[0]
+    if not all(v and dict(v, time=None) == dict(own_fields, time=None) for v in versions[:k]):
+        return False, None
+    _, active = restore(repo, note_id, fields, versions[0], made)
+    return True, active
 
 
 def step_down(found, note_id, kind, fields, repo):
@@ -369,11 +433,11 @@ def step_down(found, note_id, kind, fields, repo):
         raise Stop(f'note {other[0]} holds the {kind} claim; note {note_id} is stopped (lost claim)')
 
 
-def next_beat(now, ok_at, every, failed):
+def next_beat(now, ok_at, every, failed, beat_at=None):
     deadline = ok_at + LEASE.total_seconds() - MARGIN
     if now >= deadline:
         return None
-    due = now + min(RETRY, every) if failed else ok_at + every
+    due = now + min(RETRY, every) if failed else (ok_at if beat_at is None else beat_at) + every
     return max(0, min(due, deadline) - now)
 
 
@@ -485,7 +549,7 @@ def asked_label(repo, n, made, fields, author):
         found = gh('POST', 'graphql', {'query': EDITS, 'variables': {'id': made['node_id'], 'n': HISTORY}})
         nodes = found['data']['node']['userContentEdits']['nodes']
         versions = [(parse(x['diff']), x['editedAt']) for x in nodes]
-        k = next(j for j, (v, _) in enumerate(versions) if v == fields) + 1
+        k = next(j for j in range(len(versions) - 1, -1, -1) if versions[j][0] == fields) + 1
         start = None
         while k < len(versions) and versions[k][0] and versions[k][0]['state'] == 'asking':
             start, k = versions[k][1], k + 1
@@ -591,10 +655,13 @@ def write(args, now, beat=False, out=sys.stdout, retry_of=None):
             time.sleep(1)
             return write(args, datetime.now(timezone.utc), beat, out, retry_of=own)
         if beat:
-            if args.floor is None:
+            unverified = getattr(args, 'unverified', None)
+            if getattr(args, 'floor', None) is None or unverified is None or dict(own[1], time=None) != unverified:
                 args.floor = own[1]['time']
             state = args.state = fields['state']
         made = send('PATCH', f'repos/{repo}/issues/comments/{own[0]}', {'body': text})
+        if beat:
+            args.unverified = dict(fields, time=None)
         note_id, verb = own[0], 'edited'
     else:
         first = holder(found, kind, now)
@@ -614,7 +681,8 @@ def write(args, now, beat=False, out=sys.stdout, retry_of=None):
         mine = next((x for x in found if x[0] == note_id), None)
         if verb == 'edited' and args.state in CLAIMING:
             try:
-                prior = parse(replaced(made, fields, args.floor if beat else None))
+                prior_text, newer_text = replaced(made, fields, args.floor if beat else None)
+                prior = parse(prior_text)
             except Failed:
                 step_down(found, note_id, kind, fields, repo)
                 if not beat and own[1]['state'] == 'asking':
@@ -625,10 +693,43 @@ def write(args, now, beat=False, out=sys.stdout, retry_of=None):
             if prior and prior['state'] not in CLAIMING and prior != own[1]:
                 if mine is None:
                     raise Failed(f'note {note_id} was edited over a release but not read back')
-                if mine[1]['state'] in CLAIMING:
-                    send('PATCH', f'repos/{repo}/issues/comments/{note_id}', {'body': body(prior)})
+                current = parse(newer_text) if newer_text is not None else mine[1]
+                if newer_text is not None and current is None:
+                    raise Failed(f'note {note_id} was edited over a release and changed to an unreadable body')
+                if current['state'] in CLAIMING:
+                    restore(repo, note_id, prior, current, made)
                 raise Stop(f'note {note_id} was {prior["state"].split(" ")[0]} before this edit landed; '
                            'the release is put back')
+            if beat:
+                latest = parse(newer_text) if newer_text is not None else None
+                if newer_text is not None and latest is None:
+                    raise Failed(f'note {note_id} was changed to an unreadable body')
+                if latest is None and mine is not None and mine[1] != fields:
+                    latest = mine[1]
+                if latest is not None:
+                    if latest['state'] not in CLAIMING:
+                        raise Stop(f'note {note_id} is {latest["state"].split(" ")[0]}: a heartbeat never reopens it')
+                    step_down(found, note_id, kind, latest, repo)
+                    args.unverified = None
+                    return latest
+                if prior and prior['state'] in CLAIMING and dict(prior, time=None) != dict(own[1], time=None):
+                    if mine is None:
+                        raise Failed(f'note {note_id} was edited over a concurrent update but not read back')
+                    outcome, active = restore(repo, note_id, prior, fields, made)
+                    if outcome == 'released':
+                        raise Stop(f'note {note_id} is {active["state"].split(" ")[0]}: a heartbeat never reopens it')
+                    step_down(found, note_id, kind, active, repo)
+                    args.unverified = None
+                    print(f'#{n}: {kind} {active["state"]}, status note {note_id} {verb}', file=out)
+                    return active
+        if not beat and verb == 'edited' and mine is not None and mine[1] != fields:
+            recovered, active = recover_stale_beat(repo, note_id, made, fields, own[1], mine[1])
+            if recovered:
+                if args.state in CLAIMING and active is not None and active['state'] not in CLAIMING:
+                    raise Stop(f'note {note_id} was {active["state"].split(" ")[0]} before this edit landed; '
+                               'the release is put back')
+                found = notes(pages(comments), authors)
+                mine = next((x for x in found if x[0] == note_id), None)
         if mine is None or mine[1] != fields:
             raise Failed(f'note {note_id} was {verb} but not read back')
         if verb == 'posted' and args.state in CLAIMING:
@@ -642,6 +743,14 @@ def write(args, now, beat=False, out=sys.stdout, retry_of=None):
         report = []
         with settling(repo, n) as locked:
             found = notes(pages(comments), authors)
+            if not beat and verb == 'edited' and fields['state'] != 'asking':
+                for _ in range(2):
+                    now_mine = next((x for x in found if x[0] == note_id), None)
+                    recovered, _ = recover_stale_beat(repo, note_id, made, fields, own[1],
+                                                      now_mine[1] if now_mine else None)
+                    if not recovered:
+                        break
+                    found = notes(pages(comments), authors)
             labels = [label['name'] for label in get(f'repos/{repo}/issues/{n}')['labels']]
             asking = any(x[1]['state'] == 'asking' and live(x, datetime.now(timezone.utc)) for x in found)
             if asking and ASKING_LABEL not in labels:
@@ -650,6 +759,8 @@ def write(args, now, beat=False, out=sys.stdout, retry_of=None):
                 asked = (made, fields, author) if (verb == 'edited' and own[1]['state'] == 'asking'
                                                    and args.state in ('working', 'done')) else None
                 report = take_own(repo, n, login, labels, asked, locked)
+    if beat:
+        args.unverified = None
     print(f'#{n}: {kind} {state}, status note {note_id} {verb}', file=out)
     for line in report:
         print(line, file=out)
@@ -687,13 +798,15 @@ def run(args):
         refuse('note', 'not a comment id')
     every = int(args.every)
     args.floor = None
-    ok_at = time.monotonic()
+    args.unverified = None
+    lease_at = time.monotonic()
     try:
-        args.floor = heartbeat(args, ok_at)
+        args.floor = heartbeat(args, lease_at)
     except LeaseExpired:
         raise Stop(f'note {args.note} could not be kept live inside the lease; the command was not started')
     except Stop as error:
         raise Stop(f'{error}; the command was not started')
+    beat_at = time.monotonic()
     try:
         proc = subprocess.Popen(command, start_new_session=True)
     except OSError as error:
@@ -703,7 +816,7 @@ def run(args):
     failed, finished = False, False
     try:
         while True:
-            wait = next_beat(time.monotonic(), ok_at, every, failed)
+            wait = next_beat(time.monotonic(), lease_at, every, failed, beat_at)
             if wait is None:
                 raise LeaseExpired
             try:
@@ -714,8 +827,8 @@ def run(args):
                 pass
             started = time.monotonic()
             try:
-                args.floor = heartbeat(args, ok_at)
-                ok_at, failed = started, False
+                args.floor = heartbeat(args, lease_at)
+                lease_at, beat_at, failed = started, time.monotonic(), False
             except Stop as error:
                 raise Stop(f'{error}; the command is stopped')
             except (Failed, KeyError, TypeError, IndexError, ValueError) as error:

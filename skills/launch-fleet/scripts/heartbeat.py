@@ -21,6 +21,8 @@ REPO = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
 NUMBER = re.compile(r'[1-9][0-9]{0,8}')
 WORD = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,119}')
 INTERVAL = 10
+LOOP_FILE = 'loops/fleet-wake.md'
+EVERY = re.compile(r'[*]/([1-9][0-9]?) [*] [*] [*] [*]')
 TOOLS_ENV = (
     'PATH', 'OPENWIZ_ADAPTERS', 'OPENWIZ_LOCAL_STATE', 'LAUNCH_FLEET_RUNS', 'GH_CONFIG_DIR',
     'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'LAUNCH_FLEET_OVERLOAD_INPUT',
@@ -54,26 +56,27 @@ def systemd_argument(value):
 
 
 class Job:
-    def __init__(self, name, argv, backend, folder):
+    def __init__(self, name, argv, backend, folder, interval=INTERVAL):
         self.name = name
+        self.interval = interval
         self.argv = argv
         self.backend = backend
         self.folder = Path(folder)
         self.timer = name + '.timer'
         self.domain = f'gui/{os.getuid()}'
         self.marker = f' # {name}'
-        self.cron = (f'*/{INTERVAL} * * * * ' + shlex.join(argv).replace('%', r'\%')
+        self.cron = (f'*/{interval} * * * * ' + shlex.join(argv).replace('%', r'\%')
                      + ' >/dev/null 2>&1' + self.marker)
 
     def files(self):
         if self.backend == 'launchd':
             return {self.folder / (self.name + '.plist'): plistlib.dumps({
-                'Label': self.name, 'ProgramArguments': self.argv, 'StartInterval': INTERVAL * 60,
+                'Label': self.name, 'ProgramArguments': self.argv, 'StartInterval': self.interval * 60,
             }).decode()}
         if self.backend == 'systemd':
             execute = ' '.join(map(systemd_argument, self.argv))
             service = f'[Service]\nType=oneshot\nKillMode=process\nExecStart={execute}\n'
-            timer = f'[Timer]\nOnCalendar=*:0/{INTERVAL}\n\n[Install]\nWantedBy=timers.target\n'
+            timer = f'[Timer]\nOnCalendar=*:0/{self.interval}\n\n[Install]\nWantedBy=timers.target\n'
             return {self.folder / (self.name + '.service'): service, self.folder / self.timer: timer}
         return {}
 
@@ -147,6 +150,42 @@ class Job:
             command(['systemctl', '--user', 'daemon-reload'])
 
 
+def unique(pairs):
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError('a key appears twice')
+    return dict(pairs)
+
+
+def cadence(checkout):
+    path = Path(checkout) / LOOP_FILE
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return INTERVAL, f'every {INTERVAL} minutes (the default: no {LOOP_FILE})'
+    except OSError as exc:
+        raise Refused(f'{LOOP_FILE} could not be read ({exc.strerror or type(exc).__name__}); nothing changed') from None
+    unusable = f'{LOOP_FILE} is not a loop file the local heartbeat can follow'
+    try:
+        text = data.decode('utf-8')
+        lines = text.split('\n')
+        if '\r' in text or '\x00' in text or lines[0] != '---' or '---' not in lines[1:]:
+            raise ValueError('no frontmatter')
+        found = [line[len('trigger: '):] for line in lines[1:lines.index('---', 1)] if line.startswith('trigger: ')]
+        if len(found) != 1:
+            raise ValueError('not exactly one trigger')
+        trigger = json.loads(found[0], object_pairs_hook=unique)
+    except (UnicodeDecodeError, ValueError):
+        raise Refused(f'{unusable} (its frontmatter needs exactly one JSON trigger line); nothing changed') from None
+    every = EVERY.fullmatch(trigger.get('cron', '')) if isinstance(trigger, dict) and set(trigger) == {
+        'cron', 'timezone'} and all(isinstance(v, str) for v in trigger.values()) else None
+    if not every or int(every[1]) > 59:
+        raise Refused(f'{unusable}: it runs only a {{"cron": "*/N * * * *", "timezone": ...}} trigger, '
+                      f'N from 1 to 59; edit the trigger, or run the loop on another host; nothing changed')
+    minutes = int(every[1])
+    return minutes, f'every {minutes} minutes, from {LOOP_FILE}'
+
+
 def scheduler():
     if sys.platform == 'darwin':
         return 'launchd', Path.home() / 'Library/LaunchAgents'
@@ -203,7 +242,9 @@ def install(args, name, state):
     argv = [sys.executable, '-I', str(HERE / 'heartbeat.py'), 'run', args.repo, args.spec]
     if any(ord(char) < 32 for item in [*argv, str(folder)] for char in item):
         raise Refused('scheduler paths cannot contain control characters')
-    job = Job(name, argv, backend, folder)
+    interval, source = cadence(Path.cwd())
+    job = Job(name, argv, backend, folder, interval)
+    print(f'--- cadence\n{source}')
     job.preview()
     if not args.yes:
         return
@@ -212,7 +253,7 @@ def install(args, name, state):
     state.mkdir(mode=0o700, parents=True)
     with locked(state):
         config = {'backend': backend, 'folder': str(folder), 'argv': argv, 'cwd': str(Path.cwd()),
-                  'harness': args.harness, 'model': args.model, 'environment': settings}
+                  'harness': args.harness, 'model': args.model, 'environment': settings, 'interval': interval}
         paused = state / 'paused'
         try:
             paused.touch()
@@ -440,7 +481,7 @@ def main():
             raise
     with locked(state):
         config = json.loads(config_path.read_text())
-        job = Job(name, config['argv'], config['backend'], config['folder'])
+        job = Job(name, config['argv'], config['backend'], config['folder'], config.get('interval', INTERVAL))
         if args.action == 'remove':
             status.touch()
             job.remove()
@@ -450,7 +491,15 @@ def main():
             status.touch()
             job.remove()
         elif status.exists():
+            interval, _ = cadence(config['cwd'])
+            job = Job(name, config['argv'], config['backend'], config['folder'], interval)
             job.activate()
+            if config.get('interval') != interval:
+                try:
+                    replace_map(config_path, dict(config, interval=interval))
+                except OSError:
+                    job.remove()
+                    raise
             status.unlink()
     return 0
 

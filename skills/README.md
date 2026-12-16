@@ -8,6 +8,7 @@ One folder for each skill: `skills/<name>/SKILL.md`, its `agents/openai.yaml`, a
 | [`agent-pr`](agent-pr/SKILL.md) |
 | [`ask-wiz`](ask-wiz/SKILL.md) |
 | [`build-ticket`](build-ticket/SKILL.md) |
+| [`close-the-loop`](close-the-loop/SKILL.md) |
 | [`diagnose`](diagnose/SKILL.md) |
 | [`drivers`](drivers/SKILL.md) |
 | [`dream-cycle`](dream-cycle/SKILL.md) |
@@ -26,6 +27,7 @@ One folder for each skill: `skills/<name>/SKILL.md`, its `agents/openai.yaml`, a
 | [`research`](research/SKILL.md) |
 | [`review-ticket`](review-ticket/SKILL.md) |
 | [`role-call`](role-call/SKILL.md) |
+| [`settings`](settings/SKILL.md) |
 | [`setup`](setup/SKILL.md) |
 | [`son-of-anton`](son-of-anton/SKILL.md) |
 | [`to-spec`](to-spec/SKILL.md) |
@@ -34,12 +36,13 @@ One folder for each skill: `skills/<name>/SKILL.md`, its `agents/openai.yaml`, a
 | [`wait-what`](wait-what/SKILL.md) |
 | [`wayfind`](wayfind/SKILL.md) |
 | [`where-are-we`](where-are-we/SKILL.md) |
+| [`wiz`](wiz/SKILL.md) |
 | [`write-driver`](write-driver/SKILL.md) |
 
 ## Rules
 
 - **Layout:** `skills/` holds only this file and skill folders, each named in lowercase and hyphens and holding its `SKILL.md`.
-- **Frontmatter:** `name` (the folder's name), `description` (at most 180 characters) and `version` (semver), one line each, and no other key; only `ask-wiz` also requires `disable-model-invocation: true`.
+- **Frontmatter:** Use the [Agent Skills keys](https://agentskills.io/specification). Require `name` (the folder name), `description` (up to 180 characters) and `metadata:` with `version: 0.2.0` (your SemVer) indented two spaces. Optional top-level keys are `license`, `compatibility` and `allowed-tools`. Keep each value on one line.
 - **Codex:** `agents/openai.yaml` holds only `interface.display_name` and `interface.short_description`; only `ask-wiz` also has `policy.allow_implicit_invocation: false`.
 - **Notice:** a skill listed in `SOURCE_LINES` in `check/run.py` carries its source line exactly, on a line of its own, and never Matt Pocock's notice; every other skill keeps his copyright and MIT notice word for word in its sibling `NOTICE.md`, and its `SKILL.md` ends with a credit line linking that file.
 - **Links:** every relative Markdown link resolves inside the package, and there are no symlinks inside `skills/`: plugin installs may drop them.

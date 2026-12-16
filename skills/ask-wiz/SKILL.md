@@ -2,7 +2,7 @@
 name: ask-wiz
 description: Recommend the next skill or workflow. Use when the user starts Ask Wiz to ask what skill to use or what to do next.
 metadata:
-  version: 0.2.3
+  version: 0.2.4
 ---
 
 # Ask Wiz

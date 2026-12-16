@@ -2,7 +2,7 @@
 name: image
 description: Generate or edit images, design UI targets and capture real pages. Use when asked for a picture, diagram, UI mockup or screenshot.
 metadata:
-  version: 0.2.3
+  version: 0.2.4
 ---
 
 # Pictures and UI

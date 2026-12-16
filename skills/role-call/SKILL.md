@@ -2,7 +2,7 @@
 name: role-call
 description: Ping the configured channel and record who replies present. Use at the start of a grill, before any question.
 metadata:
-  version: 1.0.0
+  version: 1.0.1
 ---
 
 # Role call

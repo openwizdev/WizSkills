@@ -2,7 +2,7 @@
 name: hill-climb
 description: Improve one outcome through iterative experiments. Use when asked to run a hill-climb or explore a design over multiple rounds.
 metadata:
-  version: 0.2.3
+  version: 0.2.4
 ---
 
 # Hill-climb one thing

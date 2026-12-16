@@ -2,7 +2,7 @@
 name: close-the-loop
 description: Write a big recap per pillar from stored transcripts and close every ask, promise, decision or question in the ledger, sending nothing. Use for a period's close-out.
 metadata:
-  version: 0.1.0
+  version: 0.2.0
 ---
 
 # Close the loop

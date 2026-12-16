@@ -2,7 +2,7 @@
 name: to-spec
 description: Turn a confirmed grill into a spec issue. Use when a grill is confirmed or the owner steers an existing spec.
 metadata:
-  version: 0.5.0
+  version: 0.5.1
 ---
 
 # To spec

@@ -2,7 +2,7 @@
 name: wayfind
 description: Map an effort that needs several specs or grills. Use when asked to wayfind, when one grill is too small for the effort or to resume an open map.
 metadata:
-  version: 0.2.3
+  version: 0.2.4
 ---
 
 # Wayfind

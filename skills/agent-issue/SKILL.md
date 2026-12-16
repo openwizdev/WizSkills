@@ -2,7 +2,7 @@
 name: agent-issue
 description: File an agent-native issue any repository can execute. Use when creating or updating an issue agents will carry; not for a pull request or a human conversation.
 metadata:
-  version: 0.2.0
+  version: 0.2.1
 ---
 
 # Agent issue

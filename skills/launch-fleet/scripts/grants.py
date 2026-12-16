@@ -758,7 +758,7 @@ def _scan_html_comments(line, in_comment):
             if nested_at != -1 and (close_at == -1 or nested_at < close_at):
                 return None
             if close_at == -1:
-                return ('', True, True)
+                break
             in_comment = False
             pos = close_at + 3
         else:

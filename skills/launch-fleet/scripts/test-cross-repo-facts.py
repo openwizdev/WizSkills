@@ -267,7 +267,6 @@ class CrossRepoWakeFactsTests(unittest.TestCase):
         self.assertEqual(out, '')
 
     def test_r1_foreign_sub_issue_with_readable_parent_spec_wakes_cleanly(self):
-        """catches: parent spec missing repository in Item query causing 404 in wake repo and aborting wake"""
         child = make_issue(70, TRACKER_REPO, parent=10, title='Foreign planned ticket')
         parent = make_spec(10, TRACKER_REPO, [child])
         world = sibling_world(
@@ -279,7 +278,6 @@ class CrossRepoWakeFactsTests(unittest.TestCase):
         self.assertEqual(out.strip(), f'review #306 for #70 at {sha(306)}: first review')
         self.assertNotIn(f'{SIBLING_REPO}#10', err)
 
-        # Also prove a same-number decoy in the sibling repo is not read as the foreign parent.
         decoy = make_spec(10, SIBLING_REPO, [], approved=False, title='Decoy sibling spec')
         world_with_decoy = sibling_world(
             issues=[decoy, parent, child],
@@ -290,7 +288,6 @@ class CrossRepoWakeFactsTests(unittest.TestCase):
         self.assertEqual(out2.strip(), f'review #306 for #70 at {sha(306)}: first review')
 
     def test_r1_upgraded_foreign_parent_spec_reads_spec_and_fingerprint_from_tracker_repo(self):
-        """catches: upgraded foreign parent spec reading Spec query or revision.sh from wake repo instead of parent repo"""
         child70 = make_issue(70, TRACKER_REPO, parent=10, started=False, title='Foreign start candidate')
         child71 = make_issue(71, TRACKER_REPO, parent=10, started=False, title='Unmentioned sibling ticket')
         parent = make_spec(10, TRACKER_REPO, [child70, child71], body='Tracker spec body.')
@@ -303,11 +300,11 @@ class CrossRepoWakeFactsTests(unittest.TestCase):
         self.assertEqual(rc, 0, f'stderr={err!r} out={out!r}')
         self.assertIn('start #70:', out)
         self.assertNotIn('#71', out)
+        self.assertNotIn('jq: error', err)
         self.assertIn('graphql Spec number=10', log)
         self.assertIn('issue view 10 subIssues', log)
 
     def test_r1_same_number_parent_specs_in_two_repos_do_not_collide(self):
-        """catches: wake_world grouping partial parent specs by number alone across repositories"""
         tracker_child = make_issue(70, TRACKER_REPO, parent=10, title='Tracker child')
         tracker_parent = make_spec(10, TRACKER_REPO, [tracker_child], title='Tracker spec 10')
         sibling_child = make_issue(71, SIBLING_REPO, parent=10, title='Sibling child')
@@ -328,7 +325,6 @@ class CrossRepoWakeFactsTests(unittest.TestCase):
         ]))
 
     def test_r1_404_on_foreign_parent_spec_skips_child_and_continues_wake(self):
-        """catches: 404 on a foreign parent spec leaving unhydrated parent without facts and aborting wake"""
         orphan_child = make_issue(70, TRACKER_REPO, parent=10, parent_not_found=True, title='Child with 404 parent')
         readable_single = make_issue(71, TRACKER_REPO, title='Readable standalone ticket')
         world = sibling_world(
@@ -344,7 +340,6 @@ class CrossRepoWakeFactsTests(unittest.TestCase):
         self.assertEqual(err.count(f'{TRACKER_REPO}#10'), 1, f'stderr={err!r}')
 
     def test_r2_batch_wake_keeps_same_number_standalone_tickets_across_repos(self):
-        """catches: wake_world deduplicating standalone tickets by number alone and dropping a due review"""
         world = sibling_world(
             issues=[
                 make_issue(70, SIBLING_REPO, title='Sibling standalone 70'),
@@ -365,7 +360,6 @@ class CrossRepoWakeFactsTests(unittest.TestCase):
             self.assertEqual(sorted(out.strip().splitlines()), want, f'args={args} out={out!r}')
 
     def test_r2_batch_wake_keeps_same_number_sub_issues_across_repos(self):
-        """catches: wake_world deduplicating partial-spec sub-issues by number alone across repositories"""
         sibling_child = make_issue(70, SIBLING_REPO, parent=10, parent_repo=TRACKER_REPO, title='Sibling child 70')
         tracker_child = make_issue(70, TRACKER_REPO, parent=10, title='Tracker child 70')
         parent = make_spec(10, TRACKER_REPO, [tracker_child])

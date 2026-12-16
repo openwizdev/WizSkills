@@ -652,6 +652,54 @@ class Review(unittest.TestCase):
                 self.assertEqual(out.returncode, 1, out.stdout)
                 self.assertIn(problem, out.stdout.splitlines())
 
+    def test_a_guard_blocker_stays_open_at_a_recheck_and_final_check(self):
+        # catches: a re-check or final check that logs a Class: guard blocker as a follow-up, so a guard that
+        # lets through what it can't recognise merges open; and one that refuses to keep it open for the fresh round.
+        guard_full = FULL.replace("  Class: files\n", "  Class: guard\n")
+        guard_recheck = RECHECK.replace("  Class: files\n", "  Class: guard\n")
+        kept_open = guard_recheck.replace(" Logged as follow-up #61.", "").replace(
+            "VERDICT: APPROVE", "VERDICT: CHANGES").replace(
+            "Next: none open. It merges by the project's merge rules.",
+            "Next: a fresh, stronger builder fixes R1 once, then one final check.")
+        refused = "R1: a Class: guard blocker is never logged; it goes to the fresh round like a Risk: blocker"
+        self.world({}, comments=[report(guard_full)])
+        for name, (text, code, expected) in {
+                "logged at the re-check": (guard_recheck, 1, refused),
+                "kept open at the re-check": (kept_open, 0, "report ok")}.items():
+            with self.subTest(name):
+                out = self.run_helper("check", self.file("r.md", text), "--repo", SKILLS, "--pr", "7")
+                self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+                self.assertIn(expected, out.stdout.splitlines())
+        final = kept_open.replace(HEAD, NEWER).replace(
+            "Re-check of R1, R3 and the code changed since aaaaaaa", "Final check of R1 and the code changed since bbbbbbb"
+        ).replace("- **R4 [polish]** `src/export.rs:52` (Sweep) Typo. Fix: file exists. Polish issue: #60.",
+                  "- **R4 [polish]** Polish issue: #60.").replace(
+            "Next: a fresh, stronger builder fixes R1 once, then one final check.",
+            "Next: park R1 as a decision for Jake.")
+        final_logged = final.replace("still open after the re-check: the web export still overwrites.",
+                                     "still open after the final check: the web export still overwrites. "
+                                     "Logged as follow-up #61.").replace(
+            "VERDICT: CHANGES", "VERDICT: APPROVE").replace(
+            "Next: park R1 as a decision for Jake.", "Next: none open. It merges by the project's merge rules.")
+        self.world({"checks": green(NEWER)}, pr={"head": {"sha": NEWER}},
+                   comments=[report(guard_full), report(kept_open)])
+        for name, (text, code, expected) in {
+                "logged at the final check": (final_logged, 1, refused),
+                "parked at the final check": (final, 0, "report ok")}.items():
+            with self.subTest(name):
+                out = self.run_helper("check", self.file("r.md", text), "--repo", SKILLS, "--pr", "7")
+                self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+                self.assertIn(expected, out.stdout.splitlines())
+
+    def test_a_logged_user_path_blocker_of_every_other_class_passes_as_before(self):
+        # catches: the guard rule spreading to other classes, so a logged files or input blocker is refused.
+        for word in ("input", "error-path", "output", "state", "files", "process", "credential", "other: timing"):
+            with self.subTest(word):
+                self.world({}, comments=[report(FULL.replace("  Class: files\n", f"  Class: {word}\n"))])
+                text = RECHECK.replace("  Class: files\n", f"  Class: {word}\n")
+                out = self.run_helper("check", self.file("r.md", text), "--repo", SKILLS, "--pr", "7")
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "report ok"), out.stdout + out.stderr)
+
     def test_private_material_is_refused(self):
         self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}})
         for name, leak in {"token": "ghp_" + "A1b2C3d4E5f6G7h8", "thread": "thr_" + "a1b2c3d4"}.items():
@@ -1283,6 +1331,51 @@ class Review(unittest.TestCase):
         self.assertIn("User path: a cook exports twice; one is lost\n", issue["body"])
         self.assertIn(f"Still open after the re-check of pull request {SKILLS}#7 at {OLD}; logged, "
                       "so it did not block the merge.", issue["body"])
+
+    def test_a_guard_blocker_is_never_logged_as_a_follow_up(self):
+        # catches: follow-up --logged filing a Class: guard blocker, named by --class or by the finding's own
+        # Class: line, so it stops blocking the merge.
+        logged = ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost")
+        refused = ("refused: a Class: guard blocker is never logged; "
+                   "it stays open for a fresh, stronger builder like a Risk: blocker")
+        guard_finding = self.file("guard.md", "`src/cli.rs:30` (Sweep) The check passes an unknown flag.\n"
+                                              "Class: guard\n")
+        for name, extra in {"--class guard": ("--class", "guard"),
+                            "--class guard at the final check": ("--class", "guard", "--logged", "final check"),
+                            "Class: guard in the finding": ("--finding", guard_finding),
+                            "Class: guard in the finding, another --class": ("--finding", guard_finding,
+                                                                            "--class", "files")}.items():
+            with self.subTest(name):
+                self.world({})
+                out = self.follow_up(*logged, *extra)
+                self.assertEqual((out.returncode, out.stderr.strip()), (2, refused), out.stdout + out.stderr)
+                self.assertEqual((self.state()["writes"], self.state()["issues"]), (0, {}))
+                self.assertEqual(self.state()["calls"], [])
+
+    def test_a_logged_blocker_of_any_other_class_is_still_filed(self):
+        # catches: --class refusing a logged User path: blocker whose class is not guard.
+        logged = ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost")
+        for word in ("input", "error-path", "output", "state", "files", "process", "credential", "other: timing"):
+            with self.subTest(word):
+                self.world({})
+                out = self.follow_up(*logged, "--class", word)
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+                self.assertIn("User path: a cook exports twice; one is lost\n",
+                              self.state()["issues"][PRODUCT][0]["body"])
+
+    def test_follow_up_refuses_a_class_it_cannot_use(self):
+        # catches: an unknown --class word, or --class on a polish follow-up, being filed without a check.
+        for name, (extra, refused) in {
+                "unknown word": (("--logged", "re-check", "--user-path", "a cook loses work", "--class", "guards"),
+                                 "refused: --class guards is not a word from references/verdict.md"),
+                "empty word": (("--logged", "re-check", "--user-path", "a cook loses work", "--class", ""),
+                               "refused: --class  is not a word from references/verdict.md"),
+                "polish with a class": (("--class", "files"), "refused: --class is only for a --logged blocker")}.items():
+            with self.subTest(name):
+                self.world({})
+                out = self.follow_up(*extra)
+                self.assertEqual((out.returncode, out.stderr.strip()), (2, refused), out.stdout + out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
 
     def test_logged_blockers_with_the_same_title_are_filed_separately(self):
         logged = ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost")

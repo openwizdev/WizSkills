@@ -25,7 +25,7 @@ HOUR_SECONDS = 3600
 DEFAULT_MAX_AGE = 900
 
 _WAKE_KEY = None
-_WAKE_ADMITTED = set()
+_WAKE_ADMITTED = {}
 
 
 class PolicyError(Exception):
@@ -246,7 +246,7 @@ def _runs_files(sdir):
 def _read_running_agents(sdir):
     files = _runs_files(sdir)
     live_tickets = set()
-    stopped_tickets = set()
+    ticket_entries = {}
     live_count = 0
     for path in files:
         if not path.exists():
@@ -267,15 +267,15 @@ def _read_running_agents(sdir):
             stopped = entry.get('stopped', False)
             if type(stopped) is not bool:
                 raise UnknownReading('runs entry stopped flag invalid')
-            if stopped:
-                if ticket.isdigit():
-                    stopped_tickets.add(int(ticket))
-            else:
+            if ticket.isdigit():
+                ticket_entries.setdefault(int(ticket), set()).add((str(path), entry['host'], entry['run'], stopped))
+            if not stopped:
                 live_count += 1
                 if ticket.isdigit():
                     live_tickets.add(int(ticket))
-    wake_key = (str(sdir), tuple(str(p) for p in files))
-    return live_count, live_tickets, stopped_tickets, wake_key
+    snapshots = {num: frozenset(entries) for num, entries in ticket_entries.items()}
+    wake_key = (str(sdir), os.environ.get('LAUNCH_FLEET_RUNS', ''))
+    return live_count, live_tickets, snapshots, wake_key
 
 
 def _decimal_amount(value):
@@ -592,11 +592,13 @@ def check(start):
     reading = {}
     limit_all = _policy_limit_dict(policy)
     ticket_num = start.get('number') if isinstance(start, dict) else None
+    live_tickets = set()
+    ticket_entries = {}
 
     if policy['max_agents'] is not None:
         cap = policy['max_agents']
         try:
-            live_count, live_tickets, stopped_tickets, wake_key = _read_running_agents(sdir)
+            live_count, live_tickets, ticket_entries, wake_key = _read_running_agents(sdir)
         except UnknownReading:
             reason = 'agent count unknown (limit: %d agents)' % cap
             _append_event(sdir, {'time': now_iso, 'reading': {'agents': 'unknown'}, 'limit': {'max_agents': cap},
@@ -604,8 +606,11 @@ def check(start):
             return hold(reason)
         if _WAKE_KEY != wake_key:
             _WAKE_KEY = wake_key
-            _WAKE_ADMITTED = set()
-        _WAKE_ADMITTED.difference_update(live_tickets | stopped_tickets)
+            _WAKE_ADMITTED = {}
+        for pending_ticket, admitted_entries in list(_WAKE_ADMITTED.items()):
+            current_entries = ticket_entries.get(pending_ticket, frozenset())
+            if pending_ticket in live_tickets or (current_entries - admitted_entries):
+                del _WAKE_ADMITTED[pending_ticket]
         effective = live_count + len(_WAKE_ADMITTED)
         reading['agents'] = effective
         if effective >= cap:
@@ -635,6 +640,6 @@ def check(start):
             return hold(reason)
 
     _append_event(sdir, {'time': now_iso, 'reading': reading, 'limit': limit_all, 'action': 'lower'})
-    if policy['max_agents'] is not None and type(ticket_num) is int:
-        _WAKE_ADMITTED.add(ticket_num)
+    if policy['max_agents'] is not None and type(ticket_num) is int and ticket_num not in live_tickets:
+        _WAKE_ADMITTED.setdefault(ticket_num, ticket_entries.get(ticket_num, frozenset()))
     return ok()

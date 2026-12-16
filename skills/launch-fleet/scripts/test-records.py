@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -1122,5 +1123,67 @@ class FinishedNonDriverReview(unittest.TestCase):
         self.assertFalse(nodes[4].get('reviewClosed'))
 
 
+def workers():
+    # Like test.sh, respect a container quota smaller than the visible CPU count.
+    count = os.cpu_count() or 1
+    try:
+        quota, period = Path('/sys/fs/cgroup/cpu.max').read_text().split()
+        return min(count, max(1, int(quota) // int(period)))
+    except (OSError, ValueError, ZeroDivisionError):
+        return count
+
+
+def run_method(name):
+    # A fresh interpreter keeps environment changes and class fixtures local.
+    with tempfile.TemporaryDirectory() as directory:
+        return subprocess.run([sys.executable, '-I', str(HERE / 'test-records.py'), '--method', name],
+                              env=dict(os.environ, TMPDIR=directory), capture_output=True, text=True)
+
+
+class RecordsSuite(unittest.TestSuite):
+    def run(self, result, debug=False):
+        # Start the two 12-call wake matrices first so neither runs alone at the end.
+        heavy = {'Fleet.test_recheck_finds_original_reviewer',
+                 'Fleet.test_edited_give_up_keeps_retired_identity_for_closure_only'}
+        cases = sorted(self, key=lambda case: case.id().removeprefix(__name__ + '.') not in heavy)
+        names = [case.id().removeprefix(__name__ + '.') for case in cases]
+        with ThreadPoolExecutor(max_workers=workers()) as pool:
+            pending = [pool.submit(run_method, name) for name in names]
+            for case, name, future in zip(cases, names, pending):
+                result.startTest(case)
+                try:
+                    child = future.result()
+                    if child.returncode:
+                        raise AssertionError(f'{name} exited {child.returncode}\n{child.stderr}')
+                    if child.stdout != name + '\n':
+                        raise AssertionError(f'expected exactly one successful execution of {name}')
+                except AssertionError:
+                    result.addFailure(case, sys.exc_info())
+                except Exception:
+                    result.addError(case, sys.exc_info())
+                else:
+                    result.addSuccess(case)
+                finally:
+                    result.stopTest(case)
+        return result
+
+
+def load_tests(loader, tests, pattern):
+    # Both check/run.py's file loader and unittest.main call this hook.
+    cases = [case for group in tests for case in group]
+    if not cases or len({case.id() for case in cases}) != tests.countTestCases():
+        raise ValueError('empty or duplicate records inventory')
+    return RecordsSuite(cases)
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == '--method':
+        class Receipt(unittest.TextTestResult):
+            def addSuccess(self, test):
+                super().addSuccess(test)
+                print(test.id().removeprefix('__main__.'))
+
+        suite = unittest.defaultTestLoader.loadTestsFromName(sys.argv[2], sys.modules[__name__])
+        outcome = unittest.TextTestRunner(resultclass=Receipt).run(suite)
+        sys.exit(0 if outcome.wasSuccessful() and outcome.testsRun == 1 else 1)
     unittest.main()

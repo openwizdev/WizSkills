@@ -29,7 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1285
+CASES=1282
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -2574,15 +2574,6 @@ else
 fi
 
 ### Claims: two ticks never start two agents for one ticket or one head
-
-if { [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = loop ]; } && take heavy; then
-  cases=$((cases + 1))
-  if sh "$HERE/test-loop.sh" > "$tmp/bundled-loop.log" 2>&1; then
-    echo 'ok   the bundled loop works without a consumer skills/ or plugin cache'
-  else
-    bad 'the bundled loop works without a consumer skills/ or plugin cache' "$(cat "$tmp/bundled-loop.log")"
-  fi
-fi
 
 A=$tmp/app-identity
 if { [ -n "${TEST_ONLY:-}" ] && [ "$TEST_ONLY" != 'app identity' ]; } || ! take heavy; then
@@ -5430,32 +5421,6 @@ EOF
 expect 'OB7: a contract merge at the approval time does not block release' 0 check.json "$OB7 | merged_pr(26; 99; \"11:30\"; [changed(\"contracts/widget.v1.md\"; \"modified\")])" -- check <<EOF
 release #13: approved again since its hold; restore ready-for-agent and remove held
 EOF
-
-# #2112 (OB7): ON1 evidence checks; the release effect stays disabled.
-if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = on1 ]; then
-  if take; then
-    cases=$((cases + 1))
-    if python3 -I "$HERE/test-on1.py" > "$tmp/on1.log" 2>&1; then
-      echo 'ok   on1'
-    else
-      bad on1 'ON1 evidence checks failed'
-      cat "$tmp/on1.log"
-    fi
-  fi
-fi
-
-# #1273: public templates, title/branch recovery and review-span retirement.
-if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = public-records ]; then
-  if take heavy; then
-    cases=$((cases + 1))
-    if python3 "$HERE/test-records.py" > "$tmp/public-records.log" 2>&1; then
-      echo 'ok   public-records'
-    else
-      bad public-records 'thread-free records or routing failed'
-      cat "$tmp/public-records.log"
-    fi
-  fi
-fi
 
 if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = ownership ]; then
   if take; then

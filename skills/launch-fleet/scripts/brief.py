@@ -134,7 +134,17 @@ SPEC_HASH = r'[0-9a-f]{64}'
 GOAL_KINDS = ('builder', 'fresh', 'reviewer', 're-check')
 TICKED_BOX = (re.compile(rb'^([ \t]*[-*+][ \t]+)\[[xX]\]$'), re.compile(rb'^([ \t]*[-*+][ \t]+)\[[xX]\]([ \t\r])'))
 GOAL_HEADING = re.compile(r'^ {0,3}## Goal[ \t]*$')
-ATX_HEADING = re.compile(r'^ {0,3}#{1,6}(?:[ \t]|$)')
+BLOCK_BOUNDARY = re.compile(
+    r'^ {0,3}(?:'
+    r'#{1,6}(?:[ \t]|$)'
+    r'|>'
+    r'|[-*+](?:[ \t]|$)'
+    r'|[0-9]{1,9}[.)](?:[ \t]|$)'
+    r'|(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:=[ \t]*){3,})$'
+    r'|\|'
+    r'|<!--'
+    r')'
+)
 FENCE_OPEN = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 
 
@@ -200,37 +210,49 @@ def fence_opener(line):
     return match.group(1) if match and (match.group(1)[0] == '~' or '`' not in match.group(2)) else None
 
 
+def split_lines_with_spans(text):
+    spans, pos = [], 0
+    for match in re.finditer(r'\r\n|\n|\r', text):
+        spans.append((pos, match.start(), text[pos:match.start()]))
+        pos = match.end()
+    if pos < len(text):
+        spans.append((pos, len(text), text[pos:]))
+    return spans
+
+
 def extract_goal_paragraph(body):
-    lines = [line.rstrip('\r') for line in body.split('\n')]
+    lines = split_lines_with_spans(body)
     fence, in_comment, headings = None, False, []
-    for index, line in enumerate(lines):
+    for index, (_, _, content) in enumerate(lines):
         if fence is not None:
-            if re.fullmatch(rf' {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*', line):
+            if re.fullmatch(rf' {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*', content):
                 fence = None
             continue
-        if not in_comment and (opened := fence_opener(line)) is not None:
+        if not in_comment and (opened := fence_opener(content)) is not None:
             fence = opened
             continue
-        visible, in_comment = strip_html_comments(line, in_comment)
+        visible, in_comment = strip_html_comments(content, in_comment)
         if GOAL_HEADING.fullmatch(visible):
             headings.append((index, in_comment))
     if len(headings) > 1:
         raise SpecRefusal(1, 'spec has more than one ## Goal section')
     if not headings:
         return None
-    start, in_comment = headings[0]
-    paragraph = []
-    for line in lines[start + 1:]:
-        if not paragraph:
-            visible, in_comment = strip_html_comments(line, in_comment)
+    start_idx, in_comment = headings[0]
+    para_start, para_end = None, None
+    for line_start, content_end, content in lines[start_idx + 1:]:
+        if para_start is None:
+            visible, in_comment = strip_html_comments(content, in_comment)
             if not visible.strip():
                 continue
-            if ATX_HEADING.match(visible) or fence_opener(visible) is not None:
+            if BLOCK_BOUNDARY.match(visible) or fence_opener(visible) is not None:
                 break
-        elif not line.strip() or ATX_HEADING.match(line) or fence_opener(line) is not None:
-            break
-        paragraph.append(line)
-    return '\n'.join(paragraph) if paragraph else None
+            para_start, para_end = line_start, content_end
+        else:
+            if not content.strip() or BLOCK_BOUNDARY.match(content) or fence_opener(content) is not None:
+                break
+            para_end = content_end
+    return body[para_start:para_end] if para_start is not None else None
 
 
 def goal_block(spec_path, spec_hash):
@@ -330,7 +352,9 @@ def main(argv):
     if same_family:
         brief += ' Put "same-family review" on the line immediately below the VERDICT header.'
     brief += PASS_REPO + REPORT_TARGET + token_step(argv[0], argv[1:])
-    print(goal_prefix + brief + (snapshot_block(snapshot, argv[1]) if snapshot else ''))
+    output = goal_prefix + brief + (snapshot_block(snapshot, argv[1]) if snapshot else '') + '\n'
+    sys.stdout.buffer.write(output.encode('utf-8'))
+    sys.stdout.buffer.flush()
     return 0
 
 

@@ -29,7 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1216
+CASES=1231
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -1834,6 +1834,51 @@ withdraw #13: its owned paths collide with #70, which is running or claimed firs
 EOF
 expect 'F6 claim: a bare changes/ bullet whose history can'"'"'t be read stops the claim check (#5832)' 2 check.json "$OWN13"' claim13 | own(13; "changes/notes/0.1.2.md") | own(70; "changes/") | say(70; 7005; "11:00"; "launch-fleet: started")' FAKE_GH_FAIL=graphql_Facts -- claim 13 1301 <<EOF
 fleet.sh: the GitHub query Facts failed
+EOF
+expect 'F6 claim: two tickets with bare .changeset/ in another repository do not collide (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`skills/launch-fleet/scripts/status.py` in `synthetic-owner/other-repo`\n- `.changeset/` in `synthetic-owner/other-repo` (new changeset file)") | ownb(70; "`skills/launch-fleet/scripts/github-app/` in `synthetic-owner/other-repo`\n- `.changeset/` (one new note in `synthetic-owner/other-repo`)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: running bare .changeset with no slash does not withdraw explicit changeset or config (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/13-fix.md` in `synthetic-owner/other-repo`\n- `.changeset/config.json` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: running bare .changeset/ does not withdraw a shared bare .changeset/ claim (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/` in `synthetic-owner/other-repo` (shared: one new note)") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: two tickets with bare .changeset/ in this repository do not collide (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/`\n- `.changeset/`") | ownb(70; "`src/other/`\n- `.changeset`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: bare .changeset/ does not collide with a prefix-similar ticket changeset (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/700-other.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: running bare .changeset/ still withdraws a claim on its own numbered changeset (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/70-fix.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ still withdraws a claim on its own dotted changeset (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/70.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a claim'"'"'s bare .changeset/ still collides with a running ticket on its own numbered changeset (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/`\n- `.changeset/` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/13-fix.md` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a bare .changeset/ bullet keeps its shared flag (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/70-fix.md` in `synthetic-owner/other-repo` (shared: one line)") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo` (shared: its note)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: two tickets owning the same explicit .changeset/ file still collide (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/config.json` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/config.json` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a bullet naming .changeset/ with another path is read as today (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/config.json` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` and `src/other/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a .changeset/sub/ bullet is read as today (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/sub/a.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/sub/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: duplicate bare .changeset bullets hold only that ticket'"'"'s own changeset files (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/config.json` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`\n- `.changeset` in `synthetic-owner/other-repo` (shared: its note)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: duplicate bare .changeset bullets still withdraw a claim on that ticket'"'"'s own changeset (#6103)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/70-fix.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`\n- `.changeset` in `synthetic-owner/other-repo` (shared: its note)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 frontier: a running bare .changeset/ ticket does not hide a ready bare .changeset/ ticket (#6103)' 0 check.json "$OWN13$OWNB"' merge12 | ownb(13; "`skills/launch-fleet/scripts/status.py` in `synthetic-owner/other-repo`\n- `.changeset/` in `synthetic-owner/other-repo` (new changeset file)") | ownb(70; "`skills/launch-fleet/scripts/github-app/` in `synthetic-owner/other-repo`\n- `.changeset/` (one new note in `synthetic-owner/other-repo`)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- frontier <<EOF
+#13 W3: widget page
 EOF
 expect 'needs-info: a new question after the last one was asked' 0 check.json 'issue(12; .labels += ["needs-answer"]) | say(12; 1202; "11:00"; "Which store?") | say(12; 1203; "11:05"; "launch-fleet: asked the orchestrator") | say(12; 1204; "11:30"; "And one more thing?")' -- check <<EOF
 needs-info #12: a question for the orchestrator

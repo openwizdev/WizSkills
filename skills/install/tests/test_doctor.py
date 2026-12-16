@@ -589,15 +589,82 @@ class Doctor(unittest.TestCase):
         (self.s.build / 'runtime/skills/grill/SKILL.md').unlink()
         self.assertEqual(self.only(self.s.run()),
                          '6. Skills: the build at %s is missing its skills. Fix: python3 -I %s/tools/install/'
-                         'install install --assets <download folder> --target <target> --root <root>'
-                         % (self.s.build, self.s.openwiz))
+                         'install install --assets <download folder> --target <target> --root <root> --state-root %s'
+                         % (self.s.build, self.s.openwiz, self.s.state))
 
     def test_packaged_runtime_missing_skills_does_not_point_to_nonexistent_installer(self):
         (self.s.build / 'runtime/skills/grill/SKILL.md').unlink()
         self.assertEqual(self.only(self.s.run()),
                          '6. Skills: the build at %s is missing its skills. Fix: clone the OpenWiz release tag '
                          'into <openwiz> and run python3 -I <openwiz>/tools/install/install install '
-                         '--assets <download folder> --target <target> --root <root>' % self.s.build)
+                         '--assets <download folder> --target <target> --root <root> --state-root %s'
+                         % (self.s.build, self.s.state))
+
+    def test_missing_skills_repair_passes_separate_state_root_for_packaged_and_checkout(self):
+        fake_installer = (
+            'import json, os, pathlib, sys\n'
+            'argv = sys.argv[1:]\n'
+            'want = os.environ["WANT_STATE"]\n'
+            'got = argv[argv.index("--state-root") + 1] if "--state-root" in argv else None\n'
+            'if got != want:\n'
+            '    print(json.dumps({"outcome": "refused", "reason": "foreign current selection"}))\n'
+            '    sys.exit(5)\n'
+            'pathlib.Path(os.environ["RESTORE_FILE"]).write_text("# restored\\n")\n'
+            'print(json.dumps({"outcome": "installed", "repaired": True, "state_root": got}))\n'
+        )
+        separate = self.s.root / "separate state $HOME 'x'"
+        self.s.state = separate
+        self.s.save()
+        missing = self.s.build / 'runtime/skills/grill/SKILL.md'
+        clone = self.s.root / 'fresh-clone'
+        write(clone / 'tools/install/install', fake_installer, 0o755)
+        for mode in ('packaged', 'checkout'):
+            with self.subTest(mode=mode):
+                checkout_installer = self.s.openwiz / 'tools/install/install'
+                if mode == 'checkout':
+                    write(checkout_installer, fake_installer, 0o755)
+                elif checkout_installer.exists():
+                    checkout_installer.unlink()
+                if missing.exists():
+                    missing.unlink()
+                line = self.only(self.s.run())
+                fix = line.split('. Fix: ', 1)[1]
+                cmd = fix.split(' and run ', 1)[1] if ' and run ' in fix else fix
+                cmd = (cmd.replace('<openwiz>', shlex.quote(str(clone)))
+                          .replace('<download folder>', shlex.quote(str(self.s.root / 'assets')))
+                          .replace('<target>', 'x86_64-unknown-linux-gnu')
+                          .replace('<root>', shlex.quote(str(self.s.root / 'install-root'))))
+                env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': 'expanded',
+                       'WANT_STATE': str(separate), 'RESTORE_FILE': str(missing)}
+                repaired = subprocess.run(['sh', '-c', cmd], capture_output=True, text=True, env=env, timeout=30)
+                self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
+                self.assertTrue(missing.is_file())
+
+    def test_missing_skills_repair_normalizes_non_plain_state_dir_for_packaged_and_checkout(self):
+        missing = self.s.build / 'runtime/skills/grill/SKILL.md'
+        missing.unlink()
+        (self.s.state / 'sub').mkdir(parents=True, exist_ok=True)
+        expected_state = str(self.s.state.resolve())
+        for mode in ('packaged', 'checkout'):
+            checkout_installer = self.s.openwiz / 'tools/install/install'
+            if mode == 'checkout':
+                write(checkout_installer, '#!/usr/bin/env python3\n', 0o755)
+            elif checkout_installer.exists():
+                checkout_installer.unlink()
+            for state_arg in (str(self.s.state / 'sub/..'), os.path.relpath(self.s.state)):
+                with self.subTest(mode=mode, state_arg=state_arg):
+                    env = {'PATH': '%s:%s' % (self.s.fake / 'bin', os.environ.get('PATH', '/usr/bin:/bin')),
+                           'FAKE_DIR': str(self.s.fake), 'HOME': str(self.s.root), 'GH_TOKEN': SECRET, **self.s.origin}
+                    argv = [sys.executable, '-I', str(DOCTOR), '--repo', REPO, '--root', str(self.s.checkout),
+                            '--state-dir', state_arg, '--build', str(self.s.build), '--openwiz', str(self.s.openwiz),
+                            '--driver', str(self.s.driver)]
+                    result = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=60)
+                    line = self.only(result)
+                    fix = line.split('. Fix: ', 1)[1]
+                    cmd = fix.split(' and run ', 1)[1] if ' and run ' in fix else fix
+                    tokens = shlex.split(cmd)
+                    self.assertIn('--state-root', tokens)
+                    self.assertEqual(tokens[tokens.index('--state-root') + 1], expected_state)
 
     def test_every_problem_in_order(self):
         write(self.s.fake / 'labels.json', json.dumps([{'name': l} for l in LABELS if l != 'needs-info']))

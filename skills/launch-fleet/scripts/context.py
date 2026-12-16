@@ -217,7 +217,7 @@ PATTERNS = (
         r'''|[ \t]*["'\x60]?(?![<$%{*])[^\s"'\x60<>]{8,})''')),
     ('quoted decision words', re.compile(r'(?<!\*)\*\*(?=\S)(?:(?!\*\*).)+?:\*\*[ \t]*\\?["“”]')),
     ('Cursor agent session URL', re.compile(
-        r'(?<![A-Za-z0-9.-])(?:https?://)?(?:www\.)?cursor\.com/(?:agents/bc-|background-agent\?[^\s"\'`<>)\]|]*?\bbcId=bc-)'
+        r'(?<![A-Za-z0-9.-])(?:https?://)?(?:www\.)?cursor\.com/(?:agents/bc-|background-agent\?[^\s"\'`<>)\]]*?\bbcId=bc-)'
         r'(?!00000000-0000-4000-8000-)[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b',
         re.I)),
 )

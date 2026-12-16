@@ -635,6 +635,13 @@ def banned_phrases_in(text):
     return found
 
 
+def catches(reason):
+    def mark(fn):
+        fn.catches = reason
+        return fn
+    return mark
+
+
 def make_fake_audit_openwiz(
     directory,
     help_text,
@@ -643,14 +650,18 @@ def make_fake_audit_openwiz(
     log_path=None,
     agent_help=None,
     agent_help_code=0,
+    help_sleep=0.0,
+    audit_sleep=0.0,
 ):
     script = directory / 'openwiz'
     body = (
         f'#!{sys.executable}\n'
-        'import json, sys\n'
+        'import json, sys, time\n'
         f'HELP = {help_text!r}\n'
         f'AGENT_HELP = {agent_help!r}\n'
         f'AGENT_CODE = {agent_help_code!r}\n'
+        f'HELP_SLEEP = {help_sleep!r}\n'
+        f'AUDIT_SLEEP = {audit_sleep!r}\n'
         f'CODE = {audit_code!r}\n'
         f'OUT = {audit_stdout!r}\n'
         f'LOG = {str(log_path) if log_path else ""!r}\n'
@@ -658,15 +669,21 @@ def make_fake_audit_openwiz(
         '    with open(LOG, "a", encoding="utf-8") as fh:\n'
         '        fh.write(json.dumps(sys.argv[1:]) + "\\n")\n'
         'if sys.argv[1:] == ["help", "--agent"]:\n'
+        '    if HELP_SLEEP:\n'
+        '        time.sleep(HELP_SLEEP)\n'
         '    if AGENT_HELP is not None:\n'
         '        sys.stdout.write(AGENT_HELP)\n'
         '        sys.exit(AGENT_CODE)\n'
         '    sys.stderr.write("unknown command: help --agent\\n")\n'
         '    sys.exit(2)\n'
         'if sys.argv[1:] == ["--help"]:\n'
+        '    if HELP_SLEEP:\n'
+        '        time.sleep(HELP_SLEEP)\n'
         '    sys.stdout.write(HELP)\n'
         '    sys.exit(0)\n'
         'if sys.argv[1:] == ["audit", "--json"]:\n'
+        '    if AUDIT_SLEEP:\n'
+        '        time.sleep(AUDIT_SLEEP)\n'
         '    sys.stdout.write(OUT)\n'
         '    sys.exit(CODE)\n'
         'sys.stderr.write("unexpected argv: " + repr(sys.argv[1:]) + "\\n")\n'
@@ -679,7 +696,7 @@ def make_fake_audit_openwiz(
 
 class AuditRouteTests(unittest.TestCase):
 
-    def run_audit_route(self, path_prefix=None, omit_openwiz=False):
+    def run_audit_route(self, path_prefix=None, omit_openwiz=False, extra_args=(), cwd=None):
         self.assertTrue(WIZ_AUDIT_REF.is_file(), 'skills/wiz/references/audit.md is missing')
         blocks = re.findall(r'```sh\n(.*?)```', WIZ_AUDIT_REF.read_text(encoding='utf-8'), re.S)
         self.assertEqual(len(blocks), 1, 'expected one runnable sh block in skills/wiz/references/audit.md')
@@ -689,10 +706,11 @@ class AuditRouteTests(unittest.TestCase):
             env['PATH'] = os.pathsep.join(kept)
         if path_prefix is not None:
             env['PATH'] = str(path_prefix) + os.pathsep + env['PATH']
-        return subprocess.run(['sh', '-eu'], input=blocks[0], env=env, capture_output=True, text=True, timeout=15)
+        argv = ['sh', '-eu', '-s', '--', *extra_args] if extra_args else ['sh', '-eu']
+        return subprocess.run(argv, input=blocks[0], env=env, cwd=cwd, capture_output=True, text=True, timeout=15)
 
+    @catches('catches: missing /wiz audit route line in SKILL.md, missing references/audit.md, comparison claims, or a send step')
     def test_wiz_skill_routes_audit_to_reference_without_comparison_or_send(self):
-        """catches: missing /wiz audit route line in SKILL.md, missing references/audit.md, comparison claims, or a send step"""
         skill_text = WIZ_SKILL.read_text(encoding='utf-8')
         self.assertRegex(skill_text, r'(?m)/wiz audit.*references/audit\.md')
         self.assertTrue(WIZ_AUDIT_REF.is_file(), 'skills/wiz/references/audit.md must exist')
@@ -712,32 +730,38 @@ class AuditRouteTests(unittest.TestCase):
         for pat in AUDIT_SEND_PATTERNS:
             self.assertIsNone(re.search(pat, ref_text), f'unexpected network/send pattern {pat} in audit.md')
 
+    @catches('catches: /wiz audit dropping method/source labels, rounding numbers up, or skipping the help gate on the complete fixture')
     def test_audit_complete_fixture_quotes_every_number_with_method_and_source(self):
-        """catches: /wiz audit dropping method/source labels, rounding numbers up, or skipping the help gate on the complete fixture"""
         catalogue = json.dumps({
             'schema': 'openwiz.cli.v1',
             'kind': 'catalogue',
             'commands': [{'name': 'ls', 'argv': ['ls']}, {'name': 'audit', 'argv': ['audit']}],
         })
-        help_with_audit = (
+        help_usage = (
             'openwiz: CloudRoom inventory and approved fleet actions.\n\n'
             'Usage:\n'
             '  openwiz ls [-l] [--json]\n'
             '  openwiz audit [--json]\n'
         )
+        help_commands = 'Usage: openwiz <COMMAND>\n\nCommands:\n  ls     List threads\n  audit  Local audit\n'
         payload = json.dumps(AUDIT_COMPLETE_FIXTURE)
+        reordered = copy.deepcopy(AUDIT_COMPLETE_FIXTURE)
+        reordered['sections'] = {k: reordered['sections'][k] for k in sorted(reordered['sections'])}
+        reordered['sections']['usage']['window']['days'] = 14.0
         with tempfile.TemporaryDirectory(prefix='wiz-audit-complete-') as tmp:
             root = Path(tmp)
             cases = [
-                ('agent-catalogue', catalogue, '', [['help', '--agent'], ['audit', '--json']]),
-                ('help-usage-fallback', None, help_with_audit, [['help', '--agent'], ['--help'], ['audit', '--json']]),
+                ('agent-catalogue', catalogue, '', payload, [['help', '--agent'], ['audit', '--json']]),
+                ('help-usage-fallback', None, help_usage, payload, [['help', '--agent'], ['--help'], ['audit', '--json']]),
+                ('help commands space', None, help_commands, json.dumps(reordered),
+                 [['help', '--agent'], ['--help'], ['audit', '--json']]),
             ]
-            for name, agent_help, help_text, expected_calls in cases:
+            for name, agent_help, help_text, out_json, expected_calls in cases:
                 with self.subTest(case=name):
                     d = root / name
                     d.mkdir()
                     log = d / 'calls.jsonl'
-                    make_fake_audit_openwiz(d, help_text, audit_code=0, audit_stdout=payload,
+                    make_fake_audit_openwiz(d, help_text, audit_code=0, audit_stdout=out_json,
                                             log_path=log, agent_help=agent_help)
                     proc = self.run_audit_route(path_prefix=d)
                     self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -763,8 +787,8 @@ class AuditRouteTests(unittest.TestCase):
                     self.assertEqual(out.splitlines()[-1], 'Measured on this machine. Nothing was sent.')
                     self.assertEqual(banned_phrases_in(out), [])
 
+    @catches('catches: /wiz audit showing unknown sections as 0, dropping their reasons, or estimating missing values')
     def test_audit_all_unknown_fixture_shows_reasons_and_never_zero(self):
-        """catches: /wiz audit showing unknown sections as 0, dropping their reasons, or estimating missing values"""
         catalogue = json.dumps({
             'schema': 'openwiz.cli.v1',
             'kind': 'catalogue',
@@ -792,8 +816,8 @@ class AuditRouteTests(unittest.TestCase):
             self.assertEqual(out.splitlines()[-1], 'Measured on this machine. Nothing was sent.')
             self.assertEqual(banned_phrases_in(out), [])
 
+    @catches('catches: /wiz audit invoking openwiz audit or fabricating an estimate when audit is not listed or openwiz is missing')
     def test_audit_unavailable_says_not_available_and_runs_nothing_else(self):
-        """catches: /wiz audit invoking openwiz audit or fabricating an estimate when audit is not listed or openwiz is missing"""
         catalogue_without = json.dumps({
             'schema': 'openwiz.cli.v1',
             'kind': 'catalogue',
@@ -834,8 +858,21 @@ class AuditRouteTests(unittest.TestCase):
                 self.assertEqual(proc.stderr, '')
                 self.assertRegex(proc.stdout, r'(?i)not available')
 
+            with self.subTest(case='hung-help-probe-times-out-and-says-not-available'):
+                d = root / 'hung-help'
+                d.mkdir()
+                catalogue_with = json.dumps({'schema': 'openwiz.cli.v1', 'kind': 'catalogue',
+                                             'commands': [{'name': 'audit', 'argv': ['audit']}]})
+                make_fake_audit_openwiz(d, '', audit_code=99, agent_help=catalogue_with, help_sleep=2.0)
+                started = time.monotonic()
+                proc = self.run_audit_route(path_prefix=d, extra_args=('--help-timeout', '0.2', '--timeout', '5'))
+                self.assertLess(time.monotonic() - started, 1.5)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, '')
+                self.assertRegex(proc.stdout, r'(?i)not available')
+
+    @catches('catches: /wiz audit exiting 0 on audit errors, accepting malformed/sent reports, timing out silently, or mutating local files on retry')
     def test_audit_fails_closed_on_command_errors_and_malformed_reports(self):
-        """catches: /wiz audit exiting 0 on audit errors or accepting sent/duplicate-key/non-finite/unlabelled/unknown-with-value reports"""
         catalogue = json.dumps({
             'schema': 'openwiz.cli.v1',
             'kind': 'catalogue',
@@ -854,6 +891,7 @@ class AuditRouteTests(unittest.TestCase):
             ('duplicate-key', 0, json.dumps(AUDIT_ALL_UNKNOWN_FIXTURE).replace(
                 '"sent": false', '"sent": false, "sent": false')),
             ('non-finite', 0, json.dumps(AUDIT_COMPLETE_FIXTURE).replace('1234.5', 'NaN')),
+            ('overflowed-number', 0, json.dumps(AUDIT_COMPLETE_FIXTURE).replace('1234.5', '1e400')),
             ('sent-true', 0, mutated(lambda d: d.__setitem__('sent', True))),
             ('missing-method', 0, mutated(lambda d: d['sections']['spend'].pop('method'))),
             ('missing-source', 0, mutated(lambda d: d['sections']['usage'].pop('source'))),
@@ -861,6 +899,7 @@ class AuditRouteTests(unittest.TestCase):
                 'spend', {'state': 'unknown', 'reason': 'unmetered', 'value': 0}))),
             ('unknown-without-reason', 0, mutated(lambda d: d['sections'].__setitem__(
                 'usage', {'state': 'unknown'}))),
+            ('mismatched-waste-total', 0, mutated(lambda d: d['sections']['waste_avoided'].__setitem__('value', 99))),
         ]
         with tempfile.TemporaryDirectory(prefix='wiz-audit-errors-') as tmp:
             root = Path(tmp)
@@ -873,6 +912,39 @@ class AuditRouteTests(unittest.TestCase):
                     self.assertNotEqual(proc.returncode, 0, f'{name} unexpectedly succeeded')
                     self.assertEqual(proc.stdout, '', f'{name} leaked stdout on error')
                     self.assertTrue(proc.stderr.strip(), f'{name} wrote no diagnostic to stderr')
+
+            with self.subTest(case='failed-read-preserves-local-data-and-retry-succeeds'):
+                d = root / 'retry-safe'
+                d.mkdir()
+                saved = d / 'existing-record.json'
+                saved.write_text('{"keep":true}\n', encoding='utf-8')
+                make_fake_audit_openwiz(d, '', audit_code=2, audit_stdout='', agent_help=catalogue)
+                failed = self.run_audit_route(path_prefix=d, cwd=d)
+                self.assertEqual(failed.returncode, 1)
+                self.assertEqual(failed.stdout, '')
+                self.assertEqual(saved.read_text(encoding='utf-8'), '{"keep":true}\n')
+                make_fake_audit_openwiz(d, '', audit_code=0, audit_stdout=json.dumps(AUDIT_COMPLETE_FIXTURE), agent_help=catalogue)
+                retried = self.run_audit_route(path_prefix=d, cwd=d)
+                self.assertEqual(retried.returncode, 0, retried.stderr)
+                self.assertEqual(saved.read_text(encoding='utf-8'), '{"keep":true}\n')
+                self.assertIn('Spend: 1234.5 credits', retried.stdout)
+
+            with self.subTest(case='hung-audit-fails-closed-on-timeout'):
+                d = root / 'hung-audit'
+                d.mkdir()
+                make_fake_audit_openwiz(d, '', audit_code=0, audit_stdout=json.dumps(AUDIT_COMPLETE_FIXTURE),
+                                        agent_help=catalogue, audit_sleep=2.0)
+                proc = self.run_audit_route(path_prefix=d, extra_args=('--help-timeout', '1', '--timeout', '0.2'))
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(proc.stdout, '')
+                self.assertIn('timed out', proc.stderr)
+
+            with self.subTest(case='invalid-timeouts-rejected-closed'):
+                for flag in ('--timeout', '--help-timeout'):
+                    for bad in ('0', '-1', 'nan', 'inf'):
+                        proc = self.run_audit_route(omit_openwiz=True, extra_args=(flag, bad))
+                        self.assertEqual(proc.returncode, 2, (flag, bad, proc.stderr))
+                        self.assertEqual(proc.stdout, '')
 
             with self.subTest(case='measured-zero-boundary-allowed'):
                 d = root / 'measured-zero'

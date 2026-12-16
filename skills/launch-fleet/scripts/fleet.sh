@@ -334,7 +334,7 @@ query() {
     }
   }
 }' ;;
-    Checks) printf '%s\n' 'query Checks($owner: String!, $name: String!, $oid: GitObjectID!, $cursor: String!) {
+    Checks) printf '%s\n' 'query Checks($owner: String!, $name: String!, $oid: GitObjectID!, $cursor: String) {
   rateLimit { cost remaining limit resetAt }
   repository(owner: $owner, name: $name) {
     object(oid: $oid) { ... on Commit {
@@ -812,6 +812,7 @@ check_contexts() (
     # A commit with no rollup has no successful required CI to borrow.
     [ "$(cat "$source.rollup")" != null ] || continue
     jq '.contexts' "$source.rollup" > "$source.contexts" || exit 1
+    restarts=0
     printf '[]' > "$source.nodes" && printf '[]' > "$source.cursors" || exit 1
     total=$(jq '.totalCount' "$source.contexts") || exit 1
     while :; do
@@ -852,6 +853,16 @@ check_contexts() (
       gql Checks "$source.check-page" -F owner="${pr_repo%%/*}" -F name="${pr_repo#*/}" -f oid="$oid" -f cursor="$cursor"
       jq -e --arg oid "$oid" '.data.repository.object.oid == $oid' "$source.check-page" > /dev/null || exit 1
       jq '.data.repository.object.statusCheckRollup.contexts' "$source.check-page" > "$source.contexts" || exit 1
+      if [ "$restarts" -lt 2 ] && jq -e --argjson total "$total" '
+        type == "object" and (.totalCount | type == "number" and . >= 0 and . == floor)
+        and .totalCount != $total' "$source.contexts" > /dev/null; then
+        restarts=$((restarts + 1))
+        gql Checks "$source.check-page" -F owner="${pr_repo%%/*}" -F name="${pr_repo#*/}" -f oid="$oid"
+        jq -e --arg oid "$oid" '.data.repository.object.oid == $oid' "$source.check-page" > /dev/null || exit 1
+        jq '.data.repository.object.statusCheckRollup.contexts' "$source.check-page" > "$source.contexts" || exit 1
+        printf '[]' > "$source.nodes" && printf '[]' > "$source.cursors" || exit 1
+        total=$(jq '.totalCount' "$source.contexts") || exit 1
+      fi
     done
     jq --slurpfile nodes "$source.nodes" --slurpfile page "$source.contexts" \
       '.contexts = $page[0] | .contexts.nodes = $nodes[0]' "$source.rollup" > "$source.complete" || exit 1

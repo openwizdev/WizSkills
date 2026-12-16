@@ -1229,8 +1229,8 @@ context_restart_case \
   claim 70 7002
 context_restart_case \
   'contexts #6077: check restarts on mid-read growth and reads every context once (catches: check_contexts dropping or duplicating contexts after restart)' \
-  0 "CI failed #31 for #12 at $S31: tell its builder, thread thr_syn12" 1 '20,none,20,40' \
-  "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | pull(31; retry(901; \"COMPLETED\"; \"FAILURE\"))")" \
+  0 "CI failed #31 for #12 at $S31: tell its builder, thread room-12" 1 '20,none,20,40' \
+  "$(printf '%s\n%s\n' "$MANY31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub(\"thread thr_\" + \"syn12\"; \"thread room-12\")" "$MANY31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub(\"thread thr_\" + \"syn12\"; \"thread room-12\") | pull(31; .checks += [{name: \"test\", databaseId: 901, status: \"COMPLETED\", conclusion: \"FAILURE\"}])")" \
   check
 context_restart_case \
   'contexts #6077: two mid-read count changes restart twice and succeed (catches: off-by-one restart limit refusing the second allowed restart)' \

@@ -176,9 +176,14 @@ def fake_gh(path_file, args):
     return 0
 
 
-def ticket(number=13, body=None, edited=None, prs=None, repo=None):
+def say(cid, body, created='2026-11-01T11:00:00Z'):
+    return {'databaseId': cid, 'createdAt': created, 'updatedAt': created, 'body': body}
+
+
+def ticket(number=13, body=None, edited=None, prs=None, repo=None, comments=None):
     t = {'number': number, 'body': body if body is not None else '## Owned paths\n\n- %s\n\n**Relies on:** nothing\n' % POINTER,
          'lastEditedAt': edited,
+         'comments': comments if comments is not None else {'pageInfo': {'hasPreviousPage': False}, 'nodes': []},
          'closedByPullRequestsReferences': prs if prs is not None else {'pageInfo': {'hasNextPage': False}, 'nodes': []}}
     if repo:
         t['repository'] = {'nameWithOwner': repo}
@@ -309,12 +314,156 @@ class Ownership(unittest.TestCase):
         w = world(ticket())
         w['active'] = [ticket(edited='2026-11-01T11:00:00Z')]
         self.assertEqual(self.why(answers(), w), {'why': 'conflicting'})
-        # The same ticket read twice the same way is one ticket, whatever pull request fields each query read.
-        w['active'] = [ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': [{'number': 5, 'state': 'CLOSED'}]})]
+        # The same ticket read twice with the same pull requests is one ticket, whatever extra fields each query read.
+        pr5 = {'number': 5, 'state': 'CLOSED'}
+        w = world(ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': [pr5]}))
+        w['active'] = [ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': [dict(pr5, isDraft=False)]})]
         self.assertIn('entries', self.why(answers(), w))
+        # ... and one copy with a different linked pull request set disagrees.
+        w = world(ticket())
+        w['active'] = [ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': [pr5]})]
+        self.assertEqual(self.why(answers(), w), {'why': 'conflicting'})
         # ... and one copy with its pull requests cut short is not read in full.
         w['active'] = [ticket(prs={'pageInfo': {'hasNextPage': True}, 'nodes': []})]
         self.assertEqual(self.why(answers(), w), {'why': 'unread'})
+
+    def test_revocation_listing_integrity_and_approval_match(self):
+        # catches: conflicting approval revision in listing or skipped unreadable revocation rows still admitted.
+        listing = 'repos/%s/issues/%d/comments?per_page=100&page=1' % (PRIVATE, ISSUE)
+        total = 'repos/%s/issues/%d' % (PRIVATE, ISSUE)
+        base_rec = comment(RECORD, record_body())
+        mismatch = {
+            'listed body changed': dict(base_rec, body=record_body('- `src/different/`')),
+            'listed updated_at changed': dict(base_rec, updated_at='2026-11-01T11:41:00Z'),
+            'listed created_at changed': dict(base_rec, created_at='2026-11-01T11:39:00Z'),
+            'listed user changed': dict(base_rec, user={'login': 'synthetic-owner'}),
+            'listed issue_url changed': dict(base_rec, issue_url='https://api.github.com/repos/%s/issues/8' % PRIVATE),
+        }
+        for name, row in mismatch.items():
+            with self.subTest(name):
+                self.assertEqual(self.why(answers(**{listing: [row]})), {'why': 'conflicting'})
+        for field in ('created_at', 'updated_at', 'issue_url'):
+            with self.subTest('listed missing ' + field):
+                bad = dict(base_rec)
+                bad.pop(field)
+                self.assertEqual(self.why(answers(**{listing: [bad]})), {'why': 'unread'})
+        bad_rows = {
+            'null user': dict(comment(1295, 'other'), user=None),
+            'empty login': dict(comment(1295, 'other'), user={'login': ''}),
+            'null body': dict(comment(1295, 'other'), body=None),
+            'bool id': dict(comment(1295, 'other'), id=True),
+            'string id': dict(comment(1295, 'other'), id='1295'),
+            'non-dict row': None,
+            'foreign issue_url': dict(comment(1295, 'other'), issue_url='https://api.github.com/repos/%s/issues/8' % PRIVATE),
+        }
+        for name, row in bad_rows.items():
+            with self.subTest(name):
+                self.assertEqual(self.why(answers(**{total: {'comments': 2}, listing: [base_rec, row]})), {'why': 'unread'})
+        self.assertEqual(self.why(answers(**{total: {'comments': True}})), {'why': 'unread'})
+
+    def test_active_ticket_bound_to_own_start_claim(self):
+        # catches: a running or claimed competing ticket updating its private scope after its own start claim.
+        other_claim = {'n': 14, 'id': CLAIM, 'repo': None}
+        stale_cases = {
+            'started before record': ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                                      'nodes': [say(RECORD - 10, 'launch-fleet: started', '2026-11-01T11:00:00Z')]}),
+            'started earlier timestamp with larger synthetic id': ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                                                                   'nodes': [say(7005, 'launch-fleet: started', '2026-11-01T11:00:00Z')]}),
+            'start checked before record': ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                                            'nodes': [say(RECORD - 10, 'launch-fleet: start checked, branch builder/13-x', '2026-11-01T11:00:00Z')]}),
+            'starting claim before record': ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                                             'nodes': [say(RECORD - 5, 'launch-fleet: starting', '2026-11-01T11:30:00Z')]}),
+            'open pull request without start claim': ticket(prs={'pageInfo': {'hasNextPage': False},
+                                                                 'nodes': [{'number': 5, 'state': 'OPEN', 'headRefOid': 'a' * 40}]}),
+        }
+        for name, item in stale_cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.why(answers(), world(item, claim=other_claim)), {'why': 'stale'})
+        for name, comments in (
+            ('truncated comments', {'pageInfo': {'hasPreviousPage': True}, 'nodes': []}),
+            ('missing comments', {}),
+            ('bad comment node', {'pageInfo': {'hasPreviousPage': False}, 'nodes': [{'databaseId': True, 'createdAt': '2026-11-01T11:00:00Z', 'body': ''}]}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.why(answers(), world(ticket(comments=comments), claim=other_claim)), {'why': 'unread'})
+        w = world(ticket(), claim=other_claim)
+        w['active'] = [ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                        'nodes': [say(RECORD + 5, 'launch-fleet: started', '2026-11-01T11:50:00Z')]})]
+        self.assertEqual(self.why(answers(), w), {'why': 'conflicting'})
+        valid_running = ticket(
+            prs={'pageInfo': {'hasNextPage': False}, 'nodes': [{'number': 5, 'state': 'OPEN', 'headRefOid': 'a' * 40}]},
+            comments={'pageInfo': {'hasPreviousPage': False}, 'nodes': [say(RECORD + 5, 'launch-fleet: started', '2026-11-01T11:50:00Z')]},
+        )
+        self.assertIn('entries', self.why(answers(), world(valid_running, claim=other_claim)))
+        refused_start = ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                         'nodes': [say(RECORD - 10, 'launch-fleet: start refused: busy', '2026-11-01T11:00:00Z')]})
+        self.assertIn('entries', self.why(answers(), world(refused_start, claim=other_claim)))
+
+    def test_changeset_normalization_matches_public_and_overlap(self):
+        # catches: bare .changeset/ in private scope staying directory-wide instead of matching fleet.sh normalization.
+        body = record_body('- `.changeset/`\n- `.changeset` in `synthetic-owner/Other-Repo` (shared)')
+        self.assertEqual(self.why(answers(body))['entries'],
+                         [{'repo': TICKET_REPO, 'path': '.changeset/13-*', 'shared': False},
+                          {'repo': TICKET_REPO, 'path': '.changeset/13.*', 'shared': False},
+                          {'repo': 'synthetic-owner/other-repo', 'path': '.changeset/13-*', 'shared': True},
+                          {'repo': 'synthetic-owner/other-repo', 'path': '.changeset/13.*', 'shared': True}])
+        self.assertEqual(self.why(answers(record_body('- `src//`'))), {'why': 'malformed'})
+        fleet_text = OWNERSHIP_PY.with_name('fleet.sh').read_text()
+        lib = fleet_text.split("\nLIB='\n", 1)[1].split("\n'\n", 1)[0].replace("'\"'\"'", "'")
+        resolved = resolve(answers(record_body('- `.changeset/`')), world(ticket()))
+        probe = {
+            'repo': TICKET_REPO,
+            'ownership': resolved,
+            'priv': {'number': 13, 'body': '## Owned paths\n\n- %s\n' % POINTER},
+            'pub': {'number': 13, 'body': '## Owned paths\n\n- `.changeset/`\n'},
+            'other': {'number': 70, 'body': '## Owned paths\n\n- `.changeset/70-note.md`\n'},
+            'own_dash': {'number': 70, 'body': '## Owned paths\n\n- `.changeset/13-note.md`\n'},
+            'own_dot': {'number': 70, 'body': '## Owned paths\n\n- `.changeset/13.md`\n'},
+        }
+        jq_expr = (
+            '. as $W | ' + lib + ' '
+            '{same: (($W.priv | owned_paths) == ($W.pub | owned_paths)), '
+            'other: paths_clash($W.priv | owned_paths; $W.other | owned_paths), '
+            'own_dash: paths_clash($W.priv | owned_paths; $W.own_dash | owned_paths), '
+            'own_dot: paths_clash($W.priv | owned_paths; $W.own_dot | owned_paths)}'
+        )
+        run = subprocess.run(['jq', '-c', jq_expr], input=json.dumps(probe), capture_output=True, text=True, timeout=30)
+        self.assertEqual((run.returncode, json.loads(run.stdout)),
+                         (0, {'same': True, 'other': False, 'own_dash': True, 'own_dot': True}))
+
+    def test_linked_prs_complete_and_reconciled(self):
+        # catches: missing linked PR arrays or cross-view disagreements admitted for private scope.
+        for name, prs in (
+            ('missing nodes', {'pageInfo': {'hasNextPage': False}}),
+            ('null nodes', {'pageInfo': {'hasNextPage': False}, 'nodes': None}),
+            ('missing number', {'pageInfo': {'hasNextPage': False}, 'nodes': [{'state': 'CLOSED'}]}),
+            ('bool number', {'pageInfo': {'hasNextPage': False}, 'nodes': [{'number': True, 'state': 'CLOSED'}]}),
+            ('missing state', {'pageInfo': {'hasNextPage': False}, 'nodes': [{'number': 5}]}),
+            ('bad repository', {'pageInfo': {'hasNextPage': False}, 'nodes': [{'number': 5, 'state': 'CLOSED', 'repository': 'bad'}]}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.why(answers(), world(ticket(prs=prs))), {'why': 'unread'})
+        pr_open = {'id': 'PR_5', 'number': 5, 'state': 'OPEN', 'headRefOid': 'a' * 40,
+                   'repository': {'nameWithOwner': TICKET_REPO}}
+        started = {'pageInfo': {'hasPreviousPage': False}, 'nodes': [say(RECORD + 5, 'launch-fleet: started', '2026-11-01T11:50:00Z')]}
+        disagree = {
+            'extra open pr': ([], [pr_open]),
+            'state mismatch': ([pr_open], [dict(pr_open, state='CLOSED')]),
+            'head mismatch': ([pr_open], [dict(pr_open, headRefOid='b' * 40)]),
+            'number mismatch': ([pr_open], [dict(pr_open, number=6)]),
+            'repo mismatch': ([pr_open], [dict(pr_open, repository={'nameWithOwner': 'synthetic-owner/other-repo'})]),
+            'id mismatch': ([pr_open], [dict(pr_open, id='PR_9')]),
+        }
+        for name, (left, right) in disagree.items():
+            with self.subTest(name):
+                w = world(ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': left}, comments=started))
+                w['active'] = [ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': right}, comments=started)]
+                self.assertEqual(self.why(answers(), w), {'why': 'conflicting'})
+        pr_closed = {'id': 'PR_4', 'number': 4, 'state': 'CLOSED', 'headRefOid': 'c' * 40,
+                     'repository': {'nameWithOwner': TICKET_REPO}}
+        w = world(ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': [pr_closed, pr_open]}, comments=started))
+        w['active'] = [ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': [dict(pr_open, isDraft=False), pr_closed]}, comments=started)]
+        self.assertIn('entries', self.why(answers(), w))
 
     def test_public_tickets_read_nothing(self):
         # catches: ordinary public claims paying private reads or changing.

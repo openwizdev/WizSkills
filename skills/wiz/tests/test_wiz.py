@@ -1104,6 +1104,56 @@ class AuditRouteTests(unittest.TestCase):
                 self.assertEqual(proc.stdout, '')
                 self.assertTrue(proc.stderr.strip())
 
+    @catches('catches: /wiz audit echoing rejected keys, tokens, or malformed JSON content into stderr or stdout on parse failure')
+    def test_audit_parse_failures_use_fixed_diagnostics_without_echoing_input(self):
+        catalogue = json.dumps({
+            'schema': 'openwiz.cli.v1',
+            'kind': 'catalogue',
+            'commands': [{'name': 'audit', 'argv': ['audit']}],
+        })
+        email_key = 'person' + chr(64) + 'example.invalid'
+        account_key = 'acct' + '_demo123'
+        base = json.dumps(AUDIT_COMPLETE_FIXTURE)
+        cases = (
+            ('duplicate-email-key',
+             f'{{"{email_key}": 1, "{email_key}": 2}}',
+             'wiz audit: invalid audit report: duplicate JSON key', email_key),
+            ('duplicate-account-key',
+             f'{{"{account_key}": 1, "{account_key}": 2}}',
+             'wiz audit: invalid audit report: duplicate JSON key', account_key),
+            ('non-finite-nan',
+             base.replace('1234.5', 'NaN', 1),
+             'wiz audit: invalid audit report: non-finite JSON number', 'NaN'),
+            ('non-finite-infinity',
+             base.replace('1234.5', 'Infinity', 1),
+             'wiz audit: invalid audit report: non-finite JSON number', 'Infinity'),
+            ('overflowed-token',
+             base.replace('1234.5', '1e400', 1),
+             'wiz audit: invalid audit report: overflowed JSON number', '1e400'),
+            ('underflowed-token',
+             base.replace('1234.5', '1e-400', 1),
+             'wiz audit: invalid audit report: overflowed JSON number', '1e-400'),
+            ('malformed-json-private-text',
+             f'{{"bad": "{email_key}',
+             'wiz audit: invalid audit report: malformed JSON', email_key),
+            ('oversized-integer',
+             '{"bad": ' + '9' * 4500 + '}',
+             'wiz audit: invalid audit report: malformed JSON', '9999'),
+        )
+        with tempfile.TemporaryDirectory(prefix='wiz-audit-parse-diag-') as tmp:
+            root = Path(tmp)
+            for name, payload, expected_err, forbidden in cases:
+                with self.subTest(case=name):
+                    d = root / name
+                    d.mkdir()
+                    make_fake_audit_openwiz(d, '', audit_code=0, audit_stdout=payload, agent_help=catalogue)
+                    proc = self.run_audit_route(path_prefix=d)
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertEqual(proc.stdout, '')
+                    self.assertEqual(proc.stderr.strip(), expected_err)
+                    self.assertNotIn(forbidden, proc.stdout)
+                    self.assertNotIn(forbidden, proc.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

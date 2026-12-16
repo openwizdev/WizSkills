@@ -16,8 +16,12 @@ INIT = GATES_DIR / '__init__.py'
 TEMPO = GATES_DIR / 'tempo.py'
 NOW = 1797400800
 NOW_ISO = '2026-12-16T06:00:00Z'
+HOUR_AGO_ISO = '2026-12-16T05:00:00Z'
 RECENT_ISO = '2026-12-16T05:30:00Z'
 OLD_ISO = '2026-12-16T04:00:00Z'
+VERY_OLD_ISO = '2026-12-10T06:00:00Z'
+PRIOR_RESET_ISO = '2026-12-16T05:30:00Z'
+CURRENT_RESET_ISO = '2026-12-16T10:30:00Z'
 CASE = 'nightly: absent workflow preserves other due work'
 LINES = 'look #4: something else\nstart #13: W3: widget page (spec #10)\nmerge #12 at abc\n'
 TWO_STARTS = (
@@ -99,6 +103,24 @@ def unavailable_lanes():
     }]
 
 
+def history_row(checked_at, left_credits=None, status='signed-in', resets_at=CURRENT_RESET_ISO, lane='local:claude:demo'):
+    row = {
+        'lane': lane,
+        'label': 'demo',
+        'driver': 'local',
+        'source': 'local meter',
+        'status': status,
+        'windows': [] if status != 'signed-in' else [{'label': '5h', 'used_percent': 25, 'resets_at': resets_at}],
+        'checked_at': checked_at,
+    }
+    if status == 'unavailable':
+        row['reason'] = 'probe-failed'
+        row['message'] = 'probe failed'
+    if left_credits is not None and status == 'signed-in':
+        row['left'] = {'amount': left_credits, 'unit': 'credits'}
+    return row
+
+
 def write_exec(path, text):
     path.write_text(text, encoding='utf-8')
     path.chmod(0o755)
@@ -122,7 +144,7 @@ class TempoEnv:
         self.costs = self.state / 'costs.jsonl'
         self.events = self.state / 'tempo' / 'events.jsonl'
         self.openwiz_json.write_text(make_usage(healthy_lanes()), encoding='utf-8')
-        write_exec(self.bin / 'openwiz', FAKE_OPENWIZ)
+        write_exec(self.bin / 'openwiz', TRAP_BIN)
         for tool in ('gh', 'room-cli', 'curl', 'wget'):
             write_exec(self.bin / tool, TRAP_BIN)
 
@@ -294,7 +316,7 @@ class TempoGateTests(unittest.TestCase):
             self.assertEqual(r3.stdout, LINES)
             self.assertEqual(t.events.read_bytes(), second_bytes)
 
-    @catches('catches: hourly spend over the limit failing to hold, counting stale records, or blocking spend at the limit')
+    @catches('catches: hourly spend over the limit failing to hold, counting stale records, invoking live openwiz, or blocking spend at the limit')
     def test_spend_over_hourly_limit_holds_and_at_limit_allows(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = TempoEnv(tmp)
@@ -309,8 +331,7 @@ class TempoGateTests(unittest.TestCase):
             self.assertIn('look #13: start held by gate tempo:', r1.stdout)
             self.assertIn('10.50', r1.stdout)
             self.assertIn('10', r1.stdout)
-            self.assertEqual(t.openwiz_log.read_text(encoding='utf-8').strip(), 'usage --json')
-            self.assertEqual(t.openwiz_env_log.read_text(encoding='utf-8').strip(), 'GH=unset GITHUB=unset KEY=unset')
+            self.assertFalse(t.net_log.exists())
             events = t.read_events()
             self.assertEqual(events[-1]['action'], 'raise')
             self.assertEqual(events[-1]['reading']['spend_per_hour'], '10.50')
@@ -326,26 +347,22 @@ class TempoGateTests(unittest.TestCase):
             self.assertEqual([e['action'] for e in t.read_events()], ['raise', 'lower'])
 
             t.costs.unlink()
-            t.openwiz_json.write_text(make_usage(healthy_lanes(left_credits=85)), encoding='utf-8')
             t.write_history([
-                {
-                    'lane': 'local:claude:demo',
-                    'label': 'demo',
-                    'driver': 'local',
-                    'source': 'local meter',
-                    'status': 'signed-in',
-                    'windows': [{'label': '5h', 'used_percent': 10, 'resets_at': '2026-12-16T09:00:00Z'}],
-                    'left': {'amount': 100, 'unit': 'credits'},
-                    'checked_at': RECENT_ISO,
-                }
+                history_row(HOUR_AGO_ISO, left_credits=100),
+                history_row(NOW_ISO, left_credits=85),
             ])
             r3 = t.run_gate(LINES, include_costs=False, extra={'LAUNCH_FLEET_NOW': str(NOW + 120)})
             self.assertIn('look #13: start held by gate tempo:', r3.stdout)
             self.assertIn('15.00', r3.stdout)
+            self.assertFalse(t.net_log.exists())
 
-            t.openwiz_json.write_text(make_usage(healthy_lanes(left_credits=95)), encoding='utf-8')
+            t.write_history([
+                history_row(HOUR_AGO_ISO, left_credits=100),
+                history_row(NOW_ISO, left_credits=95),
+            ])
             r4 = t.run_gate(LINES, include_costs=False, extra={'LAUNCH_FLEET_NOW': str(NOW + 180)})
             self.assertEqual(r4.stdout, LINES)
+            self.assertFalse(t.net_log.exists())
 
     @catches('catches: unknown spend or usage reading failing open with a spend limit, or blocking when only Max agents is set')
     def test_unknown_spend_holds_when_spend_limit_set_and_ignored_when_only_agent_cap_set(self):
@@ -355,11 +372,7 @@ class TempoGateTests(unittest.TestCase):
             ('unknown-cost-record', lambda t: t.write_costs([{'time': RECENT_ISO, 'record': 'launch-fleet: cost unknown (PR #20)'}]), {'include_costs': True}),
             ('total-unknown-record', lambda t: t.write_costs([{'time': RECENT_ISO, 'record': 'launch-fleet: cost: Ticket #10 cost (PR #20): builder unknown; total unknown'}]), {'include_costs': True}),
             ('null-credits', lambda t: t.write_costs([{'time': RECENT_ISO, 'credits': None}]), {'include_costs': True}),
-            ('openwiz-fail', lambda t: t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), {'include_costs': True, 'extra': {'FAKE_OPENWIZ_MODE': 'fail'}}),
-            ('openwiz-badjson', lambda t: t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), {'include_costs': True, 'extra': {'FAKE_OPENWIZ_MODE': 'badjson'}}),
-            ('openwiz-badschema', lambda t: t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), {'include_costs': True, 'extra': {'FAKE_OPENWIZ_MODE': 'badschema'}}),
-            ('openwiz-unavailable-lane', lambda t: (t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), t.openwiz_json.write_text(make_usage(unavailable_lanes()), encoding='utf-8')), {'include_costs': True}),
-            ('openwiz-missing', lambda t: t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), {'include_costs': True, 'include_openwiz': False}),
+            ('unavailable-history-lane', lambda t: t.write_history([history_row(NOW_ISO, status='unavailable')]), {}),
             ('corrupt-history', lambda t: (t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), t.write_history(['{not-json'])), {'include_costs': True}),
         ]
         for label, setup, kwargs in scenarios:
@@ -371,7 +384,7 @@ class TempoGateTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn('look #13: start held by gate tempo:', r.stdout, label)
                 self.assertIn('unknown', r.stdout.lower(), label)
-                self.assertNotIn('SYNTHETIC_SECRET_ERR', r.stdout + r.stderr)
+                self.assertFalse(t.net_log.exists(), label)
 
             with self.subTest(mode='agent-cap-only', case=label), tempfile.TemporaryDirectory() as tmp:
                 t = TempoEnv(tmp)
@@ -381,20 +394,7 @@ class TempoGateTests(unittest.TestCase):
                 r = t.run_gate(LINES, **kwargs)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual(r.stdout, LINES, label)
-                self.assertFalse(t.openwiz_log.exists(), label)
-
-        with self.subTest(mode='openwiz-timeout'), tempfile.TemporaryDirectory() as tmp:
-            t = TempoEnv(tmp)
-            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max spend per hour | 10 credits |\n')
-            t.write_costs([{'time': RECENT_ISO, 'credits': 1}])
-            r = t.run_gate(LINES, include_costs=True, extra={'FAKE_OPENWIZ_MODE': 'hang', 'LAUNCH_FLEET_TEMPO_USAGE_TIMEOUT': '1'})
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn('look #13: start held by gate tempo:', r.stdout)
-            self.assertIn('unknown', r.stdout.lower())
-            self.assertTrue(t.hang_pid.is_file())
-            pid = int(t.hang_pid.read_text(encoding='utf-8').strip())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
+                self.assertFalse(t.net_log.exists(), label)
 
     @catches('catches: tempo gate stopping, signalling, or editing any running agent or its runs record')
     def test_running_agents_never_stopped_signalled_or_edited(self):
@@ -433,7 +433,7 @@ class TempoGateTests(unittest.TestCase):
     def test_events_file_is_append_only_local_and_zero_network_calls(self):
         self.assertTrue(TEMPO.is_file(), 'missing tempo.py')
         tree = ast.parse(TEMPO.read_text(encoding='utf-8'))
-        forbidden = {'urllib', 'http', 'socket', 'requests', 'httpx', 'ssl', 'ftplib', 'smtplib'}
+        forbidden = {'urllib', 'http', 'socket', 'requests', 'httpx', 'ssl', 'ftplib', 'smtplib', 'subprocess'}
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -568,6 +568,127 @@ class TempoGateTests(unittest.TestCase):
             self.assertIn('+look #13: start held by gate tempo: agent cap reached: 1 of 1 agents running; tried again on the next wake',
                           r_hold.stdout)
             self.assertEqual([e['action'] for e in t.read_events()], ['raise'])
+
+    @catches('catches: runs-file refresh mid-wake clearing prior wake admissions and admitting more starts than Max agents (R2)')
+    def test_runs_file_refresh_retains_wake_admissions_and_reconciles_live_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n')
+            t.write_runs({})
+            probe = (
+                'import importlib.util, json, os, pathlib, sys\n'
+                'init = importlib.util.spec_from_file_location("gates", sys.argv[1])\n'
+                'g = importlib.util.module_from_spec(init); init.loader.exec_module(g)\n'
+                'sys.modules["gates"] = g\n'
+                'spec = importlib.util.spec_from_file_location("gates.tempo", sys.argv[2])\n'
+                'tempo = importlib.util.module_from_spec(spec); spec.loader.exec_module(tempo)\n'
+                'runs = pathlib.Path(os.environ["LAUNCH_FLEET_RUNS"])\n'
+                'r1 = repr(tempo.check({"number": 101}))\n'
+                'runs.write_text(json.dumps({"repo": "example/project", "runs": {"99": {"host": "local", "run": "r99", "stopped": True}}}))\n'
+                'r2 = repr(tempo.check({"number": 102}))\n'
+                'r3 = repr(tempo.check({"number": 103}))\n'
+                'runs.write_text(json.dumps({"repo": "example/project", "runs": {"101": {"host": "local", "run": "r101"}, "102": {"host": "vps", "run": "r102", "stopped": True}}}))\n'
+                'r4 = repr(tempo.check({"number": 104}))\n'
+                'r5 = repr(tempo.check({"number": 105}))\n'
+                'print(json.dumps([r1, r2, r3, r4, r5]))\n'
+            )
+            p = subprocess.run(
+                [sys.executable, '-I', '-c', probe, str(INIT), str(TEMPO)],
+                cwd=str(t.cwd),
+                env=t.env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out[0], 'ok()', out)
+            self.assertEqual(out[1], 'ok()', out)
+            self.assertIn('agent cap reached: 2 of 2', out[2], out)
+            self.assertEqual(out[3], 'ok()', out)
+            self.assertIn('agent cap reached: 2 of 2', out[4], out)
+
+    @catches('catches: usage history subtracting across plan resets, accepting 14-day baselines, stale current samples, or mid-hour top-ups (R5)')
+    def test_usage_history_requires_fresh_sample_same_plan_period_and_hourly_boundary(self):
+        cases = [
+            ('cross-plan-reset', [
+                history_row(HOUR_AGO_ISO, left_credits=100, resets_at=PRIOR_RESET_ISO),
+                history_row(NOW_ISO, left_credits=85, resets_at=CURRENT_RESET_ISO),
+            ]),
+            ('fourteen-day-old-baseline', [
+                history_row(VERY_OLD_ISO, left_credits=100, resets_at=CURRENT_RESET_ISO),
+                history_row(NOW_ISO, left_credits=85, resets_at=CURRENT_RESET_ISO),
+            ]),
+            ('two-hour-old-baseline', [
+                history_row(OLD_ISO, left_credits=100, resets_at=CURRENT_RESET_ISO),
+                history_row(NOW_ISO, left_credits=85, resets_at=CURRENT_RESET_ISO),
+            ]),
+            ('stale-current-sample', [
+                history_row(OLD_ISO, left_credits=100, resets_at=CURRENT_RESET_ISO),
+                history_row(HOUR_AGO_ISO, left_credits=85, resets_at=CURRENT_RESET_ISO),
+            ]),
+            ('mid-hour-top-up', [
+                history_row(HOUR_AGO_ISO, left_credits=100, resets_at=CURRENT_RESET_ISO),
+                history_row(RECENT_ISO, left_credits=120, resets_at=CURRENT_RESET_ISO),
+                history_row(NOW_ISO, left_credits=90, resets_at=CURRENT_RESET_ISO),
+            ]),
+            ('only-one-current-sample', [
+                history_row(NOW_ISO, left_credits=85, resets_at=CURRENT_RESET_ISO),
+            ]),
+        ]
+        for label, rows in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                t = TempoEnv(tmp)
+                t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max spend per hour | 10 credits |\n')
+                t.write_history(rows)
+                r = t.run_gate(LINES, include_costs=False)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('look #13: start held by gate tempo:', r.stdout, label)
+                self.assertIn('unknown', r.stdout.lower(), label)
+                self.assertNotIn('15.00', r.stdout, label)
+
+    @catches('catches: concurrent releases reading the tail before acquiring the append lock and writing duplicate lower events (R7)')
+    def test_concurrent_releases_append_single_lower_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n')
+            t.write_runs({'10': {'host': 'local', 'run': 'run-10'}, '11': {'host': 'vps', 'run': 'run-11'}})
+            t.run_gate(LINES)
+            self.assertEqual([e['action'] for e in t.read_events()], ['raise'])
+            t.write_runs({'10': {'host': 'local', 'run': 'run-10'}})
+            probe = (
+                'import importlib.util, json, sys, threading\n'
+                'init = importlib.util.spec_from_file_location("gates", sys.argv[1])\n'
+                'g = importlib.util.module_from_spec(init); init.loader.exec_module(g)\n'
+                'sys.modules["gates"] = g\n'
+                'spec = importlib.util.spec_from_file_location("gates.tempo", sys.argv[2])\n'
+                'tempo = importlib.util.module_from_spec(spec); spec.loader.exec_module(tempo)\n'
+                'barrier = threading.Barrier(2)\n'
+                'orig = tempo._read_last_event\n'
+                'def synced(*a, **kw):\n'
+                '    res = orig(*a, **kw)\n'
+                '    try:\n'
+                '        barrier.wait(timeout=0.5)\n'
+                '    except threading.BrokenBarrierError:\n'
+                '        pass\n'
+                '    return res\n'
+                'tempo._read_last_event = synced\n'
+                'ev = {"time": "2026-12-16T06:02:00Z", "reading": {"agents": 1}, "limit": {"max_agents": 2}, "action": "lower"}\n'
+                'sdir = tempo._state_dir()\n'
+                'threads = [threading.Thread(target=tempo._append_event, args=(sdir, ev)) for _ in range(2)]\n'
+                'for th in threads: th.start()\n'
+                'for th in threads: th.join()\n'
+            )
+            p = subprocess.run(
+                [sys.executable, '-I', '-c', probe, str(INIT), str(TEMPO)],
+                cwd=str(t.cwd),
+                env=t.env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual([e['action'] for e in t.read_events()], ['raise', 'lower'])
 
 
 if __name__ == '__main__':

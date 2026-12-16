@@ -242,6 +242,22 @@ class Command(unittest.TestCase):
                              ['select: changed: skills/alpha/x.py',
                               *(f"select: {n}: {'run' if n in (*ALWAYS, 'alpha') else 'skipped'}" for n in EVERY)])
 
+    def test_split_skills_select_all_command_and_part_shards(self):
+        shards = json.loads(subprocess.check_output([sys.executable, '-I', str(HERE / 'run.py'), '--list']))
+        for skill, count in [('launch-fleet', 14), ('install', 2)]:
+            with self.subTest(skill=skill), tempfile.TemporaryDirectory() as tmp:
+                root, git = self.repo(tmp)
+                folder = root / 'skills' / skill
+                folder.mkdir()
+                (folder / 'SKILL.md').write_text('# synthetic skill\n', encoding='utf-8')
+                subprocess.run([*git, 'add', '-A'], check=True)
+                subprocess.run([*git, 'commit', '-qm', 'head'], check=True)
+                p = self.run_select(root, '--event', 'pull_request', '--base', 'HEAD^', shards=shards)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                expected = [s for s in shards if s['skill'] == skill]
+                self.assertEqual(len(expected), count)
+                self.assertEqual(json.loads(p.stdout), [*shards[:2], *expected])
+
     def test_a_rename_selects_both_sides(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, git = self.repo(tmp)

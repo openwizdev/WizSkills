@@ -741,6 +741,34 @@ class Overflow(unittest.TestCase):
         self.assertIn('is not a runs file', err)
         self.assertEqual(p.runs.read_bytes(), before)
 
+    def test_overflow_rewrites_antigravity_only_for_local_and_wake_never_spills(self):
+        """catches: spilling from local to boat keeping agy instead of antigravity, or wake spilling on full."""
+        p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+        answers(p, local='full')
+        self.assertEqual(p.host('start', REPO, 7, 'antigravity', 'gemini-4-neon'), (0, 'started #7 on boat', ''))
+        self.assertEqual([(c['host'], c['input']['harness']) for c in p.calls()],
+                         [('local', 'agy'), ('boat', 'antigravity')])
+        answers(p, local='', boat='full')
+        code, out, _ = p.host('wake', REPO, 7)
+        self.assertEqual((code, out), (1, "%s: the boat driver refused #7's wake 3 times; next: %s" % (STOPPED, FULL)))
+        self.assertEqual([(c['host'], c['command']) for c in p.calls()[2:]], [('boat', 'wake')] * 3)
+        self.assertEqual(p.fleet_notes(7), [STOPPED])
+
+    def test_failed_runs_save_after_overflow_keeps_existing_runs_and_reports_unknown(self):
+        """catches: a failed runs.json save after overflow clobbering existing saved runs or reporting exit 0."""
+        p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+        self.assertEqual(p.host('start', REPO, 6, 'claude', 'm'), (0, 'started #6 on local', ''))
+        before = p.runs.read_bytes()
+        answers(p, local='full')
+        text = (p.dir / 'adapters/boat/driver').read_text()
+        (p.dir / 'adapters/boat/driver').write_text(
+            text.replace('FAKE_DRIVER_HOST=boat ', 'FAKE_DRIVER_HOST=boat FAKE_DRIVER_BREAK=%s '
+                         % shlex.quote(str(p.runs.parent))))
+        code, out, _ = p.host('start', REPO, 7, 'claude', 'm')
+        self.assertEqual(code, 1)
+        self.assertIn('unknown: #7 started on boat but its run was not saved', out)
+        self.assertEqual(p.runs.read_bytes(), before)
+
 
 class Version(unittest.TestCase):
     def test_the_installed_version_reads_plain_or_quoted(self):
@@ -985,6 +1013,22 @@ def start_inputs(p):
     return [(c['host'], c['input']) for c in p.calls() if c['command'] == 'start']
 
 
+def roster_answers(p, **modes):
+    for host, mode in modes.items():
+        env = {'FAKE_DRIVER_HOST': host, 'FAKE_EFFORT_MODE': 'takes'}
+        if mode == 'full':
+            env.update(FAKE_DRIVER_MODE='refuse', FAKE_DRIVER_NEXT=FULL)
+        elif mode == 'cant':
+            env['FAKE_EFFORT_MODE'] = 'cant'
+        elif mode:
+            env['FAKE_DRIVER_MODE'] = mode
+        folder = p.dir / 'adapters' / host
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'driver').write_text('#!/bin/sh\n%s exec "%s" -I "%s" "$@"\n' % (
+            ' '.join('%s=%s' % (k, shlex.quote(v)) for k, v in env.items()), sys.executable, EFFORT / 'driver.py'))
+        (folder / 'driver').chmod(0o755)
+
+
 class Roster(unittest.TestCase):
 
     def project(self, case, hosts, setting='Host: local\n'):
@@ -997,16 +1041,18 @@ class Roster(unittest.TestCase):
     def test_every_fixture_reads_picks_and_refuses_as_the_roster_contract_says(self):
         api = host_module()
         cases = sorted(path.parent.name for path in ROSTER.glob('*/case.json'))
-        self.assertEqual(cases, ['long-model', 'mixed', 'namespaced', 'no-roster', 'other-user', 'role-not-allowed',
-                                 'starting'])
+        self.assertEqual(cases, ['all-full', 'full', 'full-then-failed', 'long-model', 'mixed', 'namespaced',
+                                 'no-roster', 'other-user', 'role-not-allowed', 'starting'])
         for case in cases:
             with self.subTest(case):
                 want = json.loads((ROSTER / case / 'case.json').read_text())
                 entries = api.roster((ROSTER / case / 'fleet.md').read_text())
                 self.assertEqual(entries, want['roster'])
                 for p in want.get('picks', []):
-                    self.assertEqual(api.pick(entries, want['repository'], p['ticket'], p['role'], p['choice']),
-                                     {key: p[key] for key in ('pick', 'waits', 'look')}, p['ticket'])
+                    got = (api.pick(entries, want['repository'], p['ticket'], p['role'], p['choice'], p['full'])
+                           if 'full' in p else
+                           api.pick(entries, want['repository'], p['ticket'], p['role'], p['choice']))
+                    self.assertEqual(got, {key: p[key] for key in ('pick', 'waits', 'look')}, p['ticket'])
         refusals = json.loads((ROSTER / 'invalid/refusals.json').read_text())
         self.assertEqual(sorted(refusals), sorted(path.name for path in (ROSTER / 'invalid').glob('*.md')))
         for name, line in refusals.items():
@@ -1157,6 +1203,65 @@ class Roster(unittest.TestCase):
         after = self.shims(p)
         self.assertEqual({k: v for k, v in after.items() if k in running}, running)
         self.assertEqual(sorted(set(sum((v for k, v in after.items() if k not in running), []))), ['builder-9'])
+
+    def test_roster_full_moves_to_next_candidate_and_saves_its_driver(self):
+        """catches: Roster failing or retrying instead of passing a full start to the next candidate and saving it."""
+        p, repo = self.project('full', ('local', 'boat', 'cloudroom'))
+        roster_answers(p, local='full')
+        self.assertEqual(p.host('start', repo, 3101, 'claude', 'claude-opus-5-5', '--row', 'Builder'),
+                         (0, 'started #3101 on boat as Cloud sandbox via syn-owner, Opus 5.5 medium effort', ''))
+        self.assertEqual([(c['host'], c['command']) for c in p.calls() if c['command'] == 'start'],
+                         [('local', 'start'), ('boat', 'start')])
+        self.assertEqual(p.saved(), {'repo': repo, 'runs': {
+            '3101': {'host': 'boat', 'role': 'builder', 'run': 'boat-run-3101'}}})
+        self.assertEqual(p.github()['writes'], [])
+        self.assertEqual([(e['host'], e['command'], e['next']) for e in p.driver_log()], [('local', 'start', FULL)])
+        self.assertEqual(p.runs.with_name('driver-failures.log').stat().st_mode & 0o777, 0o600)
+        self.assertEqual(p.host('start', repo, 3104, 'codex', 'gpt-6.2-sol', 'review-ticket', '--row', 'Reviewer'),
+                         (0, 'started #3104 on cloudroom as Codex via syn-owner, Sol 6.2 medium effort', ''))
+        self.assertEqual(p.host('start', repo, 3101, 'claude', 'claude-opus-5-5', '--row', 'Builder'),
+                         (1, 'refused: #3101 already has a run on boat; wake or stop it instead', ''))
+        self.assertEqual(p.host('wake', repo, 3101), (0, 'woke #3101 on boat', ''))
+        self.assertEqual(p.host('stop', repo, 3101), (0, 'stopped #3101 on boat', ''))
+        self.assertEqual(p.saved()['runs']['3101'],
+                         {'host': 'boat', 'role': 'builder', 'run': 'boat-run-3101', 'stopped': True})
+
+    def test_roster_all_full_waits_with_exact_line_and_saves_nothing(self):
+        """catches: Roster reporting failed, retrying, or printing the wrong wait line when every candidate is full."""
+        p, repo = self.project('all-full', ('local', 'boat', 'cloudroom'))
+        roster_answers(p, local='full', boat='full')
+        self.assertEqual(p.host('start', repo, 3201, 'claude', 'claude-opus-5-5', '--row', 'Builder'),
+                         (1, 'roster: every entry for the builder role is full; the start waits', ''))
+        self.assertEqual([(c['host'], c['command']) for c in p.calls() if c['command'] == 'start'],
+                         [('local', 'start'), ('boat', 'start')])
+        self.assertEqual((p.saved(), p.github()['writes'], p.ticket(3201)), (None, [], []))
+        self.assertEqual([e['host'] for e in p.driver_log()], ['local', 'boat'])
+        self.assertEqual(p.host('start', repo, 3202, 'codex', 'gpt-6.2-sol', 'review-ticket', '--row', 'Reviewer'),
+                         (0, 'started #3202 on cloudroom as Codex via syn-owner, Sol 6.2 medium effort', ''))
+
+    def test_roster_full_then_failed_retries_and_reports_without_trying_later_candidate(self):
+        """catches: Roster skipping past a failing candidate after a full answer to try a third entry."""
+        p, repo = self.project('full-then-failed', ('local', 'boat', 'boat-spare', 'cloudroom'))
+        roster_answers(p, local='full', boat='refuse')
+        code, out, _ = p.host('start', repo, 3301, 'claude', 'claude-opus-5-5', '--row', 'Builder')
+        self.assertEqual((code, out), (1, "%s: the boat driver refused #3301's start 3 times; next: %s"
+                                       % (STOPPED, NEXT)))
+        self.assertEqual([(c['host'], c['command']) for c in p.calls() if c['command'] == 'start'],
+                         [('local', 'start'), ('boat', 'start'), ('boat', 'start'), ('boat', 'start')])
+        self.assertEqual((p.saved(), p.fleet_notes(3301)), (None, [STOPPED]))
+        self.assertEqual([first for first, _ in p.failures(3301)], [MARK])
+        self.assertEqual([(e['host'], e['next']) for e in p.driver_log()], [('local', FULL), ('boat', NEXT)])
+
+    def test_roster_overflow_checks_second_candidates_effort_capability(self):
+        """catches: Roster sending effort to a second candidate whose version omits effort."""
+        p, repo = self.project('full', ('local', 'boat', 'cloudroom'))
+        roster_answers(p, local='full', boat='cant')
+        code, out, _ = p.host('start', repo, 3105, 'claude', 'claude-opus-5-5', '--row', 'Builder')
+        self.assertEqual((code, out), (1, "stopped (driver can't set effort): the boat driver can't run claude at "
+                                          "medium effort"))
+        self.assertEqual([(c['host'], c['command']) for c in p.calls()],
+                         [('local', 'version'), ('local', 'start'), ('boat', 'version')])
+        self.assertEqual(p.saved(), None)
 
 
 class Effort(unittest.TestCase):

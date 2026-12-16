@@ -1,6 +1,8 @@
 import hashlib
 import json
 import os
+from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -178,15 +180,15 @@ class BundledWake(unittest.TestCase):
     def stage_skills(self, root, gates=None, include_init=True):
         skills = os.path.join(root, 'plugin cache', 'skills')
         scripts = os.path.join(skills, 'launch-fleet', 'scripts')
-        for rel in ('carried', 'github-app'):
-            os.makedirs(os.path.join(scripts, rel), exist_ok=True)
-        os.makedirs(os.path.join(skills, 'to-tickets'), exist_ok=True)
-        os.makedirs(os.path.join(skills, 'setup', 'scripts'), exist_ok=True)
-        for name in ('loop.sh', 'fleet.sh', 'records.py', 'budget.py'):
-            shutil.copy(os.path.join(HERE, name), os.path.join(scripts, name))
-        shutil.copy(os.path.join(HERE, 'carried', 'alarm.py'), os.path.join(scripts, 'carried', 'alarm.py'))
-        shutil.copy(os.path.join(HERE, 'github-app', 'agent-token.py'),
-                    os.path.join(scripts, 'github-app', 'agent-token.py'))
+        for rel in (os.path.join(scripts, 'carried'), os.path.join(scripts, 'github-app'),
+                    os.path.join(skills, 'to-tickets'), os.path.join(skills, 'setup', 'scripts')):
+            os.makedirs(rel, exist_ok=True)
+        for src, dst in (
+            ('loop.sh', 'loop.sh'), ('fleet.sh', 'fleet.sh'), ('records.py', 'records.py'),
+            ('budget.py', 'budget.py'), ('carried/alarm.py', 'carried/alarm.py'),
+            ('github-app/agent-token.py', 'github-app/agent-token.py'),
+        ):
+            shutil.copy(os.path.join(HERE, src), os.path.join(scripts, dst))
         for name in ('revision.sh', 'check-links.sh'):
             shutil.copy(os.path.join(HERE, '..', '..', 'to-tickets', name), os.path.join(skills, 'to-tickets', name))
         shutil.copy(os.path.join(HERE, '..', '..', 'setup', 'scripts', 'settings.py'),
@@ -212,10 +214,7 @@ class BundledWake(unittest.TestCase):
             f.write(bundle_text)
         syntax = subprocess.run(['sh', '-n', bundle_path], capture_output=True, text=True, timeout=30)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
-        bin_dir = os.path.join(work, 'bin')
-        remote = os.path.join(work, 'remote')
-        runtime = os.path.join(work, 'runtime')
-        state = os.path.join(work, 'state')
+        bin_dir, remote, runtime, state = [os.path.join(work, n) for n in ('bin', 'remote', 'runtime', 'state')]
         for d in (bin_dir, remote, runtime, state):
             os.makedirs(d, exist_ok=True)
         fix = os.path.join(HERE, 'fixtures')
@@ -224,44 +223,33 @@ class BundledWake(unittest.TestCase):
             f.write('#!/bin/sh\nexec "%s" -I -S "%s" "$@"\n' % (sys.executable, os.path.join(fix, 'gh.py')))
         os.chmod(gh_path, 0o755)
         subprocess.run(['git', '-C', remote, 'init', '-q'], check=True)
-        with open(os.path.join(remote, 'version'), 'w', encoding='utf-8') as f:
-            f.write('one\n')
+        (Path(remote) / 'version').write_text('one\n', encoding='utf-8')
         if fleet_md is not None:
-            fdir = os.path.join(remote, 'docs', 'agents')
-            os.makedirs(fdir, exist_ok=True)
-            with open(os.path.join(fdir, 'fleet.md'), 'w', encoding='utf-8') as f:
-                f.write(fleet_md)
+            fdir = Path(remote) / 'docs' / 'agents'
+            fdir.mkdir(parents=True, exist_ok=True)
+            (fdir / 'fleet.md').write_text(fleet_md, encoding='utf-8')
         subprocess.run(['git', '-C', remote, 'add', '-A'], check=True)
         subprocess.run(['git', '-C', remote, '-c', 'user.name=synthetic', '-c', 'user.email=synthetic@example.invalid',
                         'commit', '-qm', 'one'], check=True)
-        with open(os.path.join(fix, 'check.json'), encoding='utf-8') as f:
-            world = json.load(f)
+        world = json.loads((Path(fix) / 'check.json').read_text(encoding='utf-8'))
         for issue in world['issues']:
             if issue['number'] == 12:
                 issue['state'] = 'CLOSED'
                 issue['comments'].append({'id': 1202, 'at': '2026-11-01T11:05:00Z', 'body': 'launch-fleet: archived'})
-        pr22 = dict(world['pulls'][0], number=22, closes=[12], mergedAt='2026-11-01T11:00:00Z',
-                    files=[{'filename': 'src/store/store.rs', 'status': 'modified'}])
-        world['pulls'].append(pr22)
-        world_path = os.path.join(work, 'world.json')
-        with open(world_path, 'w', encoding='utf-8') as f:
-            json.dump(world, f)
-        env = dict(os.environ)
-        for k in ('GH_TOKEN', 'GITHUB_TOKEN', 'OPENWIZ_GITHUB_APP_KEY', 'OPENWIZ_TOKEN_SERVICE',
-                  'LAUNCH_FLEET_OVERLOAD_INPUT', 'LAUNCH_FLEET_OVERLOAD_STATE', 'LAUNCH_FLEET_OVERLOAD_SUPPLY',
-                  'LAUNCH_FLEET_REVISION', 'LAUNCH_FLEET_FLEET_MD', 'LAUNCH_FLEET_RUNS'):
-            env.pop(k, None)
+        world['pulls'].append(dict(world['pulls'][0], number=22, closes=[12], mergedAt='2026-11-01T11:00:00Z',
+                                   files=[{'filename': 'src/store/store.rs', 'status': 'modified'}]))
+        world_path = Path(work) / 'world.json'
+        world_path.write_text(json.dumps(world), encoding='utf-8')
+        env = {k: v for k, v in os.environ.items() if k not in (
+            'GH_TOKEN', 'GITHUB_TOKEN', 'OPENWIZ_GITHUB_APP_KEY', 'OPENWIZ_TOKEN_SERVICE',
+            'LAUNCH_FLEET_OVERLOAD_INPUT', 'LAUNCH_FLEET_OVERLOAD_STATE', 'LAUNCH_FLEET_OVERLOAD_SUPPLY',
+            'LAUNCH_FLEET_REVISION', 'LAUNCH_FLEET_FLEET_MD', 'LAUNCH_FLEET_RUNS',
+        )}
         env.update({
-            'PATH': bin_dir + os.pathsep + env.get('PATH', ''),
-            'GH_REPO': 'synthetic-owner/synthetic-repo',
-            'FAKE_GH_REMOTE': remote,
-            'FAKE_GH_WORLD': world_path,
-            'FAKE_GH_LOG': os.path.join(work, 'gh.log'),
-            'LAUNCH_FLEET_HOME': os.path.join(work, 'home'),
-            'LAUNCH_FLEET_CACHE': os.path.join(work, 'cache'),
-            'LAUNCH_FLEET_STATE_DIR': state,
-            'LAUNCH_FLEET_NOW': '1793534400',
-            'TMPDIR': runtime,
+            'PATH': bin_dir + os.pathsep + env.get('PATH', ''), 'GH_REPO': 'synthetic-owner/synthetic-repo',
+            'FAKE_GH_REMOTE': remote, 'FAKE_GH_WORLD': str(world_path), 'FAKE_GH_LOG': os.path.join(work, 'gh.log'),
+            'LAUNCH_FLEET_HOME': os.path.join(work, 'home'), 'LAUNCH_FLEET_CACHE': os.path.join(work, 'cache'),
+            'LAUNCH_FLEET_STATE_DIR': state, 'LAUNCH_FLEET_NOW': '1793534400', 'TMPDIR': runtime,
         })
         rev = subprocess.run(['sh', os.path.join(fix, 'revision.sh'), '10'], env=env,
                              capture_output=True, check=True).stdout
@@ -269,21 +257,18 @@ class BundledWake(unittest.TestCase):
         for issue in world['issues']:
             for c in issue.get('comments', []):
                 c['body'] = c['body'].replace('@@FP@@', fp)
-        with open(world_path, 'w', encoding='utf-8') as f:
-            json.dump(world, f)
+        world_path.write_text(json.dumps(world), encoding='utf-8')
         if runs_map is not None:
-            with open(os.path.join(state, 'runs.json'), 'w', encoding='utf-8') as f:
-                json.dump({'repo': 'synthetic-owner/synthetic-repo', 'runs': runs_map}, f)
-        p = subprocess.run(['sh', bundle_path], cwd=work, env=env, capture_output=True, text=True, timeout=120)
-        return p, runtime, state
+            (Path(state) / 'runs.json').write_text(
+                json.dumps({'repo': 'synthetic-owner/synthetic-repo', 'runs': runs_map}), encoding='utf-8')
+        return subprocess.run(['sh', bundle_path], cwd=work, env=env, capture_output=True, text=True, timeout=120), runtime, state
 
     @catches('catches: loop.sh --bundle omitting installed start gates or the runtime gates folder so a bundled wake still starts despite a holding gate')
     def test_bundled_wake_with_holding_gate_holds_start_and_prints_reason(self):
         with tempfile.TemporaryDirectory() as work:
             skills = self.stage_skills(work, gates={'b_ok.py': GATES['ok'], 'a_hold.py': GATES['hold']})
             gen = self.bundle(skills)
-            self.assertEqual(gen.returncode, 0, gen.stderr)
-            self.assertEqual(gen.stderr, '')
+            self.assertEqual((gen.returncode, gen.stderr), (0, ''))
             shutil.rmtree(os.path.join(work, 'plugin cache'))
             p, runtime, _ = self.run_bundled_wake(work, gen.stdout)
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -293,12 +278,11 @@ class BundledWake(unittest.TestCase):
 
     @catches('catches: a scheduled wake bundle with Tempo enabled offering starts at Max agents capacity')
     def test_bundled_wake_with_tempo_at_capacity_holds_start(self):
-        with open(os.path.join(HERE, 'gates', 'tempo.py'), encoding='utf-8') as f:
-            tempo_src = f.read()
+        tempo_src = (Path(HERE) / 'gates' / 'tempo.py').read_text(encoding='utf-8')
         with tempfile.TemporaryDirectory() as work:
             skills = self.stage_skills(work, gates={'tempo.py': tempo_src})
             gen = self.bundle(skills)
-            self.assertEqual(gen.returncode, 0, gen.stderr)
+            self.assertEqual((gen.returncode, gen.stderr), (0, ''))
             shutil.rmtree(os.path.join(work, 'plugin cache'))
             fleet_md = '# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 1 |\n'
             p, runtime, state = self.run_bundled_wake(
@@ -310,31 +294,27 @@ class BundledWake(unittest.TestCase):
                 'look #13: start held by gate tempo: agent cap reached: 1 of 1 agents running; tried again on the next wake\n',
             )
             self.assertEqual(os.listdir(runtime), [])
-            events = os.path.join(state, 'tempo', 'events.jsonl')
-            self.assertTrue(os.path.isfile(events))
-            with open(events, encoding='utf-8') as f:
-                row = json.loads(f.readline())
-            self.assertEqual(row['action'], 'raise')
-            self.assertEqual(row['limit'], {'max_agents': 1})
+            row = json.loads((Path(state) / 'tempo' / 'events.jsonl').read_text(encoding='utf-8').splitlines()[0])
+            self.assertEqual((row['action'], row['limit']), ('raise', {'max_agents': 1}))
 
     @catches('catches: loop.sh --bundle changing the generated bundle when no gate files are installed')
     def test_no_gate_files_bundle_matches_main_and_starts(self):
         with tempfile.TemporaryDirectory() as work:
-            s_none = self.stage_skills(os.path.join(work, 'none'), gates=None)
-            s_empty = self.stage_skills(os.path.join(work, 'empty'), gates={}, include_init=False)
-            s_init = self.stage_skills(os.path.join(work, 'init'), gates={'.hidden.py': GATES['hold']},
-                                       include_init=True)
-            b_none = self.bundle(s_none)
-            b_empty = self.bundle(s_empty)
-            b_init = self.bundle(s_init)
-            for res in (b_none, b_empty, b_init):
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(res.stderr, '')
-            self.assertEqual(b_none.stdout, b_empty.stdout)
-            self.assertEqual(b_none.stdout, b_init.stdout)
-            self.assertNotIn('mkdir -p "$runtime/skills/launch-fleet/scripts/gates"', b_none.stdout)
-            self.assertNotIn('cat > "$runtime/skills/launch-fleet/scripts/gates/', b_none.stdout)
-            p, runtime, _ = self.run_bundled_wake(os.path.join(work, 'run'), b_none.stdout)
+            bundles = [
+                self.bundle(self.stage_skills(os.path.join(work, 'none'), gates=None)),
+                self.bundle(self.stage_skills(os.path.join(work, 'empty'), gates={}, include_init=False)),
+                self.bundle(self.stage_skills(os.path.join(work, 'init'), gates={'.hidden.py': GATES['hold']},
+                                              include_init=True)),
+            ]
+            for res in bundles:
+                self.assertEqual((res.returncode, res.stderr), (0, ''))
+            self.assertEqual(bundles[0].stdout, bundles[1].stdout)
+            self.assertEqual(bundles[0].stdout, bundles[2].stdout)
+            bootstrap = bundles[0].stdout.split('cat > "$runtime/skills/launch-fleet/scripts/loop.sh"', 1)[0]
+            self.assertNotIn('launch-fleet/scripts/gates', bootstrap)
+            emitted = re.findall(r'^cat > "\$runtime/skills/([^"]+)" <<', bundles[0].stdout, re.M)
+            self.assertFalse(any(p.startswith('launch-fleet/scripts/gates/') for p in emitted), emitted)
+            p, runtime, _ = self.run_bundled_wake(os.path.join(work, 'run'), bundles[0].stdout)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout, 'start #13: W3: widget page (spec #10)\n')
             self.assertEqual(os.listdir(runtime), [])
@@ -342,28 +322,16 @@ class BundledWake(unittest.TestCase):
     @catches('catches: loop.sh --bundle emitting a partial or unsafe bundle when __init__.py is missing, a gate collides with the heredoc delimiter, or a gate filename or folder is unsafe or unreadable')
     def test_bundle_refuses_incomplete_or_unsafe_gates_without_output(self):
         with tempfile.TemporaryDirectory() as work:
-            s_no_init = self.stage_skills(os.path.join(work, 'no-init'), gates={'hold.py': GATES['hold']},
-                                          include_init=False)
-            r1 = self.bundle(s_no_init)
-            self.assertEqual(r1.returncode, 2)
-            self.assertEqual(r1.stdout, '')
-            self.assertIn('gates/__init__.py', r1.stderr)
-
-            s_delim = self.stage_skills(os.path.join(work, 'delim'),
-                                        gates={'hold.py': GATES['hold'] + '\nOPENWIZ_BUNDLED_HELPER_EOF\n'})
-            r2 = self.bundle(s_delim)
-            self.assertEqual(r2.returncode, 2)
-            self.assertEqual(r2.stdout, '')
-            self.assertIn('heredoc delimiter', r2.stderr)
-
-            for bad_name in ('bad name.py', '-bad.py'):
-                s_bad = self.stage_skills(os.path.join(work, 'bad-' + bad_name.replace(' ', '_')),
-                                          gates={bad_name: GATES['hold']})
-                r3 = self.bundle(s_bad)
-                self.assertEqual(r3.returncode, 2)
-                self.assertEqual(r3.stdout, '')
-                self.assertIn('unsafe gate filename', r3.stderr)
-
+            cases = [
+                ('no-init', {'hold.py': GATES['hold']}, False, 'gates/__init__.py'),
+                ('delim', {'hold.py': GATES['hold'] + '\nOPENWIZ_BUNDLED_HELPER_EOF\n'}, True, 'heredoc delimiter'),
+                ('bad-space', {'bad name.py': GATES['hold']}, True, 'unsafe gate filename'),
+                ('bad-dash', {'-bad.py': GATES['hold']}, True, 'unsafe gate filename'),
+            ]
+            for slug, gates, init, err_needle in cases:
+                res = self.bundle(self.stage_skills(os.path.join(work, slug), gates=gates, include_init=init))
+                self.assertEqual((res.returncode, res.stdout), (2, ''), slug)
+                self.assertIn(err_needle, res.stderr)
             if os.geteuid() != 0:
                 s_unreadable = self.stage_skills(os.path.join(work, 'unreadable'), gates={'hold.py': GATES['hold']})
                 gdir = os.path.join(s_unreadable, 'launch-fleet', 'scripts', 'gates')
@@ -372,8 +340,7 @@ class BundledWake(unittest.TestCase):
                     r4 = self.bundle(s_unreadable)
                 finally:
                     os.chmod(gdir, stat.S_IRWXU)
-                self.assertEqual(r4.returncode, 2)
-                self.assertEqual(r4.stdout, '')
+                self.assertEqual((r4.returncode, r4.stdout), (2, ''))
                 self.assertIn('gates', r4.stderr)
 
 

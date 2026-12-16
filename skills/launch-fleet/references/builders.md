@@ -11,7 +11,8 @@ Read this for a `start`, `reconcile start`, `check start`, `resume` or `reconcil
 
    ```sh
    brief=$(python3 -I "<this skill's folder>/scripts/brief.py" builder <ticket repo>#<N> --spec <spec file> --spec-hash <approved sha256>) || exit
-   room-cli thread spawn --parent-self --project "$ROOM_PROJECT_ID" --provider <harness> --model <model> --reasoning-level <effort> \
+   if [ -n "${ROOM_PROJECT_ID:-}" ]; then set -- --parent-self --project "$ROOM_PROJECT_ID"; else set -- --top-level; fi
+   room-cli thread spawn "$@" --provider <harness> --model <model> --reasoning-level <effort> \
      --title "#<N>: <ticket title>" \
      --prompt "$brief"
    ```

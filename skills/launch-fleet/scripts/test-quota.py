@@ -459,8 +459,9 @@ class QuotaLifecycleSyntheticHostTest(unittest.TestCase):
         text = BUILDERS_MD.read_text(encoding='utf-8')
         spawn_block = re.search(r'```sh\n(.*?)```', text, re.S)
         self.assertIsNotNone(spawn_block)
+        self.assertIn('${ROOM_PROJECT_ID:-}', spawn_block.group(1))
         self.assertIn('--parent-self --project "$ROOM_PROJECT_ID"', spawn_block.group(1))
-        self.assertNotIn('--top-level', spawn_block.group(1))
+        self.assertIn('--top-level', spawn_block.group(1))
         outcomes = text.split('### First-turn outcomes', 1)[1].split('**Claude plan-limit restart', 1)[0]
         self.assertIn('--top-level', outcomes)
         checking = text.split('**Checking**', 1)[1].split('\n\n', 1)[0]

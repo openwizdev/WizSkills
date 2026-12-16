@@ -21,6 +21,7 @@ GATES = {
     'odd': 'def check(start):\n    return True\n',
     'broken': 'def check(start:\n',
     'nocheck': 'X = 1\n',
+    'slow': 'import time\ndef check(start):\n    time.sleep(60)\n',
     'multiline': 'from gates import hold\ndef check(start):\n    return hold("first\\nsecond")\n',
 }
 
@@ -82,6 +83,18 @@ class Filter(unittest.TestCase):
         # catches: a syntax error or missing check() crashing the read or skipping the gate
         self.assertEqual(self.gated(['broken']), self.held('gate broken: could not be loaded'))
         self.assertEqual(self.gated(['nocheck']), self.held('gate nocheck: could not be loaded'))
+
+    def test_slow_gate_holds(self):
+        # catches: a hung gate hanging fleet.sh's read instead of holding the start
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, 'slow.py'), 'w') as f:
+                f.write(GATES['slow'])
+            shutil.copy(INIT, os.path.join(d, '__init__.py'))
+            code = 'import sys; sys.path.insert(0, %r); import gates; gates.LIMIT = 1; sys.exit(gates.main())' % os.path.dirname(d)
+            p = subprocess.run([sys.executable, '-I', '-c', code.replace("import gates", "import importlib; gates = importlib.import_module(%r)" % os.path.basename(d))],
+                               input=LINES, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, self.held('gate slow: timed out after 1 seconds'))
 
     def test_reason_stays_on_one_line(self):
         # catches: a reason with a newline forging a second due line

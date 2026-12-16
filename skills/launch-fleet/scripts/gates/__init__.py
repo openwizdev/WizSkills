@@ -10,15 +10,26 @@ fleet.sh pipes its due lines through this file only when a gate exists. Each
 ``start #N:`` line is checked by every gate in name order; the first hold
 turns the line into ``look #N: start held by gate <name>: <reason>``, which
 starts nothing, so the next wake prints the start again. Every other line
-passes through unchanged. A gate that fails to load, raises, or returns
-anything but ok() or hold() holds the start: gates fail closed.
+passes through unchanged. A gate that fails to load, raises, takes more
+than LIMIT seconds, or returns anything but ok() or hold() holds the start:
+gates fail closed.
 """
 import importlib.util
 import os
 import re
+import signal
 import sys
 
 START = re.compile(r'^start #([1-9][0-9]{0,8}): ')
+LIMIT = 10  # seconds per check() call; a slower gate holds the start
+
+
+class TimedOut(Exception):
+    pass
+
+
+def _alarm(signum, frame):
+    raise TimedOut()
 
 
 class Ok:
@@ -81,12 +92,19 @@ def verdict(gates, start):
     for name, check in gates:
         if check is None:
             return 'gate %s: could not be loaded' % name
+        previous = signal.signal(signal.SIGALRM, _alarm)
+        signal.alarm(LIMIT)
         try:
             result = check(dict(start))
+        except TimedOut:
+            return 'gate %s: timed out after %d seconds' % (name, LIMIT)
         except BaseException as e:
             if isinstance(e, KeyboardInterrupt):
                 raise
             return 'gate %s: failed (%s)' % (name, type(e).__name__)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
         if isinstance(result, Ok):
             continue
         if isinstance(result, Hold):

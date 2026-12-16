@@ -29,7 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1231
+CASES=1241
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -1879,6 +1879,34 @@ withdraw #13: its owned paths collide with #70, which is running or claimed firs
 EOF
 expect 'F6 frontier: a running bare .changeset/ ticket does not hide a ready bare .changeset/ ticket (#6103)' 0 check.json "$OWN13$OWNB"' merge12 | ownb(13; "`skills/launch-fleet/scripts/status.py` in `synthetic-owner/other-repo`\n- `.changeset/` in `synthetic-owner/other-repo` (new changeset file)") | ownb(70; "`skills/launch-fleet/scripts/github-app/` in `synthetic-owner/other-repo`\n- `.changeset/` (one new note in `synthetic-owner/other-repo`)") | say(70; 7005; "11:00"; "launch-fleet: started")' -- frontier <<EOF
 #13 W3: widget page
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on overlapping .changeset/*.md (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/*.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: a claim'"'"'s bare .changeset/ withdraws against a running .changeset/*.md (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/`\n- `.changeset/` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/*.md` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on overlapping ? and * globs (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/7?-*.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on overlapping dotted glob (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/7?.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on overlapping suffix glob (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/*-fix.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on bracket glob (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/[0-9]*.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: running bare .changeset/ withdraws a claim on overlapping ** glob (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/**/note.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 frontier: a running .changeset/*.md ticket hides a ready bare .changeset/ ticket (#6103 R1)' 0 check.json "$OWN13$OWNB"' merge12 | ownb(13; "`src/page/`\n- `.changeset/` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/*.md` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- frontier < /dev/null
+expect 'F6 claim: running bare .changeset/ does not collide with disjoint numbered glob (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/700-*.md` in `synthetic-owner/other-repo`") | ownb(70; "`.changeset/` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: a shared bare .changeset/ claim does not collide with a running explicit other changeset (#6103 R1)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`.changeset/` in `synthetic-owner/other-repo` (shared: one new note)") | ownb(70; "`.changeset/70-fix.md` in `synthetic-owner/other-repo`") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
+go #13
 EOF
 expect 'needs-info: a new question after the last one was asked' 0 check.json 'issue(12; .labels += ["needs-answer"]) | say(12; 1202; "11:00"; "Which store?") | say(12; 1203; "11:05"; "launch-fleet: asked the orchestrator") | say(12; 1204; "11:30"; "And one more thing?")' -- check <<EOF
 needs-info #12: a question for the orchestrator

@@ -881,6 +881,8 @@ def main(argv):
         given = dict({'repository': repo, 'ticket': int(n), 'skill': skill, 'harness': start_harness,
                       'model': start_model}, **({'effort': effort} if effort else {}))
         given.update(quota_start(repo, n, skill, row, given))
+        if host == 'local' and given['harness'] == 'antigravity':
+            given['harness'] = 'agy'
         if effort and 'effort' not in can(host):
             told(repo, n, host, given, False)
         if configured():

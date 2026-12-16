@@ -28,23 +28,27 @@ def endpoint(repo, number):
     return f'repos/{repo}'
 
 
+def active_lines(raw):
+    fence = None
+    comment = False
+    for line in raw.splitlines():
+        if fence:
+            if len(line.strip()) >= len(fence) and set(line.strip()) == {fence[0]}:
+                fence = None
+        elif comment or '<!--' in line:
+            comment = line.rfind('<!--') > line.rfind('-->') if '<!--' in line else '-->' not in line
+        elif marker := re.match(r' *(~{3,}|`{3,})', line):
+            fence = marker[1]
+        else:
+            yield line
+
+
 def policy(repo):
     raw = post.gh('api', '-H', 'Accept: application/vnd.github.raw+json',
                   f'repos/{repo}/contents/docs/agents/fleet.md')
     require(raw is not None, 'cannot read fleet settings')
-    lines = []
-    visible = []
-    fence = None
-    for line in raw.splitlines():
-        if fence:
-            if line.strip().rstrip(fence[0]) == '' and len(line.strip()) >= len(fence):
-                fence = None
-        elif marker := re.match(r' *(~{3,}|`{3,})', line):
-            fence = marker[1]
-        else:
-            visible.append(line)
-            if line.startswith(('Reap:', 'Reap missed beats:')):
-                lines.append(line)
+    visible = list(active_lines(raw))
+    lines = [line for line in visible if line.startswith(('Reap:', 'Reap missed beats:'))]
     modes = [x for x in lines if x.startswith('Reap:')]
     if not modes or modes == ['Reap: off']:
         return None

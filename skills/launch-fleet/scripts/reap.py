@@ -6,7 +6,8 @@ import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lease import CHECKED, WITHDRAWN, claim, comments, endpoint, main, policy, post, record_kinds, require, status
+from lease import (CHECKED, WITHDRAWN, active_lines, claim, comments, endpoint, main, policy, post,
+                   record_kinds, require, status)
 
 
 def reap(repo, ticket, target, number):
@@ -33,7 +34,7 @@ def reap(repo, ticket, target, number):
     closes = [f'Closes {repo}#{ticket}']
     if repo == target:
         closes.append(f'Closes #{ticket}')
-    links = [x for x in pr['body'].splitlines() if x.startswith('Closes ')]
+    links = [x for x in active_lines(pr['body']) if x.startswith('Closes ')]
     require(len(links) == 1 and links[0] in closes, 'wrong ticket link')
     head = pr['head']['sha']
     require(re.fullmatch('[0-9a-f]{40}', head), 'bad head')

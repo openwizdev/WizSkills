@@ -61,17 +61,20 @@ if rest[:1] == ['graphql']:
                 page = json.loads(json.dumps(page))
                 page['data']['repository']['pullRequest']['mergeQueueEntry']['headCommit'].pop('parents', None)
         if isinstance(pr, dict):
+            wants_database_id = bool(re.search(r'\bon\s+CheckRun\s*\{[^{}]*\bdatabaseId\b', query[0]))
             wants_completed = bool(re.search(r'\bon\s+CheckRun\s*\{[^{}]*\bcompletedAt\b', query[0]))
             wants_suite = bool(re.search(
                 r'\bon\s+CheckRun\s*\{[^{}]*\bcheckSuite\s*\{\s*(?:status\s+conclusion|conclusion\s+status)\s*\}',
                 query[0]))
             commits = ((pr.get('commits') or {}).get('nodes') or [])
-            if commits and (not wants_completed or not wants_suite):
+            if commits and (not wants_database_id or not wants_completed or not wants_suite):
                 page = json.loads(json.dumps(page))
                 for cn in ((page['data']['repository']['pullRequest'].get('commits') or {}).get('nodes') or []):
                     r = (cn.get('commit') or {}).get('statusCheckRollup') or {}
                     for item in ((r.get('contexts') or {}).get('nodes') or []):
                         if isinstance(item, dict) and item.get('__typename') == 'CheckRun':
+                            if not wants_database_id:
+                                item.pop('databaseId', None)
                             if not wants_completed:
                                 item.pop('completedAt', None)
                             if not wants_suite:
@@ -539,6 +542,154 @@ class Queue(unittest.TestCase):
                     f'wait {HEAD}: not green on it: ci ({conclusion})',
                     0,
                 )
+
+    def test_6199_same_second_checkrun_database_id_breaks_required_check_ties(self):
+        same_at = '2026-11-22T11:40:00Z'
+
+        def with_ci_runs(extra_runs):
+            value = fixture('2253-green-again')
+            nodes = contexts(value)['nodes']
+            nodes[:] = [r for r in nodes if not (r.get('name') == 'ci' and r.get('startedAt') == same_at)]
+            nodes.extend(extra_runs)
+            return value
+
+        for order_name, runs in (
+            ('cancelled-then-success', [
+                {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'CANCELLED', 'startedAt': same_at},
+                {'__typename': 'CheckRun', 'databaseId': 102, 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'SUCCESS', 'startedAt': same_at},
+            ]),
+            ('success-then-cancelled', [
+                {'__typename': 'CheckRun', 'databaseId': 102, 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'SUCCESS', 'startedAt': same_at},
+                {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'CANCELLED', 'startedAt': same_at},
+            ]),
+        ):
+            with self.subTest(case=order_name,
+                              catches='queue.py refuses same-second CANCELLED+SUCCESS CheckRuns as unknown instead of picking higher databaseId'):
+                self.log.write_text('')
+                self.verdict(
+                    with_ci_runs(runs),
+                    f'requeue {HEAD}: every required check ran again after the removal and is green',
+                    0,
+                )
+
+        for order_name, runs in (
+            ('success-then-failure', [
+                {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'SUCCESS', 'startedAt': same_at},
+                {'__typename': 'CheckRun', 'databaseId': 102, 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'FAILURE', 'startedAt': same_at},
+            ]),
+            ('failure-then-success', [
+                {'__typename': 'CheckRun', 'databaseId': 102, 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'FAILURE', 'startedAt': same_at},
+                {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'SUCCESS', 'startedAt': same_at},
+            ]),
+        ):
+            with self.subTest(case=order_name,
+                              catches='queue.py admits a same-second older SUCCESS over a newer FAILURE CheckRun'):
+                self.log.write_text('')
+                self.verdict(with_ci_runs(runs), f'wait {HEAD}: not green on it: ci (FAILURE)', 0)
+
+        with self.subTest(case='duplicate-database-id-disagrees-unknown',
+                          catches='queue.py accepts conflicting conclusions with identical databaseId instead of failing closed'):
+            self.log.write_text('')
+            self.unknown(with_ci_runs([
+                {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'CANCELLED', 'startedAt': same_at},
+                {'__typename': 'CheckRun', 'databaseId': 101, 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'SUCCESS', 'startedAt': same_at},
+            ]), 'ci')
+
+        with self.subTest(case='mixed-missing-database-id-disagrees-unknown',
+                          catches='queue.py drops an un-numbered same-second run instead of failing closed'):
+            self.log.write_text('')
+            self.unknown(with_ci_runs([
+                {'__typename': 'CheckRun', 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'CANCELLED', 'startedAt': same_at},
+                {'__typename': 'CheckRun', 'databaseId': 102, 'name': 'ci', 'status': 'COMPLETED',
+                 'conclusion': 'SUCCESS', 'startedAt': same_at},
+            ]), 'ci')
+
+        for label, bad_id in (
+            ('none', None),
+            ('bool-true', True),
+            ('bool-false', False),
+            ('string', '101'),
+            ('zero', 0),
+            ('negative', -5),
+            ('float', 1.5),
+        ):
+            with self.subTest(case=f'malformed-database-id-{label}',
+                              catches=f'queue.py accepts malformed databaseId ({label}) instead of failing closed'):
+                self.log.write_text('')
+                self.unknown(with_ci_runs([
+                    {'__typename': 'CheckRun', 'databaseId': bad_id, 'name': 'ci', 'status': 'COMPLETED',
+                     'conclusion': 'SUCCESS', 'startedAt': same_at},
+                ]), 'check')
+
+        with self.subTest(case='status-context-with-database-id-unknown',
+                          catches='queue.py accepts unexpected databaseId on StatusContext instead of failing closed'):
+            self.log.write_text('')
+            value = fixture('2253-green-again')
+            contexts(value)['nodes'].append({
+                '__typename': 'StatusContext', 'context': 'external', 'state': 'SUCCESS',
+                'createdAt': same_at, 'databaseId': 101,
+            })
+            self.unknown(value, 'check')
+
+    def test_6199_same_second_merge_group_cancelled_duplicate_uses_database_id(self):
+        same_at = '2026-11-22T09:50:00Z'
+        requeue_line = (f'requeue {HEAD}: every required check is green on it, '
+                        'and its failed runs in the merge group were cancelled duplicates')
+        wait_line = (f'wait {HEAD}: branch_protection_failure at 2026-11-22T10:00:03Z may still stand: '
+                     'ci, privacy, web-test last ran before it')
+
+        def with_group_changelog(entries):
+            value = fixture('group-duplicates')
+            nodes = contexts(value)['nodes']
+            nodes[:] = [r for r in nodes if not (r.get('name') == 'changelog' and r.get('startedAt') >= '2026-11-22T09:49:14Z')]
+            nodes.extend(entries)
+            return value
+
+        with self.subTest(case='same-second-cancelled-then-higher-id-success-requeues',
+                          catches='queue.py stalls merge-group cancelled-duplicate recovery on same-second startedAt'):
+            self.log.write_text('')
+            self.verdict(with_group_changelog([
+                {'__typename': 'CheckRun', 'databaseId': 201, 'name': 'changelog', 'status': 'COMPLETED',
+                 'conclusion': 'CANCELLED', 'startedAt': same_at},
+                {'__typename': 'CheckRun', 'databaseId': 202, 'name': 'changelog', 'status': 'COMPLETED',
+                 'conclusion': 'SUCCESS', 'startedAt': same_at},
+            ]), requeue_line, 0)
+
+        for label, entries in (
+            ('reversed-database-id-waits', [
+                {'__typename': 'CheckRun', 'databaseId': 201, 'name': 'changelog', 'status': 'COMPLETED',
+                 'conclusion': 'SUCCESS', 'startedAt': same_at},
+                {'__typename': 'CheckRun', 'databaseId': 202, 'name': 'changelog', 'status': 'COMPLETED',
+                 'conclusion': 'CANCELLED', 'startedAt': same_at},
+            ]),
+            ('equal-database-id-waits', [
+                {'__typename': 'CheckRun', 'databaseId': 201, 'name': 'changelog', 'status': 'COMPLETED',
+                 'conclusion': 'CANCELLED', 'startedAt': same_at},
+                {'__typename': 'CheckRun', 'databaseId': 201, 'name': 'changelog', 'status': 'COMPLETED',
+                 'conclusion': 'SUCCESS', 'startedAt': same_at},
+            ]),
+            ('missing-database-id-waits', [
+                {'__typename': 'CheckRun', 'name': 'changelog', 'status': 'COMPLETED',
+                 'conclusion': 'CANCELLED', 'startedAt': same_at},
+                {'__typename': 'CheckRun', 'name': 'changelog', 'status': 'COMPLETED',
+                 'conclusion': 'SUCCESS', 'startedAt': same_at},
+            ]),
+        ):
+            with self.subTest(case=label,
+                              catches=f'queue.py treats {label} as a superseded cancelled duplicate instead of waiting'):
+                self.log.write_text('')
+                self.verdict(with_group_changelog(entries), wait_line, 0)
 
 
 if __name__ == '__main__':

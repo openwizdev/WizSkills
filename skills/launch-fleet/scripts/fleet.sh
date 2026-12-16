@@ -1549,6 +1549,9 @@ def repo_checks($p):
     else null end;
 def required_ci($checks):
   if $checks == null or ($checks | length) == 0 then "unreadable"
+  # #6070: no check run and no status context at all is "none", never green:
+  # GitHub also gives no rollup while CI starts or when a trigger failed.
+  elif . == null or (.contexts.nodes | if type == "array" then length else 0 end) == 0 then "none"
   else
     . as $r
     | [$checks[] as $n
@@ -2310,7 +2313,10 @@ def ticket_lines_now($s): . as $t
            | ($verdict != null and $verdict.verdict == "APPROVE" and $verdict.commit == $head) as $approved
            | ($verdict != null and $verdict.verdict == "CHANGES" and $verdict.commit == $head) as $changes
            | [$p.comments.nodes[] | select(.body | has_head_verdict($head)) | .databaseId] as $reported
-           | if ($handback | not) and ($approved | not) and ($changes | not) and $ci != "failed" then
+           # #6070: a head with no checks at all says so on every wake; below
+           # it is held as a pending head is (no review, no merge).
+           | (if $ci == "none" then "no CI: \($p.repository.nameWithOwner // $W.repo)#\($p.number): the repository runs no pull request checks" else empty end),
+             if ($handback | not) and ($approved | not) and ($changes | not) and $ci != "failed" then
                if $ci == "green" and ($c.committedDate | type) == "string"
                   and ((try ($W.now - ($c.committedDate | fromdateiso8601)) catch -1) >= 7200) then
                  look($p.number; $rs; "CI is green at \($head) without a green commit subject; confirm hand-back or add green to the head subject")

@@ -1,5 +1,5 @@
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
@@ -14,6 +14,8 @@ GRAPH_TICKET_KEYS = {
 }
 REPO_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 UTC_RE = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$')
+MAX_GRAPH_AGE_SECONDS = 900
+MAX_GRAPH_FUTURE_SECONDS = 60
 
 
 def load_width():
@@ -26,14 +28,13 @@ def load_width():
     return module
 
 
-def valid_utc(value):
+def parse_utc(value):
     if not isinstance(value, str) or not UTC_RE.fullmatch(value):
-        return False
+        return None
     try:
-        datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ')
+        return datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
     except ValueError:
-        return False
-    return True
+        return None
 
 
 def valid_state(value):
@@ -73,11 +74,21 @@ def valid_graph_ticket(row, spec):
 
 def load_live_graph(graph_path, spec, tickets, rev_hashes, width):
     raw = json.loads(graph_path.read_text(encoding='utf-8'), object_pairs_hook=object_once)
+    read_at = parse_utc(raw.get('read_at')) if isinstance(raw, dict) else None
     if (not isinstance(raw, dict) or raw.keys() != GRAPH_KEYS
             or raw['schema'] != 'openwiz.plan-links.v1' or raw['kind'] != 'graph'
             or not isinstance(raw['repo'], str) or not REPO_RE.fullmatch(raw['repo'])
-            or not valid_utc(raw['read_at'])):
+            or read_at is None):
         raise ValueError('graph must be a valid openwiz.plan-links.v1 graph record')
+    age = (datetime.now(timezone.utc) - read_at).total_seconds()
+    if age > MAX_GRAPH_AGE_SECONDS:
+        raise ValueError(
+            f'graph read_at is stale ({int(age)}s old; max {MAX_GRAPH_AGE_SECONDS}s); rerun check-links.sh --read'
+        )
+    if age < -MAX_GRAPH_FUTURE_SECONDS:
+        raise ValueError(
+            f'graph read_at is in the future ({int(-age)}s ahead; max {MAX_GRAPH_FUTURE_SECONDS}s)'
+        )
     source = raw['source']
     if (not isinstance(source, dict) or source.keys() != {'kind', 'spec'}
             or source['kind'] != 'spec' or not issue_number(source['spec'])
@@ -164,7 +175,7 @@ def check_width(spec, tickets, rev_hashes, graph_path, drafts_path, fleet_path, 
     if graph_path is not None and drafts_path is not None:
         raise ValueError('cannot combine --graph and --drafts')
     if graph_path is None and drafts_path is None:
-        raise ValueError('plan approval requires --graph with a live graph (or --drafts with no external blockers)')
+        raise ValueError('plan approval requires --graph with a live graph')
     width = load_width()
     verified, graph_repo = (
         load_live_graph(graph_path, spec, tickets, rev_hashes, width)
@@ -172,6 +183,8 @@ def check_width(spec, tickets, rev_hashes, graph_path, drafts_path, fleet_path, 
     )
     _, lines = width.gate(verified, fleet_path=fleet_path or Path('docs/agents/fleet.md'),
                           override=override, default_repo=default_repo or graph_repo)
+    if graph_path is None and override is None and any(row['blockers'] for row in tickets):
+        raise ValueError('cannot verify ticket states from drafts when blockers exist; pass --graph with a live graph')
     return lines
 
 

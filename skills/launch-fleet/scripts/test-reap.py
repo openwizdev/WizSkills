@@ -39,6 +39,33 @@ class Reaper(unittest.TestCase):
             reap.reap(*ARGS)
         self.assertEqual(self.w.actions, [('POST', 'repos/demo/code/issues/9/comments')])
 
+    def test_success(self):
+        bug = 'catches: a successful reap doing more work on the next wake'
+        self.assertEqual(reap.reap(*ARGS), 'requeued', bug)
+        self.assertEqual(reap.reap(*ARGS), 'already reaped', bug)
+        self.assertEqual(len(self.w.actions), 4)
+        self.assertEqual(self.w.pr['state'], 'closed')
+
+    def test_finish_receipt(self):
+        bug = 'catches: losing the completion edit after withdrawal leading to another close'
+        self.w.lost_edit = True
+        with self.assertRaises(reap.post.Stop, msg=bug):
+            reap.reap(*ARGS)
+        self.w.lost_edit = False
+        self.assertEqual(reap.reap(*ARGS), 'requeued')
+        self.assertEqual(self.w.actions[3:], [('PATCH', 'repos/demo/code/issues/comments/10')] * 2)
+
+    def test_wrong_target(self):
+        bug = 'catches: selecting a different branch or ticket by number alone'
+        for key, value in [('body', 'Closes demo/work#70'), ('body', '```\nCloses demo/work#7\n```'),
+                           ('head', dict(ref='other', sha='a'*40))]:
+            old = self.w.pr[key]
+            self.w.pr[key] = value
+            with self.assertRaises(ValueError, msg=bug):
+                reap.reap(*ARGS)
+            self.w.pr[key] = old
+        self.assertEqual(self.w.actions, [])
+
     def test_actions(self):
         bug = 'catches: repeated comments, wrong claim withdrawn or branch deletion on retry'
         w = self.w

@@ -32,10 +32,10 @@ class World:
         self.fleet = ON
         self.ticket = [row(1, START), row(2, NOTE, '2020-01-01T00:20:00Z')]
         self.comments = []
-        self.pr = dict(number=9, user=dict(type='Bot', login=BOT), head=dict(ref='work', sha='a'*40),
+        self.pr = dict(number=9, base=dict(ref='main'), user=dict(type='Bot', login=BOT), head=dict(ref='work', sha='a'*40),
                        body='Closes demo/work#7', state='open', merged=False, created_at='2020-01-01T00:30:00Z')
         self.actions = []
-        self.lost = self.partial = self.beat = False
+        self.lost = self.partial = self.beat = self.lost_edit = False
         for name, value in [('gh', self.read), ('write', self.write)]:
             mock = patch.object(lease.post, name, value)
             mock.start()
@@ -73,6 +73,8 @@ class World:
                 self.ticket[1]['updated_at'] = '2099-01-01T00:00:00Z'
             return json.dumps(rows[-1])
         if method == 'PATCH' and '/issues/comments/' in path:
+            if self.lost_edit and path.endswith('/10'):
+                return None
             item = self.comment(path)
             item['body'] = field.removeprefix('body=')
             return json.dumps(item)
@@ -94,10 +96,22 @@ class Lease(unittest.TestCase):
         self.assertEqual(w.ticket[2]['body'], LINE.replace('T01', 'T02'))
         self.assertEqual(w.ticket[0]['body'], START)
 
+    def test_claim(self):
+        bug = 'catches: first lease missing without a status note or a poll shortening a newer lease'
+        w = World(self)
+        w.ticket.pop()
+        w.fleet = FLEET + 'Reap: on'
+        self.assertEqual(lease.renew('demo/work', 7), 'launch-fleet: lease syn[bot] until 2020-01-01T00:30:00Z', bug)
+        w.ticket[-1]['body'] = LINE
+        with self.assertRaises(ValueError):
+            lease.renew('demo/work', 7)
+        self.assertEqual(len(w.actions), 1)
+
     def test_off(self):
         bug = 'catches: missing or ambiguous opt-in enabling writes'
         w = World(self)
-        for w.fleet in (FLEET, '', FLEET + 'Reap: off', FLEET + '```\nReap: on\n```'):
+        for w.fleet in (FLEET, '', FLEET + 'Reap: off', FLEET + '<!--\nReap: on\n--> ',
+                        FLEET + '```\nReap: on\n```'):
             self.assertEqual(lease.renew('demo/work', 7), 'dry run', bug)
         for w.fleet in (None, ON + 'Reap: on', ON.replace(': 4', ': 0')):
             with self.assertRaises(ValueError):

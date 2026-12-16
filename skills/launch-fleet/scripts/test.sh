@@ -3372,6 +3372,7 @@ start #41: G1: gadget reader (spec #40)
 start #45: G5: gadget import (spec #40)
 needs-info #47: a question for the orchestrator
 check start #48: thread thr_syn48, no branch 30 minutes after the start
+no CI: synthetic-owner/synthetic-repo#99: the repository runs no pull request checks
 start #55: G11: gadget filter (spec #40; retry after "start refused: plan limit reached")
 look #40: open sub-issue #57 is not in the approved plan
 look #40: planned #43 is closed without a verified merge
@@ -3420,6 +3421,7 @@ start #41: G1: gadget reader (spec #40)
 start #45: G5: gadget import (spec #40)
 needs-info #47: a question for the orchestrator
 check start #48: thread thr_syn48, no branch 30 minutes after the start
+no CI: synthetic-owner/synthetic-repo#99: the repository runs no pull request checks
 start #55: G11: gadget filter (spec #40; retry after "start refused: plan limit reached")
 look #40: open sub-issue #57 is not in the approved plan
 look #40: planned #43 is closed without a verified merge
@@ -3433,6 +3435,7 @@ start #41: G1: gadget reader (spec #40)
 start #45: G5: gadget import (spec #40)
 needs-info #47: a question for the orchestrator
 check start #48: thread thr_syn48, no branch 30 minutes after the start
+no CI: synthetic-owner/synthetic-repo#99: the repository runs no pull request checks
 start #55: G11: gadget filter (spec #40; retry after "start refused: plan limit reached")
 look #40: open sub-issue #57 is not in the approved plan
 look #40: planned #43 is closed without a verified merge

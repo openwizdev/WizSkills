@@ -45,49 +45,64 @@ def one_line(text):
     return text[:200] or 'no reason given'
 
 
+def bounded(fn):
+    previous = signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(LIMIT_SECONDS)
+    try:
+        return fn()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def guarded(fn):
+    try:
+        return bounded(fn)
+    except TimedOut:
+        return 'timed out after %d seconds' % LIMIT_SECONDS
+    except BaseException as e:
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        return 'failed (%s)' % type(e).__name__
+
+
+def load(folder, name):
+    spec = importlib.util.spec_from_file_location('gates.' + name, os.path.join(folder, name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    check = getattr(module, 'check', None)
+    return check if callable(check) else None
+
+
 def discover(folder):
     try:
         names = sorted(n[:-3] for n in os.listdir(folder)
                        if n.endswith('.py') and n != '__init__.py' and not n.startswith('.'))
     except OSError:
-        return [('gates', None)]
+        return [('gates', 'could not be loaded')]
     gates = []
     for name in names:
-        try:
-            spec = importlib.util.spec_from_file_location('gates.' + name, os.path.join(folder, name + '.py'))
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            check = getattr(module, 'check', None)
-            gates.append((name, check if callable(check) else None))
-        except BaseException as e:
-            if isinstance(e, KeyboardInterrupt):
-                raise
-            gates.append((name, None))
+        check = guarded(lambda: load(folder, name))
+        if check is None or (isinstance(check, str) and not check.startswith('timed out')):
+            check = 'could not be loaded'
+        gates.append((name, check))
     return gates
+
+
+def judge(check, start):
+    result = check(dict(start))
+    if isinstance(result, Ok):
+        return None
+    if isinstance(result, Hold):
+        return one_line(result.reason)
+    return 'returned neither ok() nor hold()'
 
 
 def verdict(gates, start):
     for name, check in gates:
-        if check is None:
-            return 'gate %s: could not be loaded' % name
-        previous = signal.signal(signal.SIGALRM, _alarm)
-        signal.alarm(LIMIT_SECONDS)
-        try:
-            result = check(dict(start))
-        except TimedOut:
-            return 'gate %s: timed out after %d seconds' % (name, LIMIT_SECONDS)
-        except BaseException as e:
-            if isinstance(e, KeyboardInterrupt):
-                raise
-            return 'gate %s: failed (%s)' % (name, type(e).__name__)
-        finally:
-            signal.alarm(0)
-            signal.signal(signal.SIGALRM, previous)
-        if isinstance(result, Ok):
-            continue
-        if isinstance(result, Hold):
-            return 'gate %s: %s' % (name, one_line(result.reason))
-        return 'gate %s: returned neither ok() nor hold()' % name
+        reason = check if isinstance(check, str) else guarded(lambda: judge(check, start))
+        if reason is not None:
+            return 'gate %s: %s' % (name, reason)
     return None
 
 

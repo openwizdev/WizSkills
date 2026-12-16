@@ -599,10 +599,13 @@ def write(args, now, beat=False, out=sys.stdout, retry_of=None):
             time.sleep(1)
             return write(args, datetime.now(timezone.utc), beat, out, retry_of=own)
         if beat:
-            if args.floor is None:
+            unverified = getattr(args, 'unverified', None)
+            if getattr(args, 'floor', None) is None or unverified is None or dict(own[1], time=None) != unverified:
                 args.floor = own[1]['time']
             state = args.state = fields['state']
         made = send('PATCH', f'repos/{repo}/issues/comments/{own[0]}', {'body': text})
+        if beat:
+            args.unverified = dict(fields, time=None)
         note_id, verb = own[0], 'edited'
     else:
         first = holder(found, kind, now)
@@ -637,6 +640,20 @@ def write(args, now, beat=False, out=sys.stdout, retry_of=None):
                     send('PATCH', f'repos/{repo}/issues/comments/{note_id}', {'body': body(prior)})
                 raise Stop(f'note {note_id} was {prior["state"].split(" ")[0]} before this edit landed; '
                            'the release is put back')
+            if beat and prior and prior['state'] in CLAIMING and dict(prior, time=None) != dict(own[1], time=None):
+                if mine is None:
+                    raise Failed(f'note {note_id} was edited over a concurrent update but not read back')
+                if mine[1] != fields:
+                    if mine[1]['state'] not in CLAIMING:
+                        raise Stop(f'note {note_id} is {mine[1]["state"].split(" ")[0]}: a heartbeat never reopens it')
+                    step_down(found, note_id, kind, mine[1], repo)
+                    args.unverified = None
+                    return mine[1]
+                step_down(found, note_id, kind, prior, repo)
+                send('PATCH', f'repos/{repo}/issues/comments/{note_id}', {'body': body(prior)})
+                args.unverified = None
+                print(f'#{n}: {kind} {prior["state"]}, status note {note_id} {verb}', file=out)
+                return prior
         if mine is None or mine[1] != fields:
             raise Failed(f'note {note_id} was {verb} but not read back')
         if verb == 'posted' and args.state in CLAIMING:
@@ -658,6 +675,8 @@ def write(args, now, beat=False, out=sys.stdout, retry_of=None):
                 asked = (made, fields, author) if (verb == 'edited' and own[1]['state'] == 'asking'
                                                    and args.state in ('working', 'done')) else None
                 report = take_own(repo, n, login, labels, asked, locked)
+    if beat:
+        args.unverified = None
     print(f'#{n}: {kind} {state}, status note {note_id} {verb}', file=out)
     for line in report:
         print(line, file=out)
@@ -695,6 +714,7 @@ def run(args):
         refuse('note', 'not a comment id')
     every = int(args.every)
     args.floor = None
+    args.unverified = None
     ok_at = time.monotonic()
     try:
         args.floor = heartbeat(args, ok_at)
@@ -702,6 +722,7 @@ def run(args):
         raise Stop(f'note {args.note} could not be kept live inside the lease; the command was not started')
     except Stop as error:
         raise Stop(f'{error}; the command was not started')
+    ok_at = time.monotonic()
     try:
         proc = subprocess.Popen(command, start_new_session=True)
     except OSError as error:

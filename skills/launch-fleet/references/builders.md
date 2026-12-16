@@ -1,6 +1,6 @@
 # Builders
 
-Read this for a `start`, `reconcile start`, `check start`, `resume` or `reconcile resume` line, a refused probe, or a Claude plan-limit restart. The builder brief is `python3 -I scripts/brief.py builder <ticket repo>#<N> --spec <spec file> --spec-hash <approved sha256>`, with the ticket's tracker repository as OWNER/NAME. `<spec file>` holds the ticket's spec as `gh api repos/<owner>/<repo>/issues/<S>` prints it, and `<approved sha256>` is the `spec #<S> body sha256` line of the revision text in the spec's latest plan approval; without both, or when the spec changed since that approval, `brief.py` refuses and nothing starts (#6001).
+Read this for a `start`, `reconcile start`, `check start`, `resume` or `reconcile resume` line, a refused probe, or a Claude plan-limit restart. The builder brief is `python3 -I scripts/brief.py builder <ticket repo>#<N> --spec <spec file> --spec-hash <approved sha256>`, with the ticket's tracker repository as OWNER/NAME. `<spec file>` holds the ticket's spec as `gh api repos/<owner>/<repo>/issues/<S>` prints it, and `<approved sha256>` is the `spec #<S> body sha256` line of the revision text in the spec's latest plan approval; without both, or when the spec changed since that approval, `brief.py` refuses and nothing starts: make the brief before any start, never inside the start command, and start nothing when it exits non-zero (#6001).
 
 ## 3. Builders
 
@@ -10,10 +10,13 @@ Read this for a `start`, `reconcile start`, `check start`, `resume` or `reconcil
 2. **Start it,** checking `openwiz-bench route --json` first when `openwiz-bench` is on `PATH`: class `small` for an exact `polish`, `huntr` or `proposal` label and `build` otherwise, using `routing.<class>.spawn` — or `explore.spawn` on every `explore.every`th start of that class when `routing.<class>.explore` is set, so the other model stays measured — in place of `ops-starts.py flags`. If `openwiz-bench` is missing or its read fails or refuses, fall back to the flags `python3 -I "<this skill's folder>/scripts/ops-starts.py" flags --repo <owner>/<repo> small_builder` prints for an exact `polish`, `huntr` or `proposal` label, otherwise `flags --repo <owner>/<repo> builder` (the Models table's Small builder or Builder, read from the default branch at this start; the older `## Builder for small tickets` or `## Builder` without one); a failed read never blocks a start, and reviewer and fixer starts are unchanged. Pass the ticket in its title, and the one-line brief `brief.py builder` prints, the same for every builder:
 
    ```sh
+   brief=$(python3 -I "<this skill's folder>/scripts/brief.py" builder <ticket repo>#<N> --spec <spec file> --spec-hash <approved sha256>) || exit
    room-cli thread spawn --top-level --provider <harness> --model <model> --reasoning-level <effort> \
      --title "#<N>: <ticket title>" \
-     --prompt "$(python3 -I "<this skill's folder>/scripts/brief.py" builder <ticket repo>#<N> --spec <spec file> --spec-hash <approved sha256>)"
+     --prompt "$brief"
    ```
+
+   The brief is its own step, so a refused brief spawns nothing: when `brief.py` exits non-zero, edit your claim to `launch-fleet: start refused: brief.py refused: <its stderr line>` and stop (#6001).
 
    Everything about the work is in the ticket and its spec, so the brief never drifts from them. A top-level thread starts from the default branch on GitHub, and outlives this tick. A fleet thread starts it as its own child instead (`--parent-self --project "$ROOM_PROJECT_ID"` in place of `--top-level`), so it can reach it ([fleet-threads.md](fleet-threads.md)).
 

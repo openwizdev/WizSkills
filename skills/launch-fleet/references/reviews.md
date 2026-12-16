@@ -1,6 +1,6 @@
 # Reviews, findings and re-tests
 
-Read this for a `review`, `re-check`, `reconcile review`, `check review`, `findings`, `re-test`, `merge main in` or `reopen` line. Briefs come from `scripts/brief.py` (`reviewer`, `re-check`, `fresh`, `diagnose`); `reviewer`, `re-check` and `fresh` also take `--spec <spec file> --spec-hash <approved sha256>`, as in [builders.md](builders.md), and are refused without them (#6001).
+Read this for a `review`, `re-check`, `reconcile review`, `check review`, `findings`, `re-test`, `merge main in` or `reopen` line. Briefs come from `scripts/brief.py` (`reviewer`, `re-check`, `fresh`, `diagnose`); `reviewer`, `re-check` and `fresh` also take `--spec <spec file> --spec-hash <approved sha256>`, as in [builders.md](builders.md), and are refused without them (#6001): make each brief before its start, tell or edit, never inside that command, and when `brief.py` exits non-zero start, tell and edit nothing but your claim, to its refused or withdrawn form.
 
 ## 4. Reviews and merges
 

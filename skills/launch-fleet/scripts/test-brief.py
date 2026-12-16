@@ -123,7 +123,7 @@ class Brief(unittest.TestCase):
               '| Reviewer | Codex | Reviewer | Medium | `--provider codex --model reviewer-model --reasoning-level '
               'medium` |\n')
 
-    def review_start(self, fixture, fleet, hosts, builder, installed, builder_model, builder_row):
+    def review_start(self, fixture, fleet, hosts, builder, installed, builder_model, builder_row, spec=APPROVED_SPEC):
         project = fixture['Project'](self, hosts=hosts)
         if hosts == ():
             fixture['effort_drivers'](project, **{'takes-effort': 'takes'})
@@ -148,7 +148,7 @@ class Brief(unittest.TestCase):
         script = section.partition('```sh\n')[2].partition('\n```')[0]
         self.assertTrue(script, 'the non-CloudRoom review has no runnable driver start')
         start = subprocess.run(['/bin/sh', '-c', script, 'review-start', str(HERE), repo, '31', HEAD,
-                                claim_id, builder, builder_model, builder_row, str(APPROVED_SPEC), APPROVED_HASH],
+                                claim_id, builder, builder_model, builder_row, str(spec), APPROVED_HASH],
                                cwd=project.dir / 'repo', env=env, capture_output=True, text=True, timeout=30)
         return project, claim_id, start
 
@@ -997,6 +997,21 @@ class SpecRequired(unittest.TestCase):
                         self.assertEqual(made, [])
                         self.assertIn('brief:', r.stderr)
 
+
+    @catches('catches: the documented driver review start editing the claim or starting a reviewer with an '
+             'empty brief when brief.py refuses an edited spec.')
+    def test_the_driver_review_start_starts_nothing_when_the_brief_is_refused(self):
+        fixture = runpy.run_path(str(HERE / 'test-host.py'))
+        with tempfile.TemporaryDirectory(prefix='review-start-') as folder:
+            edited = Path(folder) / 'edited.json'
+            edited.write_text(json.dumps({'body': '## Goal\n\nSynthetic goal edited after approval.\n'}))
+            project, claim_id, start = Brief.review_start(self, fixture, fixture['FLEET_MD'] + Brief.MODELS, ('local',),
+                                                          'claude', ('claude', 'codex'), 'builder-model', 'Builder',
+                                                          spec=edited)
+        self.assertNotEqual(start.returncode, 0, start.stdout)
+        self.assertNotIn('started', start.stdout)
+        self.assertEqual(project.calls(), [])
+        self.assertEqual(project.ticket(31), [('launch-fleet: review starting ' + HEAD, '')])
 
 if __name__ == '__main__':
     unittest.main()

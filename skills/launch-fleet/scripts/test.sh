@@ -29,7 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1257
+CASES=1261
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -2501,8 +2501,22 @@ EOF
 expect "no CI: another repository's pull request is named with its repository (#6070; catches: the line naming the tracker repository for a pull request in another one)" 0 check.json "pr31 | $TOOLS | $TOOLS_FLEET | pull(31; .rollup = null)" -- check <<EOF
 no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
 EOF
-expect "no CI: unreadable required checks keep their look (#6070; catches: no CI hiding the existing look for unreadable required checks)" 0 check.json "pr31 | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = null)" -- check <<EOF
+expect "no CI: unreadable required checks with a green subject and null rollup print no CI and keep their look (#6070; catches: missing settings masking a null rollup on a green head or dropping the settings warning)" 0 check.json "pr31 | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = null)" -- check <<EOF
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
 look #31: can't read required CI checks for synthetic-owner/synthetic-tools from docs/agents/fleet.md
+EOF
+expect "no CI: unreadable required checks with a green subject and empty contexts print no CI and keep their look (#6070; catches: missing settings masking an empty contexts list on a green head or dropping the settings warning)" 0 check.json "pr31 | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = \"PENDING\" | .checks = [])" -- check <<EOF
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
+look #31: can't read required CI checks for synthetic-owner/synthetic-tools from docs/agents/fleet.md
+EOF
+expect "no CI: unreadable required checks with a non-green subject and null rollup print no CI (#6070; catches: missing settings plus non-green subject hiding a null rollup completely)" 0 check.json "open_pr(31; 12; \"#12: widget store\") | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = null)" -- check <<EOF
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
+EOF
+expect "no CI: unreadable required checks with a non-green subject and empty contexts print no CI (#6070; catches: missing settings plus non-green subject hiding an empty contexts list completely)" 0 check.json "open_pr(31; 12; \"#12: widget store\") | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = \"PENDING\" | .checks = [])" -- check <<EOF
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
+EOF
+expect "no CI: unreadable required checks with an incomplete empty page stay closed (#6070; catches: missing settings turning an incomplete empty page into no CI)" 2 check.json "open_pr(31; 12; \"#12: widget store\") | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = \"PENDING\" | .checks = [] | .contextPages = {\"0\": {totalCount: 2}})" -- check <<EOF
+can't read the issues outside specs
 EOF
 expect "no CI: the same number in two repositories names the one with no checks (#6070; catches: the line landing on the other pull request with that number)" 0 check.json "$OTHER31 | .pulls[-1] |= (.repo = \"synthetic-owner/synthetic-tools\" | .rollup = null) | $TOOLS_FLEET" -- spec 10 <<EOF
 review #31 for #12 at $S31: first review

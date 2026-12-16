@@ -27,6 +27,7 @@ OPEN = ("still open after the ", "disputed, kept: ")
 USER = re.compile(r"User path: \S.*")
 CLASS = re.compile(r"Class: (.*)")
 CLASS_WORD = re.compile(r"input|error-path|guard|output|state|files|process|credential|other: [a-z]+(?:-[a-z]+)*")
+GUARD_LINE = re.compile(r"^[ \t]*Class:[ \t]*guard[ \t]*$", re.M | re.I)
 RISK = re.compile(r"Risk: (?:security|privacy|data loss): \S.*")
 POLISH = re.compile(r"Polish issue: #[1-9][0-9]*\.?$")
 PRE = re.compile(r"Pre-existing issue: #[1-9][0-9]*\.?$")
@@ -57,7 +58,21 @@ TEST_RULE = re.compile(r"\b(?:catches|no new test): \S")
 SELF_CHECK = re.compile(r"(?i) {0,3}##[ \t]+self-check[ \t]*")
 SECTION_END = re.compile(r" {0,3}#{1,2}(?:[ \t]|$)")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
-PROBE = re.compile(r"`[^`]+`.*\bprinted\b[^A-Za-z0-9`]*[A-Za-z0-9`]|\bn/a:[^A-Za-z0-9]*[A-Za-z0-9]")
+PROBES = ("undo", "error", "guard", "privacy", "data", "consumer")
+PROBE_LABEL = re.compile(r"\s*(?:[-*+]\s+)?(?:\*\*)?([^:`*]+?)(?:\*\*)?:(?:\*\*)?\s*")
+COMMAND = re.compile(r"`([ \t]*[^\s`][^`]*)`.*?\bprinted\b[^A-Za-z0-9`]*[A-Za-z0-9`]")
+NOT_APPLICABLE = re.compile(r"n/a:[^A-Za-z0-9]*[A-Za-z0-9]", re.I)
+METADATA = re.compile(r"(?:^|[\s/'\"])(?:\.changeset/|changesets\.py\b|comment-check\b|context_budget\.py\b)")
+SHELL_QUOTED = r"""(?:\\.|'[^']*'|"(?:\\.|[^"\\])*")"""
+UNDO_STEP = re.compile(rf"""(?:{SHELL_QUOTED}|[^"'\\;&|])+""")
+GIT_VALUE = rf"""(?:{SHELL_QUOTED}|[^"'\\\s;&|])+"""
+GIT_GLOBAL = (rf"(?:-[Cc]\s+{GIT_VALUE}|--(?:git-dir|work-tree|namespace|config-env)(?:=|\s+){GIT_VALUE}"
+              rf"|--exec-path={GIT_VALUE}|-[pP]|--(?:bare|no-pager|paginate|no-replace-objects|no-optional-locks"
+              r"|no-lazy-fetch|no-advice|(?:literal|glob|noglob|icase)-pathspecs))")
+UNDO_SETUP = re.compile(rf"(?:git\s+(?:{GIT_GLOBAL}\s+)*(?:restore|checkout|revert|switch|worktree|reset|apply)"
+                        r"|cd)(?:\s|$)")
+NON_CODE = re.compile(r"(?:^|/)(?:\.changeset/|tests?/|test[-_][^/]*$|test\.[^/]+$|[^/]+\.test\.[^/]+$|"
+                      r"[^/]+_test\.[^/]+$|[^/]+\.(?:md|mdx|rst|txt)$)")
 PRIVATE = re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bthr_[A-Za-z0-9]{4,}|(?i:\bbearer\s+[A-Za-z0-9._-]{8,})")
 FAMILY_TRAILER = re.compile(r"^(?:Built-by|Fixed-by):[ \t]+(\S.*)$", re.I)
 MODEL_FAMILY = re.compile(
@@ -275,6 +290,8 @@ def check(text, description, mode, head, earlier, decision=None, changed=None, c
             problems.append(f"{i}: keeps its Risk: line")
         if f["logged"] and (f["risk"] or not blocking):
             problems.append(f"{i}: a Risk: blocker is never logged" if f["risk"] else f"{i}: only a blocker is logged")
+        elif f["logged"] and "guard" in f["classes"]:
+            problems.append(f"{i}: a Class: guard blocker is never logged; it goes to the fresh round like a Risk: blocker")
         elif blocking and not f["new"] and (f["logged"] or (f["status"] or "").startswith(OPEN)) \
                 and not (f["user"] or f["risk"]):
             problems.append(f"{i}: an open or logged blocker restates its User path: or Risk: line")
@@ -286,7 +303,7 @@ def check(text, description, mode, head, earlier, decision=None, changed=None, c
     if counts is not None:
         counts.update(late=len(late), held=held)
     opened = open_blockers(r)
-    risky = {f["id"] for f in r["findings"] if f["risk"]}
+    risky = {f["id"] for f in r["findings"] if f["risk"] or "guard" in f["classes"]}
     if mode != "full":
         problems += [f"{i}: only a Risk: blocker goes to the fresh round; log a User path: blocker"
                      for i in opened if i not in risky]
@@ -570,7 +587,7 @@ def facts_fields(description):
     return fields
 
 
-def self_check_misses(description):
+def self_check_misses(description, production=False):
     lines, inside, found = [], False, False
     for number, line in unfenced(description):
         if SELF_CHECK.fullmatch(line) and not found:
@@ -583,8 +600,32 @@ def self_check_misses(description):
         return ["no ## Self-check section with one line per probe"]
     if not lines:
         return ["the ## Self-check section has no probe lines"]
-    return [f"the ## Self-check line at description line {n} has neither a `command` with what it printed "
-            "nor n/a: <why>" for n, x in lines if not PROBE.search(x)]
+    required = PROBES + (("rulings",) if description_rulings(description) else ())
+    concrete = {"rulings"} if "rulings" in required else set()
+    if production:
+        concrete.update(("undo", "guard"))
+    seen, misses = set(), []
+    for n, line in lines:
+        label = PROBE_LABEL.match(line)
+        name = label[1].strip().lower() if label else ""
+        probe = next((key for key in PROBES if name.startswith(key)), None)
+        if name.startswith("overwrite"):
+            probe = "data"
+        elif name.startswith("ruling"):
+            probe = "rulings"
+        seen.add(probe)
+        evidence = line[label.end():] if label else ""
+        if NOT_APPLICABLE.match(evidence):
+            if probe in concrete:
+                misses.append(f"the {probe} probe at description line {n} needs a command, not n/a")
+        elif not (command := COMMAND.match(evidence)):
+            misses.append(f"the ## Self-check line at description line {n} has neither a `command` with what it "
+                          "printed nor n/a: <why>")
+        elif production and probe == "undo":
+            steps = [step.strip() for step in UNDO_STEP.findall(command[1]) if step.strip()]
+            if not steps or all(METADATA.search(step) or UNDO_SETUP.match(step) for step in steps):
+                misses.append(f"undo at description line {n} must rerun a production proof, not just metadata gates")
+    return misses + [f"missing {key} probe in ## Self-check" for key in required if key not in seen]
 
 
 def family_trailer_misses(base):
@@ -632,7 +673,9 @@ def self_check(path, base):
         misses.append(f"the description does not name the head {head}")
     if not any(TEST_RULE.search(entry) for key in ("Test", "Tests") for entry in facts.get(key, [])):
         misses.append("no `catches: <the bug>` or `no new test: <why>` line")
-    misses += self_check_misses(description)
+    paths = git("diff", "--no-renames", "--name-only", "-z", "--no-ext-diff", f"{base}...HEAD")
+    production = any(path and not NON_CODE.search(path) for path in paths.split("\0"))
+    misses += self_check_misses(description, production)
     leaks = ["the description"] if PRIVATE.search(description) else []
     name, header = None, False
     for line in diff.splitlines():
@@ -729,6 +772,14 @@ def follow_up_repo_info(repo, pr_repo):
 
 
 def follow_up(a):
+    finding = Path(a.finding).read_text(encoding="utf-8").strip()
+    if a.class_word is not None and not a.logged:
+        raise Refusal("--class is only for a --logged blocker")
+    if a.class_word is not None and not CLASS_WORD.fullmatch(a.class_word):
+        raise Refusal(f"--class {a.class_word!r} is not a word from references/verdict.md")
+    if a.logged and (a.class_word == "guard" or GUARD_LINE.search(finding)):
+        raise Refusal("a Class: guard blocker is never logged; "
+                      "it stays open for a fresh, stronger builder like a Risk: blocker")
     repo = a.repo
     pr_repo = parse_pr_repo(a.pr, repo)
     repo_info = follow_up_repo_info(repo, pr_repo)
@@ -739,7 +790,6 @@ def follow_up(a):
         raise Refusal("docs/agents/triage-labels.md names no single needs-triage label; the project needs the setup skill")
     if re.search(r"[`$\"]", a.title):
         raise Refusal("keep backticks, $ and double quotes out of the title")
-    finding = Path(a.finding).read_text(encoding="utf-8").strip()
     finding += "" if finding.endswith(".") else "."
     marker = f"Follow-up of #{a.ticket} (spec #{a.spec})"
     head = marker + "\n\n"
@@ -1000,6 +1050,7 @@ def main(argv=None):
         f.add_argument("--" + name, required=True)
     f.add_argument("--logged", choices=("re-check", "final check"))
     f.add_argument("--user-path")
+    f.add_argument("--class", dest="class_word", help="a logged blocker's Class: word; guard is refused")
     c = sub.add_parser("self-check")
     c.add_argument("description", help="the pull request description you will hand back, as a file")
     c.add_argument("--base", default="origin/main")

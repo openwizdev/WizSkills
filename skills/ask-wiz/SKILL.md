@@ -1,8 +1,8 @@
 ---
 name: ask-wiz
 description: Recommend the next skill or workflow. Use when the user starts Ask Wiz to ask what skill to use or what to do next.
-disable-model-invocation: true
-version: 0.2.3
+metadata:
+  version: 0.2.3
 ---
 
 # Ask Wiz
@@ -61,6 +61,7 @@ Done when the user has one named recommendation with its start words, and nothin
 | `write-driver` | Write and prove an OpenWiz driver for your own host, from one pasted line |
 | `dream-cycle` | Run an organization-wide read-only review into a private report and confirmed tickets |
 | `close-the-loop` | Recap each pillar and close every ask, promise, decision and question, sending nothing |
+| `wiz` | Start a task from `/wiz`: do a quick fix directly, offer a fleet card on three or more files, or search the market if available |
 | `ghost` | Set up ghost text and keep a phrase change only when the bench does not drop |
 | `ask-wiz` | Choose a skill or flow when unsure, started by the user |
 | `wait-what` | Re-pitch the last message when you are lost |

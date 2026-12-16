@@ -34,3 +34,6 @@
   "fingerprint": "cb9a4edec370cb0fbc1517e91f90db71a9d570adf23e7971d0f929cd1b3af37b"
 }
 ```
+
+Plan width: 1/2 buildable (0.50, floor 0.60); overlaps: 0
+Width override: Export reads the ordered list produced by #41

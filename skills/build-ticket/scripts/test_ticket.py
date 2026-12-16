@@ -65,6 +65,17 @@ def last(out):
     return lines[-1] if lines else ''
 
 
+def catches(reason):
+    if not reason.startswith('catches: '):
+        raise ValueError(reason)
+
+    def decorate(fn):
+        fn.catches = reason
+        return fn
+
+    return decorate
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -145,11 +156,12 @@ class Case(unittest.TestCase):
         self.git('add', '-A')
         self.git('commit', '-q', '-m', message, **extra)
 
-    def run_ticket(self, *args, timeout=60, **extra):
+    def run_ticket(self, *args, timeout=60, cwd=None, **extra):
         env = self.env(**extra)
         env['PATH'] = f'{self.bin}{os.pathsep}{env.get("PATH", "")}'
         env['FAKE_GH_WORLD'] = str(self.world)
-        r = subprocess.run([sys.executable, '-I', str(SCRIPT), *args], cwd=self.repo, env=env,
+        r = subprocess.run([sys.executable, '-I', str(SCRIPT), *args],
+                           cwd=self.repo if cwd is None else cwd, env=env,
                            capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout, r.stderr
 
@@ -332,6 +344,120 @@ class Read(Case):
             self.assertIn('rate limit', last(err).lower())
             self.assertIn('2026-11-28T00:00:00Z', last(err))
 
+    @catches('catches: ticket.py read/records/post-receipt failing in a non-git directory or a checkout without origin/main when --fleet-ref is omitted.')
+    def test_read_and_records_fall_back_to_remote_fleet_in_non_git_dir_or_without_origin_main(self):
+        encoded = base64.b64encode(FLEET.encode('utf-8')).decode('ascii')
+        self.update(
+            repos={f'repos/{REPO}': {'default_branch': 'main'}},
+            contents={f'repos/{REPO}/contents/docs/agents/fleet.md?ref=main': {
+                'encoding': 'base64', 'content': encoded}},
+        )
+        outside = self.dir / 'outside'
+        outside.mkdir()
+        receipt = self.dir / 'standalone-receipt.txt'
+        receipt.write_text(f'First successful push: {HEAD} at 2026-01-01T00:00:00Z\n')
+        with self.subTest('non-git directory'):
+            code, out, err = self.run_ticket('read', REPO, '41', cwd=outside)
+            self.assertEqual((code, last(out)), (0, 'ready: yes'), out + err)
+            code, out, err = self.run_ticket('records', REPO, '41', '--ticket', cwd=outside)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn('authors: example[bot], owner-1', out.splitlines())
+            code, out, err = self.run_ticket('post-receipt', REPO, '7', str(receipt), cwd=outside)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn('receipt posted: comment 9000', out)
+
+        standalone = self.dir / 'standalone'
+        standalone.mkdir()
+        subprocess.run(['git', 'init', '-q', '-b', 'topic'], cwd=standalone, check=True, env=self.env())
+        subprocess.run(['git', 'config', 'user.name', 'jparker'], cwd=standalone, check=True, env=self.env())
+        subprocess.run(['git', 'config', 'user.email', NOREPLY], cwd=standalone, check=True, env=self.env())
+        (standalone / 'README.md').write_text('hi\n')
+        subprocess.run(['git', 'add', '.'], cwd=standalone, check=True, env=self.env())
+        subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=standalone, check=True, env=self.env())
+        with self.subTest('git checkout without origin/main'):
+            code, out, err = self.run_ticket('read', REPO, '41', cwd=standalone)
+            self.assertEqual((code, last(out)), (0, 'ready: yes'), out + err)
+            code, out, err = self.run_ticket('records', REPO, '41', '--ticket', cwd=standalone)
+            self.assertEqual(code, 0, out + err)
+            self.assertIn('authors: example[bot], owner-1', out.splitlines())
+
+    @catches('catches: explicit --fleet-ref silently falling back to remote fleet.md, or standalone read/records masking missing or rate-limited remote fleet.md.')
+    def test_standalone_fleet_fallback_fails_closed_on_explicit_ref_missing_remote_or_rate_limit(self):
+        encoded = base64.b64encode(FLEET.encode('utf-8')).decode('ascii')
+        remote = {
+            'repos': {f'repos/{REPO}': {'default_branch': 'main'}},
+            'contents': {f'repos/{REPO}/contents/docs/agents/fleet.md?ref=main': {
+                'encoding': 'base64', 'content': encoded}},
+        }
+        outside = self.dir / 'outside-strict'
+        outside.mkdir()
+        fleet_url = f'repos/{REPO}/contents/docs/agents/fleet.md?ref=main'
+
+        with self.subTest('explicit --fleet-ref missing in non-git dir fails closed without remote read'):
+            self.update(calls=[], **remote)
+            code, out, err = self.run_ticket('read', REPO, '41', '--fleet-ref', 'refs/heads/missing', cwd=outside)
+            self.assertEqual(code, 2, out + err)
+            self.assertNotIn('ready:', out)
+            self.assertIn('cannot read docs/agents/fleet.md', err)
+            self.assertFalse(any(fleet_url in c for c in self.load().get('calls', [])))
+
+        with self.subTest('explicit --fleet-ref origin/main in non-git dir fails closed without remote read'):
+            self.update(calls=[], **remote)
+            code, out, err = self.run_ticket('records', REPO, '41', '--ticket', '--fleet-ref', 'origin/main', cwd=outside)
+            self.assertEqual((code, out), (2, ''), out + err)
+            self.assertIn('cannot read docs/agents/fleet.md', err)
+            self.assertFalse(any(fleet_url in c for c in self.load().get('calls', [])))
+
+        with self.subTest('explicit --fleet-ref pointing to commit without fleet.md fails closed'):
+            self.git('checkout', '-q', '-b', 'no-fleet', 'main')
+            self.git('rm', '-q', 'docs/agents/fleet.md')
+            self.commit('drop fleet on branch')
+            self.update(calls=[], **remote)
+            code, out, err = self.run_ticket('read', REPO, '41', '--fleet-ref', 'no-fleet')
+            self.assertEqual(code, 2, out + err)
+            self.assertNotIn('ready:', out)
+            self.assertIn('cannot read docs/agents/fleet.md', err)
+            self.assertFalse(any(fleet_url in c for c in self.load().get('calls', [])))
+
+        with self.subTest('explicit empty --fleet-ref fails closed without remote read'):
+            self.update(calls=[], **remote)
+            code, out, err = self.run_ticket('read', REPO, '41', '--fleet-ref', '', cwd=outside)
+            self.assertEqual(code, 2, out + err)
+            self.assertNotIn('ready:', out)
+            self.assertIn('cannot read docs/agents/fleet.md', err)
+            self.assertFalse(any(fleet_url in c for c in self.load().get('calls', [])))
+
+        with self.subTest('explicit --fleet-ref on post-receipt fails closed without writing'):
+            receipt = self.dir / 'strict-receipt.txt'
+            receipt.write_text(f'First successful push: {HEAD} at 2026-01-01T00:00:00Z\n')
+            self.update(calls=[], **remote)
+            code, out, err = self.run_ticket('post-receipt', REPO, '7', str(receipt),
+                                             '--fleet-ref', 'refs/heads/missing', cwd=outside)
+            self.assertEqual((code, out), (2, ''), out + err)
+            self.assertIn('cannot read docs/agents/fleet.md', err)
+            self.assertFalse(any(fleet_url in c for c in self.load().get('calls', [])))
+
+        with self.subTest('standalone missing remote fleet.md exits 2 and safe retry recovers'):
+            self.update(repos={f'repos/{REPO}': {'default_branch': 'main'}}, contents={})
+            code, out, err = self.run_ticket('read', REPO, '41', cwd=outside)
+            self.assertEqual(code, 2, out + err)
+            self.assertNotIn('ready:', out)
+            self.assertIn('cannot read docs/agents/fleet.md', err)
+            self.update(**remote)
+            code, out, err = self.run_ticket('read', REPO, '41', cwd=outside)
+            self.assertEqual((code, last(out)), (0, 'ready: yes'), out + err)
+
+        with self.subTest('standalone rate-limited remote fleet.md exits 3'):
+            self.update(
+                rest_rate_limit=True,
+                rate_limit={'core': {'limit': 5000, 'remaining': 0, 'reset': 1795824000}},
+                **remote,
+            )
+            code, out, err = self.run_ticket('records', REPO, '41', '--ticket', cwd=outside)
+            self.assertEqual((code, out), (3, ''), out + err)
+            self.assertIn('rate limit', last(err).lower())
+            self.assertIn('2026-11-28T00:00:00Z', last(err))
+
 
 class Scope(Case):
     def test_scope_passes_owned_and_named_supporting_edits_only(self):
@@ -391,6 +517,134 @@ class Scope(Case):
         code, _, err = self.run_ticket('scope', REPO, '41', '--base', 'origin/missing')
         self.assertEqual(code, 2)
         self.assertIn('cannot read', err)
+
+    def base_fleet(self, text):
+        self.write('docs/agents/fleet.md', text)
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'base fleet')
+        self.git('push', '-q', 'origin', 'HEAD:main')
+        self.git('fetch', '-q', 'origin')
+
+    def grant(self, *lines):
+        return [('example[bot]', START)] + list(lines)
+
+    def comment_reads(self):
+        return [c[-1] for c in self.load()['calls'] if c[:1] == ['api'] and c[-1].endswith('/comments')]
+
+    def test_scope_counts_a_record_author_f4_grant_on_the_ticket_only(self):
+        self.write('notes/granted.md', 'x\n')
+        self.commit()
+        grant = '**F4 supporting edit granted:** `notes/granted.md`'
+        self.comments(41, *self.grant(('owner-1', grant)))
+        code, out, err = self.run_ticket('scope', REPO, '41')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+        self.assertIn('supporting: notes/granted.md (F4 grant)', out.splitlines())
+        self.assertEqual(self.comment_reads(), [f'repos/{REPO}/issues/41/comments'])
+        for name, body in (('this repository named', f'{grant} in `{REPO}`'),
+                           ('a backticked note after the path', f'{grant} (only the `scope` reader)')):
+            with self.subTest(name):
+                self.comments(41, *self.grant(('owner-1', body)))
+                code, out, err = self.run_ticket('scope', REPO, '41')
+                self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+        refused = {
+            'a pull request comment': (self.grant(), {'7': [('owner-1', grant)]}),
+            'another issue': (self.grant(), {'42': [('owner-1', grant)]}),
+            'an author outside Record authors': (self.grant(('stranger', grant)), {}),
+            'another repository': (self.grant(('owner-1', f'{grant} in `example/elsewhere`')), {}),
+            'another repository unquoted': (self.grant(('owner-1', f'{grant} in example/elsewhere')), {}),
+            'the marker quoted inside a line': (self.grant(('owner-1', f'Body: {grant}')), {}),
+            'a second path on the line': (self.grant(('owner-1', '**F4 supporting edit granted:** '
+                                                       '`src/other.py` and `notes/granted.md`')), {}),
+            'a comment the owned-paths check drops for naming another repository': (self.grant(
+                ('owner-1', '**F4 supporting edit granted:** `src/other.py` (the parsing stays in `lib/core`)\n'
+                 + grant)), {}),
+            'a deleted author': (self.grant((None, grant)), {}),
+        }
+        for name, (ticket_comments, elsewhere) in refused.items():
+            with self.subTest(name):
+                self.comments(41, *ticket_comments)
+                for number, items in elsewhere.items():
+                    self.comments(int(number), *items)
+                code, out, err = self.run_ticket('scope', REPO, '41')
+                self.assertEqual(code, 1, out + err)
+                self.assertIn('OUT: notes/granted.md', out.splitlines())
+                self.assertEqual(last(out), 'scope: 1 path(s) outside the owned paths: ask first')
+                self.assertTrue(all(p.endswith('/issues/41/comments') for p in self.comment_reads()))
+                for number in elsewhere:
+                    self.comments(int(number))
+
+    def test_scope_counts_fleet_md_supporting_edits_at_the_base_only(self):
+        self.base_fleet(FLEET + '\n## Supporting edits\n\n'
+                        '1. **Its changelog line** as `changes/<ticket>.md`.\n'
+                        '2. **Its own changeset** under `.changeset/`, naming only its skills.\n'
+                        '- `docs/bullet.md` is not a numbered item.\n')
+        value = issue()
+        value['milestone'] = {'title': '0.2.0'}
+        self.set_issue(41, value)
+        self.write('changes/41.md', 'x\n')
+        self.write('.changeset/41-scope.md', 'x\n')
+        self.commit()
+        code, out, err = self.run_ticket('scope', REPO, '41')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+        self.assertIn('supporting: changes/41.md (fleet.md)', out.splitlines())
+        self.assertIn('supporting: .changeset/41-scope.md (fleet.md)', out.splitlines())
+        self.assertEqual(self.comment_reads(), [])
+        self.write('.changeset/410-other.md', 'x\n')
+        self.write('.changeset/42-other.md', 'x\n')
+        self.write('.changeset/sub/41-deep.md', 'x\n')
+        self.write('docs/bullet.md', 'x\n')
+        self.write('docs/head-only.md', 'x\n')
+        self.write('docs/agents/fleet.md', FLEET + '\n## Supporting edits\n\n'
+                   '1. **Anything** in `docs/head-only.md`, `.changeset/` and `docs/bullet.md`.\n')
+        self.commit()
+        code, out, err = self.run_ticket('scope', REPO, '41')
+        self.assertEqual(code, 1, out + err)
+        for path in ('.changeset/410-other.md', '.changeset/42-other.md', '.changeset/sub/41-deep.md',
+                     'docs/bullet.md', 'docs/head-only.md', 'docs/agents/fleet.md'):
+            self.assertIn(f'OUT: {path}', out.splitlines())
+        self.assertIn('supporting: changes/41.md (fleet.md)', out.splitlines())
+        self.assertEqual(last(out), 'scope: 6 path(s) outside the owned paths: ask first')
+
+    def test_scope_grants_fail_closed_on_untrusted_or_unreadable_sources(self):
+        self.write('notes/granted.md', 'x\n')
+        self.commit()
+        self.comments(41, *self.grant(('owner-1', '**F4 supporting edit granted:** `notes/granted.md`')))
+        with self.subTest('a failed comment read stops the scope'):
+            self.update(rest_rate_limit=True)
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 3, out + err)
+            self.assertNotIn('scope: ok', out.splitlines())
+            self.assertNotIn('supporting: notes/granted.md (F4 grant)', out.splitlines())
+            self.update(rest_rate_limit=False)
+        with self.subTest('a malformed Record authors row trusts no grant'):
+            self.base_fleet('# Fleet\n\n## GitHub identity\n\n| Record authors | owner-1 |\n')
+            self.write('notes/granted.md', 'y\n')
+            self.commit()
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('OUT: notes/granted.md', out.splitlines())
+            self.assertIn('scope: note: malformed Record authors row: no F4 grant is trusted', out.splitlines())
+        with self.subTest('two Record authors rows trust no grant'):
+            self.base_fleet(FLEET + '| Record authors | `stranger` |\n')
+            self.write('notes/granted.md', 'w\n')
+            self.commit()
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('OUT: notes/granted.md', out.splitlines())
+            self.assertIn('scope: note: no single Record authors row in the GitHub identity table: '
+                          'no F4 grant is trusted', out.splitlines())
+        with self.subTest('no fleet.md at the base trusts no grant'):
+            self.git('rm', '-q', 'docs/agents/fleet.md')
+            self.git('commit', '-q', '-m', 'drop fleet')
+            self.git('push', '-q', 'origin', 'HEAD:main')
+            self.git('fetch', '-q', 'origin')
+            self.write('notes/granted.md', 'z\n')
+            self.commit()
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('OUT: notes/granted.md', out.splitlines())
+            self.assertIn('scope: note: no docs/agents/fleet.md at origin/main: no F4 grant is trusted',
+                          out.splitlines())
 
 
 SIZED = BODY.replace('Ticket X1 of spec #40.', 'Ticket X1 of spec #40. Size: S.')
@@ -772,6 +1026,137 @@ class Author(Case):
         self.assertEqual(code, 2)
         self.assertIn('unexpected shape', err)
         self.assertEqual(self.git('config', 'user.email').strip(), NOREPLY)
+
+    def install_app_gh(self, config):
+        cfg = self.dir / 'app_gh.json'
+        calls = self.dir / 'app_gh_calls.json'
+        cfg.write_text(json.dumps(config))
+        calls.write_text('[]')
+        script = self.dir / 'app_gh.py'
+        script.write_text(
+            'import json, pathlib, sys\n'
+            f'cfg = json.loads(pathlib.Path({str(cfg)!r}).read_text())\n'
+            f'calls_path = pathlib.Path({str(calls)!r})\n'
+            'calls = json.loads(calls_path.read_text())\n'
+            'args = sys.argv[1:]\n'
+            'calls.append(args)\n'
+            'calls_path.write_text(json.dumps(calls))\n'
+            'def reply(entry):\n'
+            '    if entry.get("stdout"):\n'
+            '        sys.stdout.write(entry["stdout"])\n'
+            '    if entry.get("stderr"):\n'
+            '        sys.stderr.write(entry["stderr"])\n'
+            '    sys.exit(entry.get("code", 0))\n'
+            'if args == ["api", "user"]:\n'
+            '    reply(cfg["user"])\n'
+            'if args[:2] == ["api", "graphql"]:\n'
+            '    reply(cfg["graphql"])\n'
+            'if args == ["api", "rate_limit"]:\n'
+            '    reply(cfg.get("rate_limit", {"code": 0, "stdout": json.dumps({"resources": {}})}))\n'
+            'sys.exit(9)\n'
+        )
+        gh = self.bin / 'gh'
+        gh.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{script}" "$@"\n')
+        gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+        return calls
+
+    @catches('catches: ticket.py author failing under a GitHub App installation token when REST /user returns HTTP 403.')
+    def test_author_falls_back_to_graphql_viewer_under_github_app_token(self):
+        calls = self.install_app_gh({
+            'user': {'code': 1, 'stderr': 'gh: Resource not accessible by integration (HTTP 403)\n'},
+            'graphql': {'code': 0, 'stdout': json.dumps(
+                {'data': {'viewer': {'login': 'example[bot]', 'databaseId': 4242}}})},
+        })
+        code, out, err = self.run_ticket('author')
+        self.assertEqual(code, 0, out + err)
+        expected_email = '4242+example[bot]@users.noreply.github.com'
+        self.assertEqual(out, f'author: example[bot] <{expected_email}>\n')
+        got = [self.git('config', key).strip() for key in ('user.name', 'user.email')]
+        self.assertEqual(got, ['example[bot]', expected_email])
+        recorded = json.loads(calls.read_text())
+        self.assertEqual(recorded[0], ['api', 'user'])
+        self.assertEqual(recorded[1][:2], ['api', 'graphql'])
+        self.assertIn('viewer', ' '.join(recorded[1]))
+        self.assertIn('databaseId', ' '.join(recorded[1]))
+
+        code, out, err = self.run_ticket('author', GIT_AUTHOR_EMAIL=PERSONAL)
+        self.assertEqual((code, last(out)), (1, f'author refused: the author git would use is not '
+                                                f'example[bot] <{expected_email}>; unset what overrides it'))
+
+    @catches('catches: ticket.py author accepting bool/zero/negative ids or malformed GraphQL responses, or overwriting git config on failure.')
+    def test_author_fails_closed_on_invalid_ids_bad_graphql_or_both_failed_and_preserves_git_config(self):
+        app_403 = {'code': 1, 'stderr': 'gh: Resource not accessible by integration (HTTP 403)\n'}
+        cases = (
+            ('rest bool id', {'user': {'code': 0, 'stdout': json.dumps({'login': 'jparker', 'id': True})},
+                              'graphql': {'code': 0, 'stdout': json.dumps({'data': {'viewer': {'login': 'example[bot]', 'databaseId': 4242}}})}}),
+            ('rest zero id', {'user': {'code': 0, 'stdout': json.dumps({'login': 'jparker', 'id': 0})}, 'graphql': {'code': 1}}),
+            ('rest negative id', {'user': {'code': 0, 'stdout': json.dumps({'login': 'jparker', 'id': -7})}, 'graphql': {'code': 1}}),
+            ('rest non-dict json', {'user': {'code': 0, 'stdout': '[]'}, 'graphql': {'code': 1}}),
+            ('both rest and graphql fail', {'user': app_403, 'graphql': {'code': 1, 'stderr': 'gh: Bad credentials (HTTP 401)\n'}}),
+            ('graphql errors present', {'user': app_403, 'graphql': {'code': 0, 'stdout': json.dumps(
+                {'data': {'viewer': {'login': 'example[bot]', 'databaseId': 4242}},
+                 'errors': [{'message': 'forbidden'}]})}}),
+            ('graphql bool databaseId', {'user': app_403, 'graphql': {'code': 0, 'stdout': json.dumps(
+                {'data': {'viewer': {'login': 'example[bot]', 'databaseId': True}}})}}),
+            ('graphql zero databaseId', {'user': app_403, 'graphql': {'code': 0, 'stdout': json.dumps(
+                {'data': {'viewer': {'login': 'example[bot]', 'databaseId': 0}}})}}),
+            ('graphql negative databaseId', {'user': app_403, 'graphql': {'code': 0, 'stdout': json.dumps(
+                {'data': {'viewer': {'login': 'example[bot]', 'databaseId': -5}}})}}),
+            ('graphql string databaseId', {'user': app_403, 'graphql': {'code': 0, 'stdout': json.dumps(
+                {'data': {'viewer': {'login': 'example[bot]', 'databaseId': '4242'}}})}}),
+            ('graphql invalid login', {'user': app_403, 'graphql': {'code': 0, 'stdout': json.dumps(
+                {'data': {'viewer': {'login': 'bad login!', 'databaseId': 4242}}})}}),
+            ('graphql null viewer', {'user': app_403, 'graphql': {'code': 0, 'stdout': json.dumps(
+                {'data': {'viewer': None}})}}),
+        )
+        for name, cfg in cases:
+            with self.subTest(name):
+                self.install_app_gh(cfg)
+                code, out, err = self.run_ticket('author')
+                self.assertEqual((code, out), (2, ''), out + err)
+                self.assertIn('cannot read the GitHub user', err)
+                self.assertEqual(self.git('config', 'user.name').strip(), 'jparker')
+                self.assertEqual(self.git('config', 'user.email').strip(), NOREPLY)
+
+        self.install_app_gh({
+            'user': app_403,
+            'graphql': {'code': 0, 'stdout': json.dumps(
+                {'data': {'viewer': {'login': 'example[bot]', 'databaseId': 4242}}})},
+        })
+        code, out, err = self.run_ticket('author')
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out, 'author: example[bot] <4242+example[bot]@users.noreply.github.com>\n')
+
+    @catches('catches: ticket.py author swallowing a REST /user rate limit into GraphQL fallback or masking a GraphQL rate limit as exit 2.')
+    def test_author_preserves_rate_limit_exit_3_on_rest_and_graphql(self):
+        reset_body = json.dumps({'resources': {
+            'core': {'limit': 5000, 'remaining': 0, 'reset': 1795824000},
+            'graphql': {'limit': 5000, 'remaining': 0, 'reset': 1795824000},
+        }})
+        with self.subTest('REST /user rate limit exits 3 without calling GraphQL'):
+            calls = self.install_app_gh({
+                'user': {'code': 1, 'stderr': 'gh: API rate limit exceeded (HTTP 403)\n'},
+                'graphql': {'code': 0, 'stdout': json.dumps(
+                    {'data': {'viewer': {'login': 'example[bot]', 'databaseId': 4242}}})},
+                'rate_limit': {'code': 0, 'stdout': reset_body},
+            })
+            code, out, err = self.run_ticket('author')
+            self.assertEqual((code, out), (3, ''), out + err)
+            self.assertIn('core', last(err).lower())
+            self.assertIn('2026-11-28T00:00:00Z', last(err))
+            recorded = json.loads(calls.read_text())
+            self.assertFalse(any(c[:2] == ['api', 'graphql'] for c in recorded))
+
+        with self.subTest('GraphQL viewer rate limit after REST 403 exits 3'):
+            self.install_app_gh({
+                'user': {'code': 1, 'stderr': 'gh: Resource not accessible by integration (HTTP 403)\n'},
+                'graphql': {'code': 1, 'stderr': 'gh: API rate limit exceeded\n'},
+                'rate_limit': {'code': 0, 'stdout': reset_body},
+            })
+            code, out, err = self.run_ticket('author')
+            self.assertEqual((code, out), (3, ''), out + err)
+            self.assertIn('graphql', last(err).lower())
+            self.assertIn('2026-11-28T00:00:00Z', last(err))
 
 
 class Identity(Case):

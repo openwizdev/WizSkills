@@ -1,7 +1,8 @@
 ---
 name: drivers
 description: Install a listed OpenWiz driver in one route by running fetch, key and live-check steps in order and turning it on only after 5 of 5. Use when the owner asks to install a driver.
-version: 0.2.0
+metadata:
+  version: 0.2.0
 ---
 
 # Drivers

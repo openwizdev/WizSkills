@@ -1,7 +1,8 @@
 ---
 name: grill
 description: Map the decision tree and settle it one question at a time. Use when asked to grill, before an unsettled plan, to resume a grill, or when a builder grills a spec alone.
-version: 0.3.0
+metadata:
+  version: 0.3.0
 ---
 
 # Grill

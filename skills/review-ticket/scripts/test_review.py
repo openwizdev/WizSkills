@@ -497,7 +497,7 @@ class Review(unittest.TestCase):
         work, head = self.hand_back("return 1")
         base = (f"Closes {PRODUCT}#41\n\n## Summary\n\nFix.\n\n## Self-check\n\n"
                 "- Undo: `python3 -I t.py` printed `FAILED`.\n\n"
-                "## Rulings\n\nnone\n\n## Facts\n\n"
+                f"{self.checks}\n## Rulings\n\nnone\n\n## Facts\n\n"
                 f"- **Head:** `{head}`\n"
                 "- **Tests:** `t.py`. catches: the bug.\n")
         for line in (f"Part of {PRODUCT}#41", f"Refs {PRODUCT}#41"):
@@ -651,6 +651,52 @@ class Review(unittest.TestCase):
                 out = self.run_helper("check", self.file("r.md", text), "--repo", SKILLS, "--pr", "7")
                 self.assertEqual(out.returncode, 1, out.stdout)
                 self.assertIn(problem, out.stdout.splitlines())
+
+    def test_a_guard_blocker_stays_open_at_a_recheck_and_final_check(self):
+        guard_full = FULL.replace("  Class: files\n", "  Class: guard\n")
+        guard_recheck = RECHECK.replace("  Class: files\n", "  Class: guard\n")
+        kept_open = guard_recheck.replace(" Logged as follow-up #61.", "").replace(
+            "VERDICT: APPROVE", "VERDICT: CHANGES").replace(
+            "Next: none open. It merges by the project's merge rules.",
+            "Next: a fresh, stronger builder fixes R1 once, then one final check.")
+        refused = "R1: a Class: guard blocker is never logged; it goes to the fresh round like a Risk: blocker"
+        self.world({}, comments=[report(guard_full)])
+        for name, (text, code, expected) in {
+                "logged at the re-check": (guard_recheck, 1, refused),
+                "kept open at the re-check": (kept_open, 0, "report ok"),
+                "reclassed to log it": (RECHECK, 1, "R1: keeps its earlier class, guard")}.items():
+            with self.subTest(name):
+                out = self.run_helper("check", self.file("r.md", text), "--repo", SKILLS, "--pr", "7")
+                self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+                self.assertIn(expected, out.stdout.splitlines())
+        final = kept_open.replace(HEAD, NEWER).replace(
+            "Re-check of R1, R3 and the code changed since aaaaaaa", "Final check of R1 and the code changed since bbbbbbb"
+        ).replace("- **R4 [polish]** `src/export.rs:52` (Sweep) Typo. Fix: file exists. Polish issue: #60.",
+                  "- **R4 [polish]** Polish issue: #60.").replace(
+            "Next: a fresh, stronger builder fixes R1 once, then one final check.",
+            "Next: park R1 as a decision for Jake.")
+        final_logged = final.replace("still open after the re-check: the web export still overwrites.",
+                                     "still open after the final check: the web export still overwrites. "
+                                     "Logged as follow-up #61.").replace(
+            "VERDICT: CHANGES", "VERDICT: APPROVE").replace(
+            "Next: park R1 as a decision for Jake.", "Next: none open. It merges by the project's merge rules.")
+        self.world({"checks": green(NEWER)}, pr={"head": {"sha": NEWER}},
+                   comments=[report(guard_full), report(kept_open)])
+        for name, (text, code, expected) in {
+                "logged at the final check": (final_logged, 1, refused),
+                "parked at the final check": (final, 0, "report ok")}.items():
+            with self.subTest(name):
+                out = self.run_helper("check", self.file("r.md", text), "--repo", SKILLS, "--pr", "7")
+                self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+                self.assertIn(expected, out.stdout.splitlines())
+
+    def test_a_logged_user_path_blocker_of_every_other_class_passes_as_before(self):
+        for word in ("input", "error-path", "output", "state", "files", "process", "credential", "other: timing"):
+            with self.subTest(word):
+                self.world({}, comments=[report(FULL.replace("  Class: files\n", f"  Class: {word}\n"))])
+                text = RECHECK.replace("  Class: files\n", f"  Class: {word}\n")
+                out = self.run_helper("check", self.file("r.md", text), "--repo", SKILLS, "--pr", "7")
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "report ok"), out.stdout + out.stderr)
 
     def test_private_material_is_refused(self):
         self.world({"checks": green(OLD)}, pr={"head": {"sha": OLD}})
@@ -989,7 +1035,90 @@ class Review(unittest.TestCase):
             self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
             self.assertIn("R2: a finding with a Risk: line is graded blocking", out.stdout.splitlines())
 
-    def hand_back(self, code_line, trailer="Built-by: gemini-4-neon"):
+    checks = ("- Error paths: `export missing` printed missing input.\n"
+              "- Guards fail closed: `export existing` printed refused.\n"
+              "- Privacy: `scan export` printed clean.\n"
+              "- Data safety: `compare existing` printed identical.\n"
+              "- Consumers: n/a: nothing else reads export.py.\n")
+
+    def test_self_check_requires_named_probes_and_concrete_production_evidence(self):
+        work, head = self.hand_back("return 1")
+        undo = "- Undo: `python3 test_export.py` printed FAILED."
+        ruling = "- Rulings: `import renamed.zip` printed unknown file."
+        probes = [undo, *self.checks.splitlines(), ruling]
+        base = (f"Closes example/product#41\n## Self-check\n" + "\n".join(probes) +
+                f"\n## Rulings\n1. Assume a fixed name.\n## Facts\nHead: {head}\nTests: catches: overwrite.\n")
+        for line, replacement in [
+            *((line, "") for line in probes),
+            (undo, "- Undo: n/a: unchanged"),
+            (probes[2], "- Guards: n/a: no guard loosened"),
+            (ruling, "- Rulings: n/a: obvious"),
+            (ruling, "- Ruling 1: n/a: obvious"),
+            (ruling, "- Rulings: n/a: `echo ok` printed ok"),
+            (undo, "- Undo: `python3 -I check/changesets.py check` printed pass"),
+            (undo, "- Undo: `git restore .changeset/a.md && python3 check/context_budget.py` printed fail"),
+            (undo, "- Undo: `python3 tools/comment-check/check.py` printed clean"),
+            (undo, "- Undo: `git revert -n HEAD && python3 check/changesets.py check` printed pass"),
+            (undo, "- Undo: `python3 check/changesets.py` printed `pass`"),
+            (undo, undo + "\n- "),
+            (undo, "- Other: `undo` printed failure"),
+        ]:
+            with self.subTest(line=line, replacement=replacement):
+                out = self.builder_pass(work, base.replace(line, replacement))
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertIn("miss:", out.stdout)
+                if replacement == "- Ruling 1: n/a: obvious":
+                    self.assertIn("needs a command, not n/a", out.stdout)
+        for text in (base, base.replace("Data safety", "OVERWRITE").replace("Error paths", "error-paths"),
+                     base.replace("Rulings: `import", "Ruling 1: `import"),
+                     base.replace(undo, "- Undo: `python3 check/changesets.py && python3 test_export.py` printed FAILED")):
+            out = self.builder_pass(work, text)
+            self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stderr)
+
+    def test_self_check_undo_uses_only_the_leading_command_and_skips_git_setup(self):
+        work, head = self.hand_back("return 1")
+        meta = "python3 -I check/changesets.py check"
+        cases = {
+            "commit cited in prose": (f"`{meta}` at `c200eaf` printed pass", False),
+            "file cited in prose": (f"`{meta}` for `export.py` printed pass", False),
+            "git working directory": (f"`git -C /tmp/s revert -n HEAD && {meta}` printed fail", False),
+            "git config": (f"`git -c advice.detachedHead=false restore export.py; {meta}` printed pass", False),
+            "quoted directory and stacked options": (
+                f"`git -P -C '/tmp/s && t' -c core.quotePath=false checkout HEAD -- export.py && {meta}`"
+                " printed fail", False),
+            "quoted git directory and work tree": (
+                f'`git --git-dir "/tmp/s/.git" --work-tree=/tmp/s restore export.py || {meta}` printed fail', False),
+            "production proof after setup": (
+                f"`git -C '/tmp/s && t' revert -n HEAD && {meta} && python3 test_export.py`"
+                " at `c200eaf` printed FAILED", True),
+        }
+        for name, (evidence, passes) in cases.items():
+            with self.subTest(name=name):
+                description = (f"Closes example/product#41\n## Self-check\n- Undo: {evidence}\n{self.checks}"
+                               f"## Rulings\nnone\n## Facts\nHead: {head}\nTests: catches: overwrite.\n")
+                out = self.builder_pass(work, description)
+                if passes:
+                    self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stderr)
+                else:
+                    self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                    self.assertIn("must rerun a production proof", out.stdout)
+
+    def test_self_check_distinguishes_docs_and_tests_from_renamed_production_code(self):
+        for path in ("docs/a file.md", "test-main.sh", "tests/export.py", "export.test.mjs", "test_export.py",
+                     ".changeset/change.md", "export.py.md"):
+            with self.subTest(path=path):
+                work, head = self.hand_back("proof", path=path)
+                probes = self.checks.replace("`export existing` printed refused", "n/a: no guards")
+                text = (f"Closes example/product#41\n## Self-check\n- Undo: n/a: no code\n{probes}"
+                        f"## Rulings\nnone\n## Facts\nHead: {head}\nTests: catches: drift.\n")
+                out = self.builder_pass(work, text)
+                if path == "export.py.md":
+                    self.assertEqual(out.returncode, 1, out.stdout)
+                    self.assertIn("self-check: 2 misses", out.stdout)
+                else:
+                    self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stderr)
+
+    def hand_back(self, code_line, trailer="Built-by: gemini-4-neon", path="export.py"):
         upstream, work = self.root / "upstream", self.root / "work"
 
         def git(where, *args):
@@ -1006,7 +1135,12 @@ class Review(unittest.TestCase):
         git(upstream, "commit", "-qm", "base")
         git(self.root, "clone", "-q", str(upstream), str(work))
         git(work, "checkout", "-qb", "room/41-export")
-        (work / "export.py").write_text(f"def export():\n    {code_line}\n")
+        (work / path).parent.mkdir(exist_ok=True)
+        if path == "export.py.md":
+            git(work, "mv", "export.py", path)
+        else:
+            (work / path).write_text(f"def export():\n    {code_line}\n")
+        git(work, "add", path)
         msg = "#41 green: export refuses an existing zip" + (f"\n\n{trailer}" if trailer else "")
         git(work, "commit", "-qam", msg)
         return work, git(work, "rev-parse", "HEAD")
@@ -1030,7 +1164,7 @@ class Review(unittest.TestCase):
                     f"## Rulings\n\n1. Name the zip cookbook.zip. Why: the importer reads that name. "
                     f"Cost if wrong: low: one rename.\n\n## Self-check\n\n"
                     f"- Undo and rerun: `git revert --no-commit HEAD && python3 -m unittest test_export` "
-                    f"printed `FAILED (failures=1)`.\n- Consumers: n/a: nothing else reads export.py.\n\n"
+                    f"printed `FAILED (failures=1)`.\n{self.checks}- Rulings: `import renamed.zip` printed refused.\n\n"
                     f"## Facts\n\n- **Head:** `{head}`\n"
                     f"- **Tests:** `test_export_refuses`. catches: a second export overwriting the first.\n")
         good = description(head)
@@ -1088,7 +1222,10 @@ class Review(unittest.TestCase):
                   "- Undo and rerun: `git revert --no-commit HEAD && python3 -m unittest test_export` printed "
                   "`FAILED (failures=1)` at its assertion.\n"
                   "- Error paths: `python3 export.py --to cookbook.zip; echo $?` printed `3`.\n"
-                  "- Consumers: n/a: nothing else reads export.py.\n\n")
+                  "- Consumers: n/a: nothing else reads export.py.\n"
+                  "- Guards: `export existing` printed refused.\n"
+                  "- Privacy: `scan export` printed clean.\n"
+                  "- Data: `compare existing` printed identical.\n\n")
         base = (f"Closes example/product#41\n\n## Summary\n\nExport refuses an existing zip.\n\n"
                 f"## Rulings\n\nnone\n\n{probes}## Facts\n\n- **Head:** `{head}`\n"
                 f"- **Tests:** `test_export_refuses`. catches: a second export overwriting the first.\n")
@@ -1149,7 +1286,7 @@ class Review(unittest.TestCase):
             return (f"Closes example/product#41\n\n## Summary\n\nExport refuses an existing zip.\n\n"
                     f"## Rulings\n\nnone\n\n## Self-check\n\n"
                     f"- Undo and rerun: `git revert --no-commit HEAD && python3 -m unittest test_export` "
-                    f"printed `FAILED (failures=1)`.\n\n## Facts\n\n- **Head:** `{head}`\n"
+                    f"printed `FAILED (failures=1)`.\n{self.checks}\n## Facts\n\n- **Head:** `{head}`\n"
                     f"- **Tests:** `test_export_refuses`. catches: a second export overwriting the first.\n")
 
         work, bad_sha = self.hand_back("raise FileExistsError('cookbook.zip')", trailer=None)
@@ -1283,6 +1420,61 @@ class Review(unittest.TestCase):
         self.assertIn("User path: a cook exports twice; one is lost\n", issue["body"])
         self.assertIn(f"Still open after the re-check of pull request {SKILLS}#7 at {OLD}; logged, "
                       "so it did not block the merge.", issue["body"])
+
+    def test_a_guard_blocker_is_never_logged_as_a_follow_up(self):
+        logged = ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost")
+        refused = ("refused: a Class: guard blocker is never logged; "
+                   "it stays open for a fresh, stronger builder like a Risk: blocker")
+        guard_finding = self.file("guard.md", "`src/cli.rs:30` (Sweep) The check passes an unknown flag.\n"
+                                              "Class: guard\n")
+        for name, extra in {"--class guard": ("--class", "guard"),
+                            "--class guard at the final check": ("--class", "guard", "--logged", "final check"),
+                            "Class: guard in the finding": ("--finding", guard_finding),
+                            "Class: guard in the finding, another --class": ("--finding", guard_finding,
+                                                                            "--class", "files"),
+                            "Class: Guard in the finding": ("--finding", self.file(
+                                "guard2.md", "`src/cli.rs:30` (Sweep) The check passes a flag.\n  Class: Guard \n"))}.items():
+            with self.subTest(name):
+                self.world({})
+                out = self.follow_up(*logged, *extra)
+                self.assertEqual((out.returncode, out.stderr.strip()), (2, refused), out.stdout + out.stderr)
+                self.assertEqual((self.state()["writes"], self.state()["issues"]), (0, {}))
+                self.assertEqual(self.state()["calls"], [])
+
+    def test_a_refused_guard_follow_up_keeps_existing_issues_and_a_corrected_retry_files_once(self):
+        kept = {"number": 69, "title": "Another finding (polish for #41, R1)", "body": "kept", "labels": []}
+        self.world({"issues": {PRODUCT: [dict(kept)]}})
+        logged = ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost")
+        out = self.follow_up(*logged, "--class", "guard")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertEqual((self.state()["writes"], self.state()["issues"][PRODUCT]), (0, [kept]))
+        self.assertEqual(self.follow_up(*logged, "--class", "files").stdout.strip(), "filed #71")
+        self.assertEqual(self.follow_up(*logged, "--class", "files").stdout.strip(), "already filed #71")
+        issues = self.state()["issues"][PRODUCT]
+        self.assertEqual(([i["number"] for i in issues], issues[0], self.state()["writes"]), ([69, 71], kept, 1))
+
+    def test_a_logged_blocker_of_any_other_class_is_still_filed(self):
+        logged = ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost")
+        for word in ("input", "error-path", "output", "state", "files", "process", "credential", "other: timing"):
+            with self.subTest(word):
+                self.world({})
+                out = self.follow_up(*logged, "--class", word)
+                self.assertEqual((out.returncode, out.stdout.strip()), (0, "filed #70"), out.stdout + out.stderr)
+                self.assertIn("User path: a cook exports twice; one is lost\n",
+                              self.state()["issues"][PRODUCT][0]["body"])
+
+    def test_follow_up_refuses_a_class_it_cannot_use(self):
+        for name, (extra, refused) in {
+                "unknown word": (("--logged", "re-check", "--user-path", "a cook loses work", "--class", "guards"),
+                                 "refused: --class 'guards' is not a word from references/verdict.md"),
+                "empty word": (("--logged", "re-check", "--user-path", "a cook loses work", "--class", ""),
+                               "refused: --class '' is not a word from references/verdict.md"),
+                "polish with a class": (("--class", "files"), "refused: --class is only for a --logged blocker")}.items():
+            with self.subTest(name):
+                self.world({})
+                out = self.follow_up(*extra)
+                self.assertEqual((out.returncode, out.stderr.strip()), (2, refused), out.stdout + out.stderr)
+                self.assertEqual(self.state()["writes"], 0)
 
     def test_logged_blockers_with_the_same_title_are_filed_separately(self):
         logged = ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost")

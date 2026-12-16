@@ -1,7 +1,8 @@
 ---
 name: settings
 description: View, change, or undo OpenWiz factory settings from plain words in Wiz chat, and apply approved setting proposals.
-version: 0.1.0
+metadata:
+  version: 0.1.0
 ---
 
 # Settings

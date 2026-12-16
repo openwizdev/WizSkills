@@ -6,11 +6,13 @@ Before you hand back, check your work against every item here that applies to yo
 
 ## Reading outside input
 
+- **Verify fallback state too.** (judgment) Apply the same freshness and verification rules on every compatibility path. Try stale and future timestamps and mutate the state after verification. (WizSkills#773 R1/R3)
 - **A reader takes only the exact shape.** (judgment) Data from outside (a command's JSON, a request body, a stored record) is read as an object, never as a positional array; with exactly its keys, each once (a repeated key is refused, never silently replaced); each of its own type; and an enum only as its plain string, never as a tagged object like `{"queue": null}`. Prove it with a table of good and bad inputs. (#91 S1; #90 round 2; #88 finding 4; #132 R2)
 - **The contract and the code refuse the same values.** (judgment) Run the same good and bad values through the schema and the code, and get the same verdict from both. (#90 finding 2; #88 finding 3)
 
 ## Guards
 
+- **Check pattern intersection.** (judgment) Try two globs that match a common path even when neither matches the other as literal text, such as `70-*` and `*.md` sharing `70-a.md`. (WizSkills#772 R1)
 - **A guard fails closed.** (judgment) A detector, scanner, allowlist or default refuses what it can't positively recognise: an unknown form, a partial value, a non-ASCII string. Prefer a type that can't hold a bad value to a check someone must remember. (#88 finding 2; #135 R1; #91 S2)
 - **Prove each guard catches a real break.** (judgment) Plant the violation the guard exists for and show it is refused; a test of clean input alone passes with a broken guard. (#135 R1; #141 R2)
 - **A check reads the rule itself.** (judgment) Match the operative line or row, never a word anywhere in the section: a citation or a comment can hold the same word. (#141 R2)
@@ -31,6 +33,7 @@ Before you hand back, check your work against every item here that applies to yo
 
 ## State, retries and repeats
 
+- **Interrupt each check before it acts.** (judgment) Start from the real precondition and interleave a concurrent state change between every pair of I/O calls. Whenever a timer resets, rerun existing deadline and lease tests. (WizSkills#774 R1-R3)
 - **A read-only path never writes.** (judgment) A lookup or a check opens nothing for writing and saves nothing. (#80 finding 1)
 - **Re-check under the lock.** (judgment) Read a record again once you hold its lock, and treat one that is gone as gone. (#80 finding 2)
 - **One decision, one place.** (judgment) Paths that decide the same thing (a preview and its send; every button that sends) share one function, so they can't disagree. (#80 finding 3; #92 R2-3)
@@ -40,6 +43,7 @@ Before you hand back, check your work against every item here that applies to yo
 
 ## Commands and the web page
 
+- **Run the printed repair.** (judgment) Execute the emitted command against the real target tool or installer with non-default flags such as a separate `--state-root`. Check what it repairs as well as its quoting. (WizSkills#727 R1)
 - **A printed command recreates the exact request.** (judgment) Run it through a real shell in the test, with awkward input (a leading dash, a `~`, quotes, stdin), and check the bytes that arrive. (#132 R1; #132 R3)
 - **Focus and announcements survive every state.** (judgment) Controls stay mounted (disabled) while a request is out, focus never falls to the page, and every outcome is inside the live region. (#92 R3-3; #92 F-1)
 

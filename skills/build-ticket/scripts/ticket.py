@@ -52,6 +52,10 @@ class Unreadable(Exception):
         self.not_found = not_found
 
 
+class Untrusted(Unreadable):
+    pass
+
+
 class RateLimited(Exception):
     def __init__(self, pool, reset):
         super().__init__(f'rate limited: GitHub {pool} pool resets at {reset}')
@@ -288,9 +292,14 @@ def blocker_reason(node):
     return data.get('state'), data.get('stateReason')
 
 
-def local_fleet(ref):
+def local_fleet(ref, *, allow_missing_ref=False):
     what = f'docs/agents/fleet.md at {ref}'
-    commit = run(['git', 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{ref}^{{commit}}'], what).strip()
+    try:
+        commit = run(['git', 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{ref}^{{commit}}'], what).strip()
+    except Unreadable:
+        if allow_missing_ref:
+            return None
+        raise
     listed = run(['git', 'ls-tree', '--name-only', commit, '--', 'docs/agents/fleet.md'], what).strip()
     if not listed:
         return None
@@ -315,20 +324,24 @@ def remote_fleet(repo):
         raise Unreadable(f'cannot read {what}: invalid encoding')
 
 
-def record_authors(ref, repo=None):
-    text = local_fleet(ref)
+def record_authors(ref, repo=None, *, explicit_ref=False):
+    text = local_fleet(ref, allow_missing_ref=(repo is not None and not explicit_ref))
     if text is None:
-        if repo is None:
+        if repo is None or explicit_ref:
             raise Unreadable(f'cannot read docs/agents/fleet.md at {ref}')
         text = remote_fleet(repo)
+    return parse_record_authors(text)
+
+
+def parse_record_authors(text):
     rows = [l for l in section(text, 'github identity') if re.match(r'\|\s*Record authors\s*\|', l)]
     if len(rows) != 1:
-        raise Unreadable('no single Record authors row in the GitHub identity table: trust nobody')
+        raise Untrusted('no single Record authors row in the GitHub identity table: trust nobody')
     cell = rows[0].split('|')[2].strip()
     logins = [x.strip() for x in cell.split(',')] if cell else []
     names = [x[1:-1] if len(x) > 1 and x[0] == x[-1] == '`' else '' for x in logins]
     if not names or not all(LOGIN.fullmatch(x) for x in names):
-        raise Unreadable('malformed Record authors row: trust nobody')
+        raise Untrusted('malformed Record authors row: trust nobody')
     return [x.lower() for x in names]
 
 
@@ -350,7 +363,7 @@ def first_line(comment):
     return next((l.strip() for l in str(comment.get('body', '')).splitlines() if l.strip()), '')
 
 
-def cmd_read(repo, n, ref):
+def cmd_read(repo, n, ref, explicit_ref=False):
     t = ticket(repo, n)
     blockers, blocking = links(t, 'blockedBy', repo, n), links(t, 'blocking', repo, n)
     labels = sorted(l.get('name', '') for l in t.get('labels', []))
@@ -385,7 +398,7 @@ def cmd_read(repo, n, ref):
         print(f'blocked by: #{b.get("number")} {" ".join(x for x in reasons[b.get("number")] if x)}')
     for b in blocking:
         print(f'blocks: #{b.get("number")} {b.get("state")}')
-    authors = record_authors(ref, repo)
+    authors = record_authors(ref, repo, explicit_ref=explicit_ref)
     starts = [c for c in comments(repo, n) if author_of(c) in authors and START.match(first_line(c))]
     if starts:
         print(f'start: comment {starts[-1].get("id")} by {author_of(starts[-1])}: {first_line(starts[-1])}')
@@ -424,6 +437,94 @@ def cmd_read(repo, n, ref):
 
 def covers(rule, path):
     return path.startswith(rule) if rule.endswith('/') else path == rule
+
+
+GRANT_LINE = re.compile(r'\*\*F4 supporting edit granted:\*\* `([^`]*)`(.*)')
+CHECK_GRANT = re.compile(r'F4 supporting edits? granted', re.I)
+GRANT_REPO = re.compile(r'\bin\s+(`?)(' + REPO_NAME.pattern + r')\1(?=$|[\s,;.)])')
+
+
+def scope_path(token):
+    return (bool(token) and token.strip() == token and ' ' not in token and not token.startswith('/')
+            and '..' not in token.split('/') and '<' not in token)
+
+
+def fleet_supporting(text, n):
+    rules = []
+    for line in section(text, 'supporting edits'):
+        if re.match(r'\d+\. ', line):
+            for token in re.findall(r'`([^`]*)`', line):
+                rule = (token.replace('<ticket>', str(n)), '<ticket>' in token)
+                if scope_path(rule[0]) and rule not in rules:
+                    rules.append(rule)
+    return rules
+
+
+def fleet_covers(rule, path, n):
+    path_rule, named = rule
+    if not path_rule.endswith('/') or named:
+        return covers(path_rule, path)
+    rest = path[len(path_rule):] if path.startswith(path_rule) else ''
+    return re.fullmatch(rf'{n}(?:[-.][^/]*)?', rest) is not None
+
+
+def check_grant_paths(body, here):
+    m = CHECK_GRANT.search(body)
+    if not m:
+        return set()
+    text, owner = body[m.end():], here.split('/')[0]
+    repos, paths = set(), set()
+    for t in re.finditer(r'`([^`]*)`', text):
+        token = t.group(1)
+        if (REPO_NAME.fullmatch(token) and text[:t.start()].endswith('in ')
+                and (token.split('/')[0].lower() == owner or '.' not in token.split('/')[1])):
+            repos.add(token.lower())
+        elif scope_path(token):
+            paths.add(token)
+    return paths if not repos or here in repos else set()
+
+
+def granted(items, trusted, here):
+    paths = []
+    for c in items:
+        if author_of(c) not in trusted:
+            continue
+        body = str(c.get('body') or '')
+        for line in body.splitlines():
+            m = GRANT_LINE.fullmatch(line.strip())
+            if not m:
+                continue
+            repos = {r.group(2).lower() for r in GRANT_REPO.finditer(m.group(2))}
+            if (not repos or repos == {here}) and m.group(1) in check_grant_paths(body, here):
+                paths.append(m.group(1))
+    return paths
+
+
+class ScopeSources:
+    def __init__(self, repo, n, base, here):
+        self.repo, self.n, self.base, self.here = repo, n, base, here
+        self.text = self.fleet = self.grants = None
+
+    def fleet_rules(self):
+        if self.fleet is None:
+            self.text = local_fleet(self.base)
+            self.fleet = fleet_supporting(self.text or '', self.n)
+        return self.fleet
+
+    def granted(self):
+        if self.grants is None:
+            self.fleet_rules()
+            self.grants = []
+            if self.text is None:
+                print(f'scope: note: no docs/agents/fleet.md at {self.base}: no F4 grant is trusted')
+                return self.grants
+            try:
+                trusted = parse_record_authors(self.text)
+            except Untrusted as e:
+                print(f'scope: note: {str(e).rpartition(": ")[0]}: no F4 grant is trusted')
+                return self.grants
+            self.grants = granted(comments(self.repo, self.n), trusted, self.here)
+        return self.grants
 
 
 def changed(base):
@@ -497,6 +598,7 @@ def cmd_scope(repo, n, base, supporting, by_hand):
     if by_hand and not any(b['annotated'] and any(r == here for _, r in b['paths']) for b in bullets):
         raise Unreadable('--owned: no annotated owned bullet for this repository: ask first')
     outside = 0
+    sources = ScopeSources(repo, n, base, here)
     for path in changed(base):
         if any(covers(rule, path) for rule in plain):
             print(f'owned: {path}')
@@ -506,6 +608,10 @@ def cmd_scope(repo, n, base, supporting, by_hand):
             print(f'owned, resolved by hand: {path}')
         elif any(covers(rule, path) for rule in supporting):
             print(f'supporting: {path}')
+        elif any(fleet_covers(rule, path, n) for rule in sources.fleet_rules()):
+            print(f'supporting: {path} (fleet.md)')
+        elif any(covers(rule, path) for rule in sources.granted()):
+            print(f'supporting: {path} (F4 grant)')
         else:
             print(f'OUT: {path}')
             outside += 1
@@ -601,8 +707,8 @@ def binding(c, at, verdict, head):
     return None
 
 
-def cmd_records(repo, n, ref, on_ticket, named):
-    authors = record_authors(ref, repo)
+def cmd_records(repo, n, ref, on_ticket, named, explicit_ref=False):
+    authors = record_authors(ref, repo, explicit_ref=explicit_ref)
     items = comments(repo, n)
     trusted = [c for c in items if author_of(c) in authors]
     print('authors: ' + ', '.join(authors))
@@ -653,11 +759,29 @@ def cmd_records(repo, n, ref, on_ticket, named):
     return 0
 
 
-def cmd_author():
-    user = gh_json(['api', 'user'], 'the GitHub user')
-    login, uid = user.get('login'), user.get('id')
-    if not (isinstance(login, str) and LOGIN.fullmatch(login) and isinstance(uid, int)):
+def author_identity():
+    try:
+        user = gh_json(['api', 'user'], 'the GitHub user')
+    except Unreadable:
+        gql = gh_json(['api', 'graphql', '-f', 'query=query { viewer { login databaseId } }'],
+                      'the GitHub user', pool='graphql')
+        if not isinstance(gql, dict) or gql.get('errors'):
+            raise Unreadable('cannot read the GitHub user: unexpected shape')
+        data = gql.get('data')
+        viewer = data.get('viewer') if isinstance(data, dict) else None
+        login = viewer.get('login') if isinstance(viewer, dict) else None
+        uid = viewer.get('databaseId') if isinstance(viewer, dict) else None
+    else:
+        if not isinstance(user, dict):
+            raise Unreadable('cannot read the GitHub user: unexpected shape')
+        login, uid = user.get('login'), user.get('id')
+    if not (isinstance(login, str) and LOGIN.fullmatch(login) and type(uid) is int and uid > 0):
         raise Unreadable('cannot read the GitHub user: unexpected shape')
+    return login, uid
+
+
+def cmd_author():
+    login, uid = author_identity()
     email = f'{uid}+{login}@users.noreply.github.com'
     run(['git', 'config', 'user.name', login], 'git config')
     run(['git', 'config', 'user.email', email], 'git config')
@@ -970,14 +1094,14 @@ def cmd_push(receipt, command, seed_from=None):
     return 0
 
 
-def cmd_post_receipt(repo, pr, receipt, ref):
+def cmd_post_receipt(repo, pr, receipt, ref, explicit_ref=False):
     try:
         body = Path(receipt).read_text(encoding='utf-8')
     except (OSError, UnicodeDecodeError):
         raise Unreadable('cannot read the receipt file')
     if not re.fullmatch(r'First successful push: [0-9a-f]{40} at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n', body):
         raise Unreadable('the receipt file is not one receipt line')
-    authors = record_authors(ref, repo)
+    authors = record_authors(ref, repo, explicit_ref=explicit_ref)
 
     def existing():
         return next((c for c in comments(repo, pr)
@@ -1047,13 +1171,14 @@ def main(argv):
                 raise ValueError
             else:
                 args.append(item)
-        ref = flags['--fleet-ref'][-1] if flags['--fleet-ref'] else 'origin/main'
+        explicit_ref = bool(flags['--fleet-ref'])
+        ref = flags['--fleet-ref'][-1] if explicit_ref else 'origin/main'
         name = args[:1]
         seeds = flags['--seed-from']
         if (command is not None or seeds) and name != ['push']:
             raise ValueError
         if name == ['read'] and len(args) == 3 and not ticket_mode:
-            return cmd_read(args[1], int(args[2]), ref)
+            return cmd_read(args[1], int(args[2]), ref, explicit_ref)
         if name == ['scope'] and len(args) == 3 and not ticket_mode and len(flags['--base']) <= 1:
             base = flags['--base'][0] if flags['--base'] else 'origin/main'
             return cmd_scope(args[1], int(args[2]), base, flags['--supporting'], flags['--owned'])
@@ -1063,13 +1188,13 @@ def main(argv):
             named = flags['--comment'][0] if flags['--comment'] else None
             if named is not None and not named.isdigit():
                 raise ValueError
-            return cmd_records(args[1], int(args[2]), ref, ticket_mode, named)
+            return cmd_records(args[1], int(args[2]), ref, ticket_mode, named, explicit_ref)
         if name == ['author'] and len(args) == 1:
             return cmd_author()
         if name == ['push'] and len(args) == 2 and command and len(seeds) <= 1:
             return cmd_push(args[1], command, seeds[0] if seeds else None)
         if name == ['post-receipt'] and len(args) == 4:
-            return cmd_post_receipt(args[1], int(args[2]), args[3], ref)
+            return cmd_post_receipt(args[1], int(args[2]), args[3], ref, explicit_ref)
         raise ValueError
     except ValueError:
         print(USAGE, file=sys.stderr)

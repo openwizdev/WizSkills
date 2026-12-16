@@ -28,6 +28,7 @@ ISO_TIME = checks.ISO_TIME
 GH_CLI_ZERO_TIME = checks.GH_CLI_ZERO_TIME
 ACTION_JOB = checks.ACTION_JOB
 check_kind = checks.check_kind
+check_completed = checks.check_completed
 iso_stamp = checks.iso_stamp
 action_job_id = checks.action_job_id
 group_checks = checks.group_checks
@@ -47,6 +48,10 @@ MERGE = re.compile(
 )
 LEFT = re.compile(r'archive #([1-9][0-9]*): ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
+LANDED = re.compile(r'merged ([0-9a-f]{40})\b')
+PLAN_APPROVAL = ('**Machine plan approval, ', '**Plan graph approved by')
+SPEC_DIGEST = re.compile(r'spec #([1-9][0-9]*) body sha256 ([0-9a-f]{64})')
+HUMAN_FINGERPRINT = re.compile(r'\s*Fingerprint:\s*`?([0-9a-f]{64})`?\s*')
 ASSIGNED = ('launch-fleet: review started ', 'launch-fleet: re-check sent ')
 BUILT = ('launch-fleet: starting', 'launch-fleet: started', 'launch-fleet: start checked, branch ')
 STARTED = ('launch-fleet: starting', 'launch-fleet: started')
@@ -62,8 +67,10 @@ PROVIDERS = {'claude-code': 'claude', 'codex': 'codex', 'antigravity': 'gemini'}
 REVIEW_HARNESSES = ('claude', 'codex', 'gemini')
 
 
-def cli_harness(harness):
-    return 'antigravity' if harness == 'gemini' else harness
+def cli_harness(harness, host_name=None):
+    if harness == 'gemini':
+        return 'agy' if host_name == 'local' else 'antigravity'
+    return harness
 
 
 def driver(harness):
@@ -104,10 +111,20 @@ def backoff_reason(stderr):
 
 
 def check_running(c):
+    kind = check_kind(c)
+    if kind == 'CheckRun':
+        return not check_completed(c)
+    if kind == 'StatusContext':
+        return c.get('state') in ('PENDING', 'EXPECTED')
     return c.get('status', 'COMPLETED') != 'COMPLETED' or c.get('state') in ('PENDING', 'EXPECTED')
 
 
 def check_green(c):
+    kind = check_kind(c)
+    if kind == 'CheckRun':
+        return check_completed(c) and c.get('conclusion') in GREEN
+    if kind == 'StatusContext':
+        return c.get('state') in GREEN
     done = c.get('conclusion') if 'conclusion' in c else c.get('state')
     return c.get('status', 'COMPLETED') == 'COMPLETED' and done in GREEN
 
@@ -119,7 +136,7 @@ def sibling(name):
     return module
 
 
-post, status, host = sibling('post'), sibling('status'), sibling('host')
+post, status, host, card = sibling('post'), sibling('status'), sibling('host'), sibling('card')
 
 
 class Refused(Exception):
@@ -248,6 +265,37 @@ class Session:
         self.next_ci = 0
         self.reconciled = []
         self.watch = {}
+        self.build = self.host = card.UNKNOWN
+        self.shown = False
+        self.counts = {'started': 0, 'reviewed': 0}
+        self.carded, self.readied = set(), set()
+
+    def presence(self):
+        try:
+            text = self.fleet()
+            self.build, self.host = card.version(), card.driver_name(text)
+            said = card.line(self.build, self.repo, self.spec, self.host, *card.harnesses(text))
+        except Exception:
+            said = card.line(self.build, self.repo, self.spec, self.host, card.UNKNOWN, card.UNKNOWN)
+        self.shown = True
+        return said
+
+    def closing(self):
+        return card.closing(self.build, self.counts['started'], self.counts['reviewed'], len(self.landed))
+
+    def run_card(self, p, n, merged=None):
+        if merged is None and self.a.no_merge:
+            merged = 'left'
+        if merged not in (None, 'left'):
+            self.carded.add(p)
+        try:
+            said = card.post_card(self.repo, p, n, self.spec, self.build, self.host, merged)
+        except card.Stop as e:
+            said = 'not written: %s' % e
+        except Exception as e:
+            said = 'not written (%s)' % type(e).__name__
+        if not said.startswith(('none', 'unchanged')):
+            print('OpenWiz run card: #%s %s' % (p, said), flush=True)
 
     def valid_repo(self, repo):
         return not repo or (bool(REPO.fullmatch(repo)) and repo.split('/')[1] not in ('.', '..'))
@@ -326,7 +374,9 @@ class Session:
         done = [key for key, (since, number) in sorted(self.live.items())
                 if (agent is None or key[0] == agent) and self.ended(*key, since, number)]
         for key in done:
-            del self.live[key]
+            _, number = self.live.pop(key)
+            if key[0] == 'reviewer':
+                self.run_card(key[1], number)
         return bool(done)
 
     def attempt_start(self, comments):
@@ -335,6 +385,10 @@ class Session:
         if not starts:
             return None
         latest = starts[-1]
+        if any(c['id'] > latest['id'] and (first(c) == 'launch-fleet: archived'
+                                           or first(c).startswith('launch-fleet: old builder archived'))
+               for c in ordered):
+            return None
         if first(latest).startswith('launch-fleet: start checked, branch '):
             earlier = [c for c in ordered if c['id'] < latest['id'] and first(c).startswith(STARTED)]
             if earlier and not any(earlier[-1]['id'] < c['id'] < latest['id']
@@ -650,15 +704,17 @@ class Session:
         except host.Unreadable:
             return False
 
-    def remote_review_host(self, p, row, roster, picked):
+    def review_host_name(self, p, row, roster, picked):
         if roster is not None:
             entry, _ = (self.roster_assignment(roster, p, 'review-ticket', cli_harness(row[0]), row[1], picked)
                         if row else (None, None))
-            return self.driver_has_own_sandbox(entry['driver']) if entry else False
+            return entry['driver'] if entry else ''
         r = script('host.py', 'which')
         out = r.stdout.strip() if r.returncode == 0 else ''
-        host_name = out[len('host: '):] if out.startswith('host: ') and out != 'host: none' else ''
-        return self.driver_has_own_sandbox(host_name)
+        return out[len('host: '):] if out.startswith('host: ') and out != 'host: none' else ''
+
+    def remote_review_host(self, p, row, roster, picked):
+        return self.driver_has_own_sandbox(self.review_host_name(p, row, roster, picked))
 
     def review_row(self, built, choice, fallback_text=None):
         if choice is None or not self.other_family_ok(built, choice[0]):
@@ -686,22 +742,25 @@ class Session:
             if not self.other_family_ok(built, row[0]):
                 raise NeedsYou('the review of #%s waits: the models rule names no other-family reviewer' % p)
             picked = self.review_row(built, row, roster[0]) if roster is not None else None
-            remote = self.remote_review_host(p, row, roster, picked)
-            cli = cli_harness(row[0])
-            local_other = bool(row[0] in REVIEW_HARNESSES and shutil.which(cli))
+            host_name = self.review_host_name(p, row, roster, picked)
+            remote = self.driver_has_own_sandbox(host_name)
+            local_cli = cli_harness(row[0], host_name)
+            local_other = bool(row[0] in REVIEW_HARNESSES and shutil.which(local_cli))
             if remote or local_other:
                 if roster is None:
-                    return cli, row[1], 'other-family', []
+                    return local_cli, row[1], 'other-family', []
                 if picked is None:
                     raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
                                    % (p, row[0]))
-                return cli, row[1], 'other-family', ['--row', picked]
+                return cli_harness(row[0]), row[1], 'other-family', ['--row', picked]
             raise NeedsYou("#%s's reviewer harness %s is not installed, so its review waits"
                            % (n, row[0] or 'other-family'))
         picked = self.review_row(built, row) if roster is not None else None
-        remote = self.remote_review_host(p, row, roster, picked)
+        host_name = self.review_host_name(p, row, roster, picked)
+        remote = self.driver_has_own_sandbox(host_name)
+        local_cli = cli_harness(row[0], host_name) if row is not None else None
         local_other = bool(
-            (row is not None and self.other_family_ok(built, row[0]) and shutil.which(cli_harness(row[0])))
+            (row is not None and self.other_family_ok(built, row[0]) and shutil.which(local_cli))
             or (built in OTHER and shutil.which('claude') and shutil.which('codex'))
         )
         if remote or local_other:
@@ -710,13 +769,12 @@ class Session:
                                % (p, REVIEWS[built]))
             if not self.other_family_ok(built, row[0]):
                 raise NeedsYou('the review of #%s waits: the models rule names no other-family reviewer' % p)
-            cli = cli_harness(row[0])
             if roster is None:
-                return cli, row[1], 'other-family', []
+                return local_cli, row[1], 'other-family', []
             if picked is None:
                 raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
                                % (p, row[0]))
-            return cli, row[1], 'other-family', ['--row', picked]
+            return cli_harness(row[0]), row[1], 'other-family', ['--row', picked]
         if built not in OTHER:
             if row is None:
                 raise NeedsYou('the review of #%s waits: ops-starts: %s waits: no other-family choice'
@@ -787,29 +845,79 @@ class Session:
                 setting[cells[0]] = (cells[1], value[1] if value else None)
         return found
 
+    def approved_spec(self):
+        approvals = [c for c in self.thread(self.spec) if c['body'].lstrip().startswith(PLAN_APPROVAL)]
+        if not approvals or not all(type(c.get('id')) is int for c in approvals):
+            raise NeedsYou('spec #%s has no readable plan approval to take the approved spec from' % self.spec)
+        latest = max(approvals, key=lambda c: c['id'])
+        digests = sorted({m[2] for m in map(SPEC_DIGEST.fullmatch, latest['body'].splitlines())
+                          if m and m[1] == self.spec})
+        if not digests and latest['body'].lstrip().startswith(PLAN_APPROVAL[1]):
+            digests = self.fingerprinted_digest(latest)
+        if len(digests) != 1:
+            raise NeedsYou('the latest plan approval of spec #%s (comment %s) records %s spec #%s digest%s, so no '
+                           'brief can carry its goal' % (self.spec, latest['id'], len(digests) or 'no', self.spec,
+                                                         '' if len(digests) < 2 else 's'))
+        issue = post.read_json('api', 'repos/%s/issues/%s' % (self.repo, self.spec))
+        if not isinstance(issue, dict) or not isinstance(issue.get('body'), str):
+            raise Unreadable("spec #%s's body could not be read" % self.spec)
+        return issue['body'], digests[0]
+
+    def fingerprinted_digest(self, approval):
+        prints = {m[1] for m in map(HUMAN_FINGERPRINT.fullmatch, approval['body'].splitlines()) if m}
+        if len(prints) != 1:
+            return []
+        revision = os.environ.get('LAUNCH_FLEET_REVISION') or str(HERE.parent.parent / 'to-tickets' / 'revision.sh')
+        try:
+            r = subprocess.run(['sh', revision, self.spec], capture_output=True, timeout=TIMEOUT,
+                               stdin=subprocess.DEVNULL, env=dict(os.environ, GH_REPO=self.repo))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Unreadable("revision.sh could not print spec #%s's plan (%s)" % (self.spec, type(e).__name__))
+        if r.returncode or not r.stdout:
+            raise Unreadable("revision.sh could not print spec #%s's plan" % self.spec)
+        [fingerprint] = prints
+        if hashlib.sha256(r.stdout).hexdigest() != fingerprint:
+            raise NeedsYou('the fingerprint of the latest plan approval of spec #%s (comment %s) is not the plan now, '
+                           'so no brief can carry its goal' % (self.spec, approval['id']))
+        lines = r.stdout.split(b'\n')
+        found = SPEC_DIGEST.fullmatch(lines[1].decode('ascii', 'replace')) if len(lines) > 2 else None
+        if lines[0] != b'plan-graph revision v2' or not found or found[1] != self.spec:
+            raise NeedsYou("revision.sh printed no spec #%s digest for the latest plan approval's fingerprint"
+                           % self.spec)
+        return [found[2]]
+
     def review(self, p, n, head, line=None):
         harness, model, family, row = self.reviewer(p, n, head)
+        target = '%s#%s' % (self.repo, p)
+        body, digest = self.approved_spec()
+        with tempfile.TemporaryDirectory(prefix='openwiz-spec-') as folder:
+            spec = Path(folder) / 'spec.json'
+            spec.write_text(json.dumps({'body': body}), encoding='utf-8')
+            brief = script('brief.py', 'reviewer', target, head, *(['same-family'] if family == 'same-family' else []),
+                           '--spec', spec, '--spec-hash', digest)
+        if brief.returncode:
+            said = (brief.stderr.strip().splitlines() or [''])[-1]
+            raise NeedsYou('brief.py made no reviewer brief for %s%s' % (target, ': ' + said if said else ''))
         claim = self.claim(p, 'launch-fleet: review starting %s' % head, 'launch-fleet: review withdrawn %s' % head,
                            line=line)
         if not claim:
             return False
-        target = '%s#%s' % (self.repo, p)
-        brief = script('brief.py', 'reviewer', target, head, *(['same-family'] if family == 'same-family' else []))
-        if brief.returncode:
-            raise NeedsYou('brief.py made no reviewer brief for %s' % target)
         rest = '\nDriver review: %s\n\n%s' % (family, brief.stdout.strip())
         self.edit(claim, 'launch-fleet: review starting %s%s' % (head, rest))
         since = int(time.time())
         r, = self.answers([self.detached("#%s's review start" % p, 'host.py', 'start', self.repo, p, harness, model,
                                          'review-ticket', *row)])
         if r.returncode:
+            usage_family = 'antigravity' if harness == 'agy' else harness
             raise NeedsYou(self.refusal(claim, 'launch-fleet: review refused %s: %%s%s' % (head, rest.replace('%', '%%')),
-                                        p, r, usage_family=harness))
+                                        p, r, usage_family=usage_family))
         self.live[('reviewer', p)] = (since, n)
         self.prs[p] = n
         ver = settings_version(r.stdout)
         started_rest = '\nDriver review: %s%s\n\n%s' % (family, '\n' + ver if ver else '', brief.stdout.strip())
         self.edit(claim, 'launch-fleet: review started %s%s' % (head, started_rest))
+        self.counts['reviewed'] += 1
+        self.run_card(p, n)
         return True
 
     def fleet(self):
@@ -873,6 +981,7 @@ class Session:
             started = self.start(ready[:room], starts)
             self.acted.update(starts[n] for n in started)
             if started:
+                self.counts['started'] += len(started)
                 did.append('started ' + ', '.join('#' + n for n in started))
         acted = acted or bool(did)
         if ready[room:]:
@@ -1105,6 +1214,7 @@ class Session:
                 del self.queued[p]
                 self.release(n, p)
                 self.landed.append('merged: #%s for #%s at %s' % (p, n, head))
+                self.run_card(p, n, (LANDED.match(line) or ['', 'fleet'])[1])
                 did.append('#%s merged' % p)
                 moved = True
             elif line.startswith('open'):
@@ -1140,6 +1250,9 @@ class Session:
                 continue
             if receipt_drop or self.green(p, checks):
                 ready.append((found, receipt_drop))
+                if (p, head) not in self.readied:
+                    self.readied.add((p, head))
+                    self.run_card(p, n)
             else:
                 self.held.add(p)
         if not ready:
@@ -1184,6 +1297,7 @@ class Session:
             if r.returncode == 0 and line.startswith('merged '):
                 self.release(n, p)
                 self.landed.append('merged: #%s for #%s at %s' % (p, n, head))
+                self.run_card(p, n, (LANDED.match(line) or ['', 'fleet'])[1])
                 self.acted.add(found[0])
                 did.append('#%s merged' % p)
                 moved = True
@@ -1207,6 +1321,8 @@ class Session:
             state = self.state(p)
             if state != 'OPEN':
                 self.shut.add(p)
+                if state == 'MERGED' and p in self.prs and p not in self.carded:
+                    self.run_card(p, self.prs[p], 'outside')
             now[p] = (state, sorted(json.dumps(c, sort_keys=True) for c in self.rollup))
         before, self.ci = self.ci, now
         if before is None:
@@ -1292,16 +1408,19 @@ def main(argv):
     session = Session(args, command)
     try:
         with lock(args.repo, args.spec):
+            print(session.presence(), flush=True)
             try:
                 session.loop()
             except Done as e:
                 print('session: done: %s' % e)
                 print(''.join(line + '\n' for line in session.landed), end='')
+                print(session.closing())
                 return 0
             except NeedsYou as e:
                 print('session: stopped at tick %d: needs you: %s' % (session.tick_no, e))
                 print(''.join(line + '\n' for line in session.landed), end='')
                 print('carry on: ' + command)
+                print(session.closing())
                 return 3
             except KeyboardInterrupt:
                 left = ''.join('; %s had not answered, so its record stays for launch-fleet to reconcile' % job
@@ -1310,6 +1429,7 @@ def main(argv):
                       % (session.tick_no, left))
                 print(''.join(line + '\n' for line in session.landed), end='')
                 print('carry on: ' + command)
+                print(session.closing())
                 return 130
     except Refused as e:
         print('session: refused: %s' % e)
@@ -1318,6 +1438,8 @@ def main(argv):
         print('session.py: %s' % e, file=sys.stderr)
         print(''.join(line + '\n' for line in session.landed), end='', file=sys.stderr)
         print('carry on: ' + command, file=sys.stderr)
+        if session.shown:
+            print(session.closing())
         return 2
 
 

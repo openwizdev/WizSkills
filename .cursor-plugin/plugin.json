@@ -1,0 +1,17 @@
+{
+  "name": "openwiz",
+  "displayName": "OpenWiz",
+  "version": "0.6.0",
+  "description": "Install OpenWiz",
+  "author": {
+    "name": "OpenWiz"
+  },
+  "repository": "https://github.com/openwizdev/WizSkills",
+  "license": "Apache-2.0",
+  "keywords": [
+    "Claude Code, Codex, Cursor or another coding agent"
+  ],
+  "skills": [
+    "./skills/install"
+  ]
+}

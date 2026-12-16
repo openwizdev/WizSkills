@@ -249,8 +249,20 @@ def pull_repo(w, p):
     return p.get('repo') or w['repo'] if isinstance(p, dict) else w['repo']
 
 
+def issue_repo(w, i):
+    return i.get('repo') or w['repo'] if isinstance(i, dict) else w['repo']
+
+
+def parent_repo(w, i):
+    return i.get('parentRepo') or issue_repo(w, i) if isinstance(i, dict) else w['repo']
+
+
 def foreign_repos(w):
-    return sorted({pull_repo(w, p) for p in each_opt(w.get('pulls'))} - {w['repo']})
+    return sorted(({pull_repo(w, p) for p in each_opt(w.get('pulls'))}
+                   | {issue_repo(w, i) for i in each_opt(w.get('issues'))}
+                   | {i['parentRepo'] for i in each_opt(w.get('issues')) if isinstance(i, dict) and i.get('parentRepo')}
+                   | {c['repo'] for p in each_opt(w.get('pulls'))
+                      for c in each_opt(get(p, 'closes')) if isinstance(c, dict) and c.get('repo')}) - {w['repo']})
 
 
 def repo_id(w, r):
@@ -267,7 +279,8 @@ def view(w, r):
                     files.pop(k, None)
                 else:
                     files[k] = v
-    return dict(w, repo=r, files=files, issues=each_opt(w.get('issues')) if r == w['repo'] else [],
+    return dict(w, repo=r, files=files,
+                issues=[i for i in each_opt(w.get('issues')) if issue_repo(w, i) == r],
                 pulls=[p for p in each_opt(w.get('pulls')) if pull_repo(w, p) == r])
 
 
@@ -339,11 +352,12 @@ def main(argv):
             with open(env['FAKE_GH_REVISION_WORLD']) as f:
                 w = json.load(f)
         n = int(args[2])
-        found = [i for i in each(w.get('issues')) if get(i, 'number') == n]
+        view_repo = env.get('GH_REPO') or repo
+        found = [i for i in each(w.get('issues')) if get(i, 'number') == n and issue_repo(w, i) == view_repo]
         if not found:
             fail('Could not resolve to an issue: ' + args[2])
         i = found[0]
-        subs = [{'number': get(s, 'number')} for s in children(w, n)]
+        subs = [{'number': get(s, 'number')} for s in children(w, n) if parent_repo(w, s) == view_repo]
         full = {'number': get(i, 'number'), 'title': get(i, 'title'), 'body': alt(get(i, 'body'), ''),
                 'subIssues': {'totalCount': len(subs), 'nodes': subs},
                 'blockedBy': {'nodes': [{'number': b} for b in each_opt(get(i, 'blockedBy'))]}}
@@ -443,7 +457,7 @@ def graphql(w, repo, o, ids, page, answer):
     if op in ('Singles', 'Search', 'Nodes', 'Blockers'):
         if owner + name:
             fail(op + ' takes no owner or name')
-    elif owner + '/' + name != repo and not (op in ('Checks', 'Merged', 'Facts', 'Comments', 'ClaimPull') and owner + '/' + name in foreign_repos(w)):
+    elif owner + '/' + name != repo and not (op in ('Checks', 'Merged', 'Facts', 'Comments', 'ClaimPull', 'Spec') and owner + '/' + name in foreign_repos(w)):
         fail('graphql for %s/%s, not %s' % (owner, name, repo))
     label = ''
     if op == 'Singles':
@@ -557,8 +571,11 @@ def graphql(w, repo, o, ids, page, answer):
                            'updatedAt': alt(get(c, 'edited'), get(c, 'at')), 'body': get(c, 'body')}
                           for c in each_opt(get(x, 'comments'))]}
 
-    def closing(n):
-        return [p for p in pulls if any(c == n for c in each(get(p, 'closes')))]
+    def closing(n, r=None):
+        want = r or repo
+        return [p for p in pulls if any(
+            (c == n and want == repo) or (isinstance(c, dict) and c.get('number') == n and (c.get('repo') or repo) == want)
+            for c in each(get(p, 'closes')))]
 
     def checks(p):
         out = []
@@ -626,7 +643,7 @@ def graphql(w, repo, o, ids, page, answer):
                     blockers.append({'number': get(i, 'number'), 'state': get(i, 'state'),
                                      'closedByPullRequestsReferences': {'nodes': [
                                          {'number': get(p, 'number'), 'merged': get(p, 'state') == 'MERGED',
-                                          'baseRefName': get(p, 'base')} for p in closing(get(i, 'number'))]}})
+                                          'baseRefName': get(p, 'base')} for p in closing(get(i, 'number'), issue_repo(w, i))]}})
         return {'number': get(t, 'number'), 'title': get(t, 'title'), 'state': get(t, 'state'),
                 'body': alt(get(t, 'body'), ''),
                 'labels': {'pageInfo': {'hasNextPage': False}, 'nodes': [{'name': l} for l in each_opt(get(t, 'labels'))]},
@@ -637,10 +654,11 @@ def graphql(w, repo, o, ids, page, answer):
                 'comments': comments(t),
                 'blockedBy': {'pageInfo': {'hasNextPage': alt(get(t, 'blockersTruncated'), False)}, 'nodes': blockers},
                 'closedByPullRequestsReferences': {'pageInfo': {'hasNextPage': alt(get(t, 'linkedPrsTruncated'), False)},
-                                                   'nodes': [pr(p) for p in closing(get(t, 'number'))]}}
+                                                   'nodes': [pr(p) for p in closing(get(t, 'number'), issue_repo(w, t))]}}
 
-    def subs_total(n):
-        return len([i for i in issues if get(i, 'parent') == n])
+    def subs_total(n, r=None):
+        want = r or repo
+        return len([i for i in issues if get(i, 'parent') == n and parent_repo(w, i) == want])
 
     def history(x):
         old = ([{'id': 1 + k, 'at': '2026-01-01T00:00:00Z', 'body': 'Synthetic old comment'} for k in range(51)]
@@ -696,6 +714,8 @@ def graphql(w, repo, o, ids, page, answer):
             if not re.search(r'\b%s: %s\(number: \$%s\)' % (alias, 'issue' if alias[0] == 'i' else 'issueOrPullRequest', alias), query):
                 fail('an item the query does not read: ' + alias)
             x = find(number_of(value))
+            if isinstance(x, dict) and x.get('factsNotFound'):
+                x = None
             if alias[0] == 'i' and x is not None and x in issues:
                 found[alias] = issue_facts(x)
                 if found[alias] is None:
@@ -793,16 +813,27 @@ def graphql(w, repo, o, ids, page, answer):
         out = {'data': {'repository': {'databaseId': 1, 'defaultBranchRef': {'name': w.get('default')},
                                        'issues': dict({'totalCount': len(specs)}, **window(specs))}}}
     elif op == 'Item':
+        ask_parent_repo = bool(re.search(r'parent\s*\{\s*repository\s*\{\s*nameWithOwner\s*\}', query))
+
         def item(i):
             t = ticket(i)
-            t['subIssuesSummary'] = {'total': subs_total(get(i, 'number'))}
+            t['subIssuesSummary'] = {'total': subs_total(get(i, 'number'), issue_repo(w, i))}
             if get(i, 'parent') is None:
                 t['parent'] = None
             else:
-                ss = [s for s in issues if get(s, 'number') == get(i, 'parent')]
+                p_repo = parent_repo(w, i)
+                ss = [s for s in issues if get(s, 'number') == get(i, 'parent') and issue_repo(w, s) == p_repo]
                 s = ss[0] if ss else None
-                t['parent'] = {'number': get(s, 'number'), 'state': get(s, 'state'), 'comments': comments(s),
-                               'subIssuesSummary': {'total': subs_total(get(s, 'number'))}}
+                if s is None and isinstance(i, dict) and i.get('parentNotFound'):
+                    p_node = {'number': get(i, 'parent'), 'state': 'OPEN',
+                              'comments': {'pageInfo': {'hasPreviousPage': False}, 'nodes': []},
+                              'subIssuesSummary': {'total': 1}}
+                else:
+                    p_node = {'number': get(s, 'number'), 'state': get(s, 'state'), 'comments': comments(s),
+                              'subIssuesSummary': {'total': subs_total(get(s, 'number'), p_repo)}}
+                if ask_parent_repo:
+                    p_node['repository'] = {'nameWithOwner': p_repo}
+                t['parent'] = p_node
             return t
         n = number_of(number)
         ps = [p for p in own_pulls if get(p, 'number') == n]
@@ -812,7 +843,30 @@ def graphql(w, repo, o, ids, page, answer):
             closes = each(get(p, 'closes')) if get(p, 'closes') is not None else None
             if closes is None:
                 fail('the world is not valid')
-            nodes = [item(i) for c in closes[start:start + tickets] for i in issues if get(i, 'number') == c]
+            ask_repo = bool(re.search(r'closingIssuesReferences\b[\s\S]*?\bnodes\s*\{\s*repository\s*\{\s*nameWithOwner\s*\}', query))
+            nodes = []
+            for c in closes[start:start + tickets]:
+                if isinstance(c, dict):
+                    target_repo, target_num = c.get('repo') or repo, c.get('number')
+                    found_i = next((i for i in issues if get(i, 'number') == target_num and issue_repo(w, i) == target_repo), None)
+                    if found_i is not None:
+                        node = item(found_i)
+                    elif c.get('notFound'):
+                        node = {'number': target_num, 'parent': None, 'subIssuesSummary': {'total': 0},
+                                'lastEditedAt': None, 'editor': None, 'timelineItems': {'nodes': []},
+                                'closedByPullRequestsReferences': {'pageInfo': {'hasNextPage': False}, 'nodes': [pr(p)]}}
+                    else:
+                        continue
+                    if ask_repo:
+                        node['repository'] = {'nameWithOwner': target_repo}
+                    nodes.append(node)
+                else:
+                    for i in issues:
+                        if get(i, 'number') == c and issue_repo(w, i) == repo:
+                            node = item(i)
+                            if ask_repo:
+                                node['repository'] = {'nameWithOwner': repo}
+                            nodes.append(node)
             target = {'__typename': 'PullRequest', 'number': get(p, 'number'), 'state': get(p, 'state'),
                       'closingIssuesReferences': {'pageInfo': {'hasNextPage': len(closes) > start + tickets,
                                                                'endCursor': tostring(start + tickets)},
@@ -838,17 +892,30 @@ def graphql(w, repo, o, ids, page, answer):
                                         'nodes': nodes}}}}}
     elif op == 'Spec':
         n = number_of(number)
-        ss = [i for i in issues if get(i, 'number') == n]
+        target_repo = (owner + '/' + name) if owner and name else repo
+        ss = [i for i in issues if get(i, 'number') == n and issue_repo(w, i) == target_repo]
         if not ss:
             out = {'data': {'repository': {'issue': None}}, 'errors': [{'message': 'Could not resolve to an Issue'}]}
         else:
             s = ss[0]
-            subs = sort_by([i for i in issues if get(i, 'parent') == get(s, 'number')], lambda i: get(i, 'number'))
-            out = {'data': {'repository': {'issue': {
+            subs = sort_by([i for i in issues if get(i, 'parent') == get(s, 'number') and parent_repo(w, i) == target_repo],
+                           lambda i: get(i, 'number'))
+            ask_spec_repo = bool(re.search(r'issue\(number:\s*\$number\)\s*\{\s*repository\s*\{\s*nameWithOwner\s*\}', query))
+            ask_sub_repo = bool(re.search(r'subIssues\b[\s\S]*?\bnodes\s*\{\s*repository\s*\{\s*nameWithOwner\s*\}', query))
+            sub_nodes = []
+            for t in subs[:tickets]:
+                tn = ticket(t)
+                if ask_sub_repo:
+                    tn['repository'] = {'nameWithOwner': issue_repo(w, t)}
+                sub_nodes.append(tn)
+            spec_obj = {
                 'number': get(s, 'number'), 'title': get(s, 'title'), 'state': get(s, 'state'),
                 'body': alt(get(s, 'body'), ''), 'updatedAt': updated(s), 'comments': comments(s),
                 'subIssues': {'pageInfo': {'hasNextPage': truthy(alt(get(s, 'subIssuesTruncated'), False)) or len(subs) > tickets},
-                              'nodes': [ticket(t) for t in subs[:tickets]]}}}}}
+                              'nodes': sub_nodes}}
+            if ask_spec_repo:
+                spec_obj['repository'] = {'nameWithOwner': issue_repo(w, s)}
+            out = {'data': {'repository': {'issue': spec_obj}}}
     else:
         merged = sort_by([p for p in view(w, owner + '/' + name)['pulls'] if get(p, 'state') == 'MERGED'], lambda p: get(p, 'updatedAt'))[::-1]
         out = {'data': {'repository': {'pullRequests': window([

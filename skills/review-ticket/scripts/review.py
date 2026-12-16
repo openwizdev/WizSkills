@@ -58,7 +58,14 @@ TEST_RULE = re.compile(r"\b(?:catches|no new test): \S")
 SELF_CHECK = re.compile(r"(?i) {0,3}##[ \t]+self-check[ \t]*")
 SECTION_END = re.compile(r" {0,3}#{1,2}(?:[ \t]|$)")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
-PROBE = re.compile(r"`[^`]+`.*\bprinted\b[^A-Za-z0-9`]*[A-Za-z0-9`]|\bn/a:[^A-Za-z0-9]*[A-Za-z0-9]")
+PROBES = ("undo", "error", "guard", "privacy", "data", "consumer")
+PROBE_LABEL = re.compile(r"\s*(?:[-*+]\s+)?(?:\*\*)?([^:`*]+?)(?:\*\*)?:(?:\*\*)?\s*")
+COMMAND = re.compile(r"(`[ \t]*[^\s`][^`]*`.*?)\bprinted\b[^A-Za-z0-9`]*[A-Za-z0-9`]")
+NOT_APPLICABLE = re.compile(r"n/a:[^A-Za-z0-9]*[A-Za-z0-9]", re.I)
+METADATA = re.compile(r"(?:^|[\s/'\"])(?:\.changeset/|changesets\.py\b|comment-check\b|context_budget\.py\b)")
+UNDO_SETUP = re.compile(r"(?:git\s+(?:restore|checkout|revert|switch|worktree|reset|apply)|cd)\s")
+NON_CODE = re.compile(r"(?:^|/)(?:\.changeset/|tests?/|test[-_][^/]*$|test\.[^/]+$|[^/]+\.test\.[^/]+$|"
+                      r"[^/]+_test\.[^/]+$|[^/]+\.(?:md|mdx|rst|txt)$)")
 PRIVATE = re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bthr_[A-Za-z0-9]{4,}|(?i:\bbearer\s+[A-Za-z0-9._-]{8,})")
 FAMILY_TRAILER = re.compile(r"^(?:Built-by|Fixed-by):[ \t]+(\S.*)$", re.I)
 MODEL_FAMILY = re.compile(
@@ -573,7 +580,7 @@ def facts_fields(description):
     return fields
 
 
-def self_check_misses(description):
+def self_check_misses(description, production=False):
     lines, inside, found = [], False, False
     for number, line in unfenced(description):
         if SELF_CHECK.fullmatch(line) and not found:
@@ -586,8 +593,31 @@ def self_check_misses(description):
         return ["no ## Self-check section with one line per probe"]
     if not lines:
         return ["the ## Self-check section has no probe lines"]
-    return [f"the ## Self-check line at description line {n} has neither a `command` with what it printed "
-            "nor n/a: <why>" for n, x in lines if not PROBE.search(x)]
+    required = PROBES + (("rulings",) if description_rulings(description) else ())
+    concrete = {"rulings"} if "rulings" in required else set()
+    if production:
+        concrete.update(("undo", "guard"))
+    seen, misses = set(), []
+    for n, line in lines:
+        label = PROBE_LABEL.match(line)
+        name = label[1].strip().lower() if label else ""
+        probe = next((key for key in (*PROBES, "rulings") if name.startswith(key)), None)
+        if name.startswith("overwrite"):
+            probe = "data"
+        seen.add(probe)
+        evidence = line[label.end():] if label else ""
+        if NOT_APPLICABLE.match(evidence):
+            if probe in concrete:
+                misses.append(f"the {probe} probe at description line {n} needs a command, not n/a")
+        elif not (command := COMMAND.match(evidence)):
+            misses.append(f"the ## Self-check line at description line {n} has neither a `command` with what it "
+                          "printed nor n/a: <why>")
+        elif production and probe == "undo":
+            commands = re.findall(r"`([^`]+)`", command[1])
+            steps = [step.strip() for cmd in commands for step in re.split(r"&&|\|\||[;|]", cmd) if step.strip()]
+            if not steps or all(METADATA.search(step) or UNDO_SETUP.match(step) for step in steps):
+                misses.append(f"undo at description line {n} must rerun a production proof, not just metadata gates")
+    return misses + [f"missing {key} probe in ## Self-check" for key in required if key not in seen]
 
 
 def family_trailer_misses(base):
@@ -635,7 +665,9 @@ def self_check(path, base):
         misses.append(f"the description does not name the head {head}")
     if not any(TEST_RULE.search(entry) for key in ("Test", "Tests") for entry in facts.get(key, [])):
         misses.append("no `catches: <the bug>` or `no new test: <why>` line")
-    misses += self_check_misses(description)
+    paths = git("diff", "--no-renames", "--name-only", "-z", "--no-ext-diff", f"{base}...HEAD")
+    production = any(path and not NON_CODE.search(path) for path in paths.split("\0"))
+    misses += self_check_misses(description, production)
     leaks = ["the description"] if PRIVATE.search(description) else []
     name, header = None, False
     for line in diff.splitlines():

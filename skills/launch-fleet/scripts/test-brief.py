@@ -11,6 +11,7 @@ from pathlib import Path
 import os
 import re
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -956,6 +957,45 @@ class SpecRequired(unittest.TestCase):
                 code, out, err = bare_brief(*args)
                 self.assertEqual((code, err), (0, ''), err)
                 self.assertTrue(out)
+
+    @catches('catches: the documented CloudRoom builder start substituting a refused brief straight into '
+             'room-cli\'s --prompt, so an edited spec still spawns a builder with an empty prompt.')
+    def test_the_documented_builder_start_spawns_nothing_when_the_brief_is_refused(self):
+        text = (HERE.parent / 'references' / 'builders.md').read_text(encoding='utf-8')
+        [block] = [b for b in re.findall(r'```sh\n(.*?)```', text, re.S) if 'room-cli thread spawn' in b]
+        with tempfile.TemporaryDirectory(prefix='builder-start-') as folder:
+            folder = Path(folder)
+            calls = folder / 'calls.jsonl'
+            (folder / 'bin').mkdir()
+            stub = folder / 'bin' / 'room-cli'
+            stub.write_text('#!%s\nimport json, os, sys\nwith open(os.environ["ROOM_CALLS"], "a") as f:\n'
+                            '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n' % sys.executable)
+            stub.chmod(0o755)
+            edited = folder / 'edited.json'
+            edited.write_text(json.dumps({'body': '## Goal\n\nSynthetic goal edited after approval.\n'}))
+            env = {k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_') and k != 'GH_REPO'}
+            env.update(PATH=os.pathsep.join([str(folder / 'bin'), os.environ['PATH']]), ROOM_CALLS=str(calls))
+            for name, spec, spawned in (('approved', APPROVED_SPEC, True), ('edited', edited, False)):
+                with self.subTest(spec=name):
+                    calls.write_text('')
+                    script = (block.replace("<this skill's folder>", str(HERE.parent))
+                              .replace('<ticket repo>#<N>', TICKET).replace('<spec file>', shlex.quote(str(spec)))
+                              .replace('<approved sha256>', APPROVED_HASH).replace('<ticket title>', 'synthetic')
+                              .replace('<harness>', 'synthetic').replace('<model>', 'synthetic')
+                              .replace('<effort>', 'high').replace('<N>', '12'))
+                    self.assertNotIn('<', script)
+                    r = subprocess.run(['sh', '-eu', '-c', script], capture_output=True, text=True, timeout=30,
+                                       env=env)
+                    made = [json.loads(line) for line in calls.read_text().splitlines()]
+                    if spawned:
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        self.assertEqual(len(made), 1)
+                        prompt = made[0][made[0].index('--prompt') + 1]
+                        self.assertEqual(prompt, GOAL_PREFIX + brief_full('builder', TICKET)[1])
+                    else:
+                        self.assertNotEqual(r.returncode, 0)
+                        self.assertEqual(made, [])
+                        self.assertIn('brief:', r.stderr)
 
 
 if __name__ == '__main__':

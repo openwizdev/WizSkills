@@ -43,6 +43,9 @@ SPEC_BODY = '## Goal\n\n' + SPEC_GOAL + '\n\n## Tickets\n\n- [ ] #5 synthetic 5\
 SPEC_SHA = '736e85d3b0b8b92e3abf1062b3f2bc121429d101b3a4b4421d2bbab434bf4d1a'
 STALE_SHA = 'f' * 64
 GOAL_OPENING = 'Spec goal (verbatim from the approved spec, sha256 %s):\n%s\n\n' % (SPEC_SHA, SPEC_GOAL)
+REVISION_TEXT = ('plan-graph revision v2\nspec #%s body sha256 %s\nticket #5 blocked-by none body sha256 %s title '
+                 'synthetic 5\n' % (SPEC, SPEC_SHA, 'd' * 64))
+REVISION_FINGERPRINT = hashlib.sha256(REVISION_TEXT.encode()).hexdigest()
 
 
 def catches(reason):
@@ -61,6 +64,13 @@ def plan_approval(*digests, spec=SPEC):
             '<details><summary>Revision text</summary>\n\n```text\nplan-graph revision v2\n%s'
             'ticket #5 blocked-by none body sha256 %s title synthetic 5\n```\n\n</details>'
             % (REPO, 'e' * 64, ''.join('spec #%s body sha256 %s\n' % (spec, d) for d in digests), 'd' * 64))
+
+
+def human_approval(fingerprint=REVISION_FINGERPRINT):
+    return ('**Plan graph approved by synthetic-owner, 2026-01-02, revision 2:** approved as proposed.\n'
+            'Private record: https://github.com/synthetic-owner/synthetic-records/issues/1#issuecomment-1\n\n'
+            '| Ticket | Title | Blocked by | Label |\n| --- | --- | --- | --- |\n'
+            '| #5 | synthetic 5 | none | ready-for-agent |\n\nFingerprint: `%s`\n' % fingerprint)
 
 
 _spec = importlib.util.spec_from_file_location('session_test_status', HERE / 'status.py')
@@ -89,6 +99,15 @@ def world():
 def records(w, n, start='launch-fleet: '):
     return [c['body'].split('\n')[0] for c in w['comments'].get(str(n), [])
             if c['user']['login'] == 'synthetic-owner' and c['body'].startswith(start)]
+'''
+
+FAKE_REVISION = WORLD + r'''
+with world() as w:
+    w.setdefault('revision_calls', []).append([sys.argv[1:], os.environ.get('GH_REPO')])
+    text = w.get('revision')
+if text is None:
+    print('revision.sh: cannot read the plan', file=sys.stderr); sys.exit(1)
+sys.stdout.write(text)
 '''
 
 FAKE_GH = WORLD + r'''
@@ -328,6 +347,7 @@ class Session(unittest.TestCase):
                      'records.py', 'grants.py', 'checks.py', 'card.py'):
             (self.scripts / name).symlink_to(HERE / name)
         self.program(self.scripts / 'fleet.sh', FAKE_FLEET)
+        self.program(self.home / 'revision.sh', FAKE_REVISION)
         (self.scripts / 'merge.py').write_text(FAKE_MERGE)
         self.program(self.home / 'bin/gh', FAKE_GH)
         for name in ('claude', 'codex'):
@@ -343,7 +363,7 @@ class Session(unittest.TestCase):
                                           'branches': {}, 'questions': [], 'spec': SPEC, 'spec_open': True,
                                           'queue': False, 'every_hide': [], 'blocked': {}, 'budget': 5000,
                                           'jobs': [], 'backoff': {}, 'bare': False, 'failing': [],
-                                          'reset_in': 3600}))
+                                          'reset_in': 3600, 'revision': REVISION_TEXT}))
         self.log = self.home / 'driver.log'
         path = [d for d in os.environ['PATH'].split(os.pathsep)
                 if not any(os.path.exists(os.path.join(d, name)) for name in ('claude', 'codex'))]
@@ -351,7 +371,8 @@ class Session(unittest.TestCase):
                         FAKE_REAL_FLEET=str(HERE / 'fleet.sh'),
                         OPENWIZ_ADAPTERS=str(self.home / 'adapters'), FAKE_DRIVER_LOG=str(self.log),
                         FAKE_WORLD=str(self.world), LC_ALL='C',
-                        LAUNCH_FLEET_OVERLOAD_STATE=str(self.home / 'shared-pause.json'))
+                        LAUNCH_FLEET_OVERLOAD_STATE=str(self.home / 'shared-pause.json'),
+                        LAUNCH_FLEET_REVISION=str(self.home / 'revision.sh'))
         self.git_origin = runpy.run_path(str(HERE / 'fixtures/git_origin.py'))['env']
         self.env.update(self.git_origin(self.home, {REPO: FLEET_MD}))
         key = hashlib.sha256(('%s#%s' % (REPO.lower(), SPEC)).encode()).hexdigest()[:20]
@@ -541,6 +562,23 @@ class Session(unittest.TestCase):
         process.send_signal(signal.SIGINT)
         self.ended(process, 130)
 
+    @catches('catches: a review that never starts because the latest approval is a human plan approval carrying '
+             'only its table and fingerprint, or one that takes the spec digest from an older inline approval '
+             'instead of the plan the newer fingerprint verifies.')
+    def test_a_human_approval_with_only_its_fingerprint_gives_the_verified_goal(self):
+        self.comment(SPEC, plan_approval(STALE_SHA))
+        self.comment(SPEC, human_approval())
+        self.finished_build()
+        process = self.session(GH_REPO='synthetic-owner/synthetic-private')
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith('launch-fleet: review started'),
+                   'the reviewer', process)
+        record = self.records(12)[0]
+        self.assertTrue(record.split('\n\n', 1)[1].startswith(GOAL_OPENING), record)
+        self.assertIn([[SPEC], REPO], json.loads(self.world.read_text())['revision_calls'])
+        self.assertNotIn('synthetic-private', json.dumps(json.loads(self.world.read_text())['revision_calls']))
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+
     @catches('catches: a review claimed or started when the spec thread or body read is incomplete, the latest '
              'approval records no spec digest or two, or the spec changed after approval; or a refusal that loses '
              'existing spec records or prevents a safe retry.')
@@ -550,9 +588,17 @@ class Session(unittest.TestCase):
             ('unreadable body', lambda w: w['issues'][SPEC].update(body=None), "spec #7's body could not be read", 2),
             ('no digest', lambda w: w['spec_records'][SPEC].append({
                 'id': 60, 'body': '**Plan graph approved by synthetic-owner, 2026-01-02, revision 2:**\n\n'
-                'Fingerprint: `%s`' % ('e' * 64), 'user': {'login': 'synthetic-owner'},
+                'No fingerprint here.', 'user': {'login': 'synthetic-owner'},
                 'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
              'records no spec #7 digest', 3),
+            ('fingerprint not the plan now', lambda w: w['spec_records'][SPEC].append({
+                'id': 60, 'body': human_approval('e' * 64), 'user': {'login': 'synthetic-owner'},
+                'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
+             'is not the plan now', 3),
+            ('revision unreadable', lambda w: (w['spec_records'][SPEC].append({
+                'id': 60, 'body': human_approval(), 'user': {'login': 'synthetic-owner'},
+                'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
+                w.update(revision=None)), "revision.sh could not print spec #7's plan", 2),
             ('two digests', lambda w: w['spec_records'][SPEC].append({
                 'id': 60, 'body': plan_approval(SPEC_SHA, STALE_SHA), 'user': {'login': 'synthetic-owner'},
                 'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),

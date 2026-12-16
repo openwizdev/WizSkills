@@ -91,7 +91,6 @@ class Golden(unittest.TestCase):
         self.assertEqual(kinds, {'grill_round', 'grill_confirmation', 'spec_confirmation', 'plan_approval'})
 
     def test_check_overlaps_writers_and_reports_first_failure_in_record_order(self):
-        """catches: serial generation or a faster later failure hiding the first writer error."""
         gen = load('golden_parallel', GENERATE)
         target = self.copy()
         before = on_disk(target)
@@ -101,7 +100,7 @@ class Golden(unittest.TestCase):
             try:
                 ready.wait()
             except BrokenBarrierError:
-                self.fail('writers did not overlap')
+                self.fail('catches: writers did not overlap')
             raise gen.Refused('first writer')
 
         def second(work):

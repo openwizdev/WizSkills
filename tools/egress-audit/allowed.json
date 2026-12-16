@@ -82,6 +82,8 @@
   {"path": "skills/launch-fleet/scripts/host.py", "call": "git fetch", "site": "0a26e7d0f7d02b33-1", "reason": "owner-started: read or update the configured host for the approved fleet"},
   {"path": "skills/launch-fleet/scripts/host.py", "call": "configured driver", "site": "03cd4fc93f5c6fa5-1", "reason": "owner-started: read or update the configured host for the approved fleet"},
   {"path": "skills/launch-fleet/scripts/host.py", "call": "gh issue comment", "site": "78499943f382fb67-1", "reason": "owner-started: read or update the configured host for the approved fleet"},
+  {"path": "skills/launch-fleet/scripts/lease.py", "call": "gh api", "site": "06e023e67db5c9b1-1", "reason": "owner-started: read fleet settings for the requested lease or reap operation"},
+  {"path": "skills/launch-fleet/scripts/lease.py", "call": "gh issue comment", "site": "ab605490bda43418-1", "reason": "owner-started: post the builder lease after verifying Reap is on and the claim is unchanged"},
   {"path": "skills/launch-fleet/scripts/ledger.py", "call": "gh api", "site": "c6415f128366e215-1", "reason": "owner-started: read the GitHub cost records the owner requests"},
   {"path": "skills/launch-fleet/scripts/loop.sh", "call": "gh api", "site": "d4137de9470b832b-1", "reason": "owner-started: read GitHub settings for the fleet loop the owner enabled"},
   {"path": "skills/launch-fleet/scripts/loop.sh", "call": "gh repo", "site": "26bfabe50b94c2df-1", "reason": "owner-started: read GitHub settings for the fleet loop the owner enabled"},

@@ -4678,9 +4678,7 @@ expect 'quota reset: frontier leaves out a ticket inside the 10 minutes after a 
 EOF
 
 late_quota_case() {
-  name='quota reset: a later builder reports back after its starting wake ends'
-  selected "$name" && take || return 0
-  cases=$((cases + 1))
+  name=$1
   d=$tmp/late-quota
   mkdir -p "$d/bin" && cp "$tmp/bin/gh" "$d/bin/gh" \
     && printf '%s\n' '{"repo":"synthetic-owner/synthetic-repo","threads":{"builder:70":"thr_syn-70"}}' > "$d/routes.json" \
@@ -4728,7 +4726,11 @@ ROOM
     || { bad "$name" "a fresh wake at the reset must retry only the later builder: $out"; return; }
   echo "ok   $name"
 }
-late_quota_case
+late_quota_name='quota reset: a later builder reports back after its starting wake ends'
+if selected "$late_quota_name" && take; then
+  cases=$((cases + 1))
+  late_quota_case "$late_quota_name"
+fi
 
 ### Token cuts (#694) in the skill: no superseded base-moved text, ticks end,
 ### re-checks carry their delta, one probe per batch, keyed scope blockers

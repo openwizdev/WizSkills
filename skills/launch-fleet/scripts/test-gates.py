@@ -17,6 +17,11 @@ GATES = {
     'broken': 'def check(start:\n',
     'nocheck': 'X = 1\n',
     'slow': 'import time\ndef check(start):\n    time.sleep(60)\n',
+    'slowload': 'import time\ntime.sleep(60)\ndef check(start):\n    return None\n',
+    'slowclass': ('import time\nclass Odd:\n    @property\n    def __class__(self):\n        time.sleep(60)\n'
+                  '        return object\ndef check(start):\n    return Odd()\n'),
+    'slowreason': ('import time\nfrom gates import hold\nclass Reason:\n    def __str__(self):\n'
+                   '        time.sleep(60)\n        return "x"\ndef check(start):\n    return hold(Reason())\n'),
     'multiline': 'from gates import hold\ndef check(start):\n    return hold("first\\nsecond")\n',
 }
 
@@ -91,17 +96,36 @@ class Filter(unittest.TestCase):
         self.assertEqual(self.gated(['broken']), self.held('gate broken: could not be loaded'))
         self.assertEqual(self.gated(['nocheck']), self.held('gate nocheck: could not be loaded'))
 
+    def limited(self, name):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, name + '.py'), 'w') as f:
+                f.write(GATES[name])
+            shutil.copy(INIT, os.path.join(d, '__init__.py'))
+            code = ('import sys, importlib; sys.path.insert(0, %r); gates = importlib.import_module(%r); '
+                    'gates.LIMIT_SECONDS = 1; sys.exit(gates.main())') % (os.path.dirname(d), os.path.basename(d))
+            try:
+                p = subprocess.run([sys.executable, '-I', '-c', code], input=LINES, capture_output=True,
+                                   text=True, timeout=20)
+            except subprocess.TimeoutExpired:
+                self.fail('gate %s stalled the due read past 20 seconds with a 1 second limit' % name)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, self.held('gate %s: timed out after 1 seconds' % name))
+
     @catches("catches: a hung gate hanging fleet.sh's read instead of holding the start")
     def test_slow_gate_holds(self):
-        with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, 'slow.py'), 'w') as f:
-                f.write(GATES['slow'])
-            shutil.copy(INIT, os.path.join(d, '__init__.py'))
-            code = 'import sys; sys.path.insert(0, %r); import gates; gates.LIMIT_SECONDS = 1; sys.exit(gates.main())' % os.path.dirname(d)
-            p = subprocess.run([sys.executable, '-I', '-c', code.replace("import gates", "import importlib; gates = importlib.import_module(%r)" % os.path.basename(d))],
-                               input=LINES, capture_output=True, text=True, timeout=30)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout, self.held('gate slow: timed out after 1 seconds'))
+        self.limited('slow')
+
+    @catches("catches: a gate whose import hangs stalling the whole due read, since the limit started after imports")
+    def test_slow_import_holds(self):
+        self.limited('slowload')
+
+    @catches('catches: gate code in a returned object (its __class__) running outside the time limit')
+    def test_slow_result_type_holds(self):
+        self.limited('slowclass')
+
+    @catches("catches: gate code in a hold's reason (its __str__) running outside the time limit")
+    def test_slow_reason_holds(self):
+        self.limited('slowreason')
 
     @catches('catches: a reason with a newline forging a second due line')
     def test_reason_stays_on_one_line(self):

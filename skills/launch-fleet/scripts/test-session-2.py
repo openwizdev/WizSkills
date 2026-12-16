@@ -1225,7 +1225,7 @@ BUILD_REQUEST = ('{"repository": "synthetic-owner/synthetic-repo", "ticket": 5, 
 REVIEW_REQUEST = ('{"repository": "synthetic-owner/synthetic-repo", "ticket": 12, "skill": "review-ticket", '
                   '"harness": "codex", "model": "synthetic-table-reviewer"}')
 brief_script = load('presence_brief', HERE / 'brief.py')
-BRIEF_SHA256 = '33735af6601a53051d1b310b9d664ab76ea25bd7943b02ea748361cd30494f33'
+BRIEF_SHA256 = '070136f048ddfb138434c248ee4a8b25165de5a83d97aaa5686f5f75f8f41a0b'
 PRESENCE_WORDS = re.compile(r'orchestrated by|run card|run-card|openwiz:run|openwiz \d|presence', re.I)
 HARNESS_BINS = ('claude', 'codex', 'gemini', 'opencode', 'cursor', 'agy')
 HARNESS_RECORDER = (
@@ -1255,7 +1255,11 @@ Harness = type('Harness', (unittest.TestCase,),
 
 
 def brief_digest(text, version):
-    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+    token = f'--branch v{version} '
+    if text.count(token) != 1:
+        return None
+    normalized = text.replace(token, '--branch v{version} ')
+    return hashlib.sha256(normalized.encode('utf-8')).hexdigest()
 
 
 def contract_block(after, language):

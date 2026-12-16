@@ -354,6 +354,7 @@ class TempoGateTests(unittest.TestCase):
             ('missing', None),
             ('empty', []),
             ('late start', [{'time': NOW - 3599, 'credits': 0}, end]),
+            ('invalid baseline', [{'time': OLD_ISO}, end]),
             ('early end', [start, {'time': NOW - 1, 'credits': 0}]),
             ('future only', [start, {'time': NOW + 1, 'credits': 0}]),
             ('partial write', [start, end, '{"time":']),

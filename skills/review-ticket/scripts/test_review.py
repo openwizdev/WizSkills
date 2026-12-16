@@ -1057,6 +1057,8 @@ class Review(unittest.TestCase):
             (undo, "- Undo: `python3 -I check/changesets.py check` printed pass"),
             (undo, "- Undo: `git restore .changeset/a.md && python3 check/context_budget.py` printed fail"),
             (undo, "- Undo: `python3 tools/comment-check/check.py` printed clean"),
+            (undo, "- Undo: `git revert -n HEAD && python3 check/changesets.py check` printed pass"),
+            (undo, "- Undo: `python3 check/changesets.py` printed `pass`"),
             (undo, undo + "\n- "),
             (undo, "- Other: `undo` printed failure"),
         ]:

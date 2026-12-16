@@ -60,10 +60,17 @@ SECTION_END = re.compile(r" {0,3}#{1,2}(?:[ \t]|$)")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 PROBES = ("undo", "error", "guard", "privacy", "data", "consumer")
 PROBE_LABEL = re.compile(r"\s*(?:[-*+]\s+)?(?:\*\*)?([^:`*]+?)(?:\*\*)?:(?:\*\*)?\s*")
-COMMAND = re.compile(r"(`[ \t]*[^\s`][^`]*`.*?)\bprinted\b[^A-Za-z0-9`]*[A-Za-z0-9`]")
+COMMAND = re.compile(r"`([ \t]*[^\s`][^`]*)`.*?\bprinted\b[^A-Za-z0-9`]*[A-Za-z0-9`]")
 NOT_APPLICABLE = re.compile(r"n/a:[^A-Za-z0-9]*[A-Za-z0-9]", re.I)
 METADATA = re.compile(r"(?:^|[\s/'\"])(?:\.changeset/|changesets\.py\b|comment-check\b|context_budget\.py\b)")
-UNDO_SETUP = re.compile(r"(?:git\s+(?:restore|checkout|revert|switch|worktree|reset|apply)|cd)\s")
+SHELL_QUOTED = r"""(?:\\.|'[^']*'|"(?:\\.|[^"\\])*")"""
+UNDO_STEP = re.compile(rf"""(?:{SHELL_QUOTED}|[^"'\\;&|])+""")
+GIT_VALUE = rf"""(?:{SHELL_QUOTED}|[^"'\\\s;&|])+"""
+GIT_GLOBAL = (rf"(?:-[Cc]\s+{GIT_VALUE}|--(?:git-dir|work-tree|namespace|config-env)(?:=|\s+){GIT_VALUE}"
+              rf"|--exec-path={GIT_VALUE}|-[pP]|--(?:bare|no-pager|paginate|no-replace-objects|no-optional-locks"
+              r"|no-lazy-fetch|no-advice|(?:literal|glob|noglob|icase)-pathspecs))")
+UNDO_SETUP = re.compile(rf"(?:git\s+(?:{GIT_GLOBAL}\s+)*(?:restore|checkout|revert|switch|worktree|reset|apply)"
+                        r"|cd)(?:\s|$)")
 NON_CODE = re.compile(r"(?:^|/)(?:\.changeset/|tests?/|test[-_][^/]*$|test\.[^/]+$|[^/]+\.test\.[^/]+$|"
                       r"[^/]+_test\.[^/]+$|[^/]+\.(?:md|mdx|rst|txt)$)")
 PRIVATE = re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bthr_[A-Za-z0-9]{4,}|(?i:\bbearer\s+[A-Za-z0-9._-]{8,})")
@@ -601,9 +608,11 @@ def self_check_misses(description, production=False):
     for n, line in lines:
         label = PROBE_LABEL.match(line)
         name = label[1].strip().lower() if label else ""
-        probe = next((key for key in (*PROBES, "rulings") if name.startswith(key)), None)
+        probe = next((key for key in PROBES if name.startswith(key)), None)
         if name.startswith("overwrite"):
             probe = "data"
+        elif name.startswith("ruling"):
+            probe = "rulings"
         seen.add(probe)
         evidence = line[label.end():] if label else ""
         if NOT_APPLICABLE.match(evidence):
@@ -613,8 +622,7 @@ def self_check_misses(description, production=False):
             misses.append(f"the ## Self-check line at description line {n} has neither a `command` with what it "
                           "printed nor n/a: <why>")
         elif production and probe == "undo":
-            commands = re.findall(r"`([^`]+)`", command[1])
-            steps = [step.strip() for cmd in commands for step in re.split(r"&&|\|\||[;|]", cmd) if step.strip()]
+            steps = [step.strip() for step in UNDO_STEP.findall(command[1]) if step.strip()]
             if not steps or all(METADATA.search(step) or UNDO_SETUP.match(step) for step in steps):
                 misses.append(f"undo at description line {n} must rerun a production proof, not just metadata gates")
     return misses + [f"missing {key} probe in ## Self-check" for key in required if key not in seen]

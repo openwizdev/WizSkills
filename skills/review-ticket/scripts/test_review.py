@@ -1084,7 +1084,7 @@ class Review(unittest.TestCase):
             "git working directory": (f"`git -C /tmp/s revert -n HEAD && {meta}` printed fail", False),
             "git config": (f"`git -c advice.detachedHead=false restore export.py; {meta}` printed pass", False),
             "quoted directory and stacked options": (
-                f"`git --no-pager -C '/tmp/s && t' -c core.quotePath=false checkout HEAD -- export.py && {meta}`"
+                f"`git -P -C '/tmp/s && t' -c core.quotePath=false checkout HEAD -- export.py && {meta}`"
                 " printed fail", False),
             "quoted git directory and work tree": (
                 f'`git --git-dir "/tmp/s/.git" --work-tree=/tmp/s restore export.py || {meta}` printed fail', False),

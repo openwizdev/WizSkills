@@ -369,6 +369,10 @@ class Session:
         if not starts:
             return None
         latest = starts[-1]
+        if any(c['id'] > latest['id'] and (first(c) == 'launch-fleet: archived'
+                                           or first(c).startswith('launch-fleet: old builder archived'))
+               for c in ordered):
+            return None
         if first(latest).startswith('launch-fleet: start checked, branch '):
             earlier = [c for c in ordered if c['id'] < latest['id'] and first(c).startswith(STARTED)]
             if earlier and not any(earlier[-1]['id'] < c['id'] < latest['id']

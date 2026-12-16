@@ -29,7 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1206
+CASES=1216
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -441,7 +441,7 @@ take() {
 
 # only_reads LOG...: every gh call in these logs was one of fleet.sh's reads.
 only_reads() {
-  grep -h -v -E '^(repo view|nightly runs branch=[^ ]+|commit comments [0-9a-f]{40}|contents docs/agents/(fleet|triage-labels)\.md|graphql (Specs|Merged) cursor=[0-9a-z]+|graphql Spec number=[0-9]+( size=[0-9]+)?|graphql (Singles|Search) cursor=[0-9a-z]+|files [0-9]+|refs heads/room/[0-9]+-|graphql (Nodes|Blockers) count=[0-9]+|graphql Writer login=[a-z0-9-]+|graphql Facts count=[0-9]+|graphql Comments number=[0-9]+ before=[0-9a-zA-Z=+/_-]+|rate limit|graphql Checks oid=[0-9a-f]{40} cursor=[0-9]+|graphql Item number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|graphql ClaimPull repo=[A-Za-z0-9._/-]+ number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|issue view [0-9]+ (subIssues|body|number,title,blockedBy)|issues page=[0-9]+|search issues page=[0-9]+|issue comments [0-9]+ page=[0-9]+|detail [0-9]+|dependencies [0-9]+ page=[0-9]+|repo clone|repository|user|installation repositories|sub issues [0-9]+ page=[0-9]+|timeline [0-9]+ page=[0-9]+|(check runs|status) [0-9a-f]{40}|check runs [^ ]+|ref heads/[A-Za-z0-9._/-]+)$' "$@" 2> /dev/null \
+  grep -h -v -E '^(repo view|nightly runs branch=[^ ]+|commit comments [0-9a-f]{40}|contents docs/agents/(fleet|triage-labels)\.md|graphql (Specs|Merged) cursor=[0-9a-z]+|graphql Spec number=[0-9]+( size=[0-9]+)?|graphql (Singles|Search) cursor=[0-9a-z]+|files [0-9]+|refs heads/room/[0-9]+-|graphql (Nodes|Blockers) count=[0-9]+|graphql Writer login=[a-z0-9-]+|graphql Facts count=[0-9]+|graphql Comments number=[0-9]+ before=[0-9a-zA-Z=+/_-]+|rate limit|graphql Checks oid=[0-9a-f]{40} cursor=([0-9]+|none)|graphql Item number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|graphql ClaimPull repo=[A-Za-z0-9._/-]+ number=[0-9]+ size=(2|5)( cursor=[0-9]+)?|issue view [0-9]+ (subIssues|body|number,title,blockedBy)|issues page=[0-9]+|search issues page=[0-9]+|issue comments [0-9]+ page=[0-9]+|detail [0-9]+|dependencies [0-9]+ page=[0-9]+|repo clone|repository|user|installation repositories|sub issues [0-9]+ page=[0-9]+|timeline [0-9]+ page=[0-9]+|(check runs|status) [0-9a-f]{40}|check runs [^ ]+|ref heads/[A-Za-z0-9._/-]+)$' "$@" 2> /dev/null \
     | sed 's/^/    /' > "$tmp/odd-calls"
   if [ -s "$tmp/odd-calls" ]; then bad 'only reads' "unexpected gh calls:"; cat "$tmp/odd-calls"; else echo "ok   every gh call was one of fleet.sh's reads"; fi
 }
@@ -1145,6 +1145,140 @@ expect 'contexts R1: identical duplicate snapshots still page successfully' 0 ch
 review #31 for #12 at $S31: first review
 review #31 for #41 at $S31: first review
 EOF
+SINGLE_CLAIM70='own_approval(70; 7001; "10:00") | say(70; 7002; "11:55"; "launch-fleet: starting") | .issues += [{number: 71, title: "Unrelated single", state: "OPEN", parent: null, labels: ["ready-for-agent"], blockedBy: [], updatedAt: at("10:00"), body: "", comments: []}] | open_pr(31; 71; "#71: unrelated work, green") | pull(31; .checks = ([range(40) | {name: "optional-\(.)", status: "COMPLETED", conclusion: "SUCCESS"}] + .checks))'
+ADD_OPT40='pull(31; .checks += [{name: "optional-40", databaseId: 142, status: "COMPLETED", conclusion: "SUCCESS"}])'
+ADD_OPT41='pull(31; .checks += [{name: "optional-41", databaseId: 143, status: "COMPLETED", conclusion: "SUCCESS"}])'
+ADD_OPT42='pull(31; .checks += [{name: "optional-42", databaseId: 144, status: "COMPLETED", conclusion: "SUCCESS"}])'
+context_restart_case() {
+  name=$1 want_status=$2 want_text=$3 want_restarts=$4 want_seq=$5 world_spec=$6
+  shift 6
+  d=$tmp/case-$cases
+  mkdir -p "$d/bin" || { bad "$name" "setup"; return; }
+  widx=0
+  printf '%s\n' "$world_spec" | while IFS= read -r filt; do
+    [ -n "$filt" ] || continue
+    jq "$LIB $filt" "$FIX/check.json" > "$d/world-$widx.json" || exit 1
+    widx=$((widx + 1))
+  done || { bad "$name" "fixture"; return; }
+  cat > "$d/bin/gh" <<'WRAPPER'
+#!/bin/sh
+is_checks=no has_cursor=no nonnull_cursor=no
+prev=''
+for a in "$@"; do
+  case $prev in
+    -f|-F)
+      case $a in
+        query=*'query Checks('*) is_checks=yes
+          case $a in *'$cursor: String!'*) nonnull_cursor=yes ;; esac ;;
+        cursor=*) has_cursor=yes ;;
+      esac ;;
+  esac
+  prev=$a
+done
+if [ "$is_checks" = yes ]; then
+  if [ "$has_cursor" = no ] && [ "$nonnull_cursor" = yes ]; then
+    printf '{"data":null,"errors":[{"message":"Variable $cursor of type String! was provided invalid value"}]}\n'
+    exit 1
+  fi
+  n=0
+  [ -f "$FAKE_RESTART_DIR/step" ] && read -r n < "$FAKE_RESTART_DIR/step"
+  if [ "$has_cursor" = yes ]; then
+    n=$((n + 1))
+    printf '%s\n' "$n" > "$FAKE_RESTART_DIR/step"
+  fi
+  wf="$FAKE_RESTART_DIR/world-$n.json"
+  while [ ! -f "$wf" ] && [ "$n" -gt 0 ]; do n=$((n - 1)); wf="$FAKE_RESTART_DIR/world-$n.json"; done
+  export FAKE_GH_WORLD=$wf
+fi
+exec "$FAKE_BASE_BIN/gh" "$@"
+WRAPPER
+  chmod +x "$d/bin/gh" || { bad "$name" "wrapper"; return; }
+  (cd "$d" && env PATH="$d/bin:$tmp/bin:$PATH" FAKE_BASE_BIN="$tmp/bin" FAKE_RESTART_DIR="$d" \
+    GH_REPO=synthetic-owner/synthetic-repo OPENWIZ_STATE_DIR="$d/no-installation" \
+    FAKE_GH_WORLD="$d/world-0.json" FAKE_GH_LOG="$d/gh.log" LAUNCH_FLEET_NOW=$NOW \
+    LAUNCH_FLEET_CACHE="$d/cache" LAUNCH_FLEET_REVISION="$FIX/revision.sh" \
+    /bin/sh "$FLEET" "$@" > "$d/out" 2> "$d/err")
+  got_status=$?
+  if [ "$got_status" != "$want_status" ]; then
+    bad "$name" "exit $got_status, not $want_status; stdout: $(head -c 300 "$d/out"); stderr: $(head -c 300 "$d/err")"
+    return
+  fi
+  if [ "$want_status" = 0 ]; then
+    points_only "$d/err" || { bad "$name" "unexpected stderr: $(head -c 300 "$d/err")"; return; }
+    printf '%s\n' "$want_text" > "$d/want"
+    cmp -s "$d/want" "$d/out" || { bad "$name" "unexpected stdout: $(cat "$d/out")"; return; }
+  else
+    [ ! -s "$d/out" ] || { bad "$name" "stdout is not empty: $(head -c 300 "$d/out")"; return; }
+    grep -qF -- "$want_text" "$d/err" || { bad "$name" "stderr lacks '$want_text': $(head -c 300 "$d/err")"; return; }
+  fi
+  got_restarts=$(grep -c '^graphql Checks oid=.* cursor=none$' "$d/gh.log" 2> /dev/null || true)
+  [ "$got_restarts" = "$want_restarts" ] || { bad "$name" "restarts=$got_restarts, want $want_restarts"; return; }
+  if [ -n "$want_seq" ]; then
+    got_seq=$(sed -n 's/^graphql Checks oid=[^ ]* cursor=//p' "$d/gh.log" | tr '\n' ',' | sed 's/,$//')
+    [ "$got_seq" = "$want_seq" ] || { bad "$name" "Checks cursors '$got_seq', want '$want_seq'"; return; }
+  fi
+  echo "ok   $name"
+}
+n='contexts #6077: claim survives mid-read check growth on another PR (catches: check_contexts refusing when another PR adds a check between pages)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 0 'go #70' 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$SINGLE_CLAIM70" "$SINGLE_CLAIM70 | $ADD_OPT40")" claim 70 7002
+fi
+n='contexts #6077: check restarts on mid-read growth and reads every context once (catches: check_contexts dropping or duplicating contexts after restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 0 "CI failed #31 for #12 at $S31: tell its builder, thread room-12" 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$MANY31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub(\"thread thr_\" + \"syn12\"; \"thread room-12\")" "$MANY31 | (.issues[] | select(.number == 12) | .comments[].body) |= gsub(\"thread thr_\" + \"syn12\"; \"thread room-12\") | pull(31; .checks += [{name: \"test\", databaseId: 901, status: \"COMPLETED\", conclusion: \"FAILURE\"}])")" check
+fi
+n='contexts #6077: two mid-read count changes restart twice and succeed (catches: off-by-one restart limit refusing the second allowed restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 0 "review #31 for #12 at $S31: first review" 2 '20,none,20,none,20,40' \
+    "$(printf '%s\n%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40" "$MANY31 | $ADD_OPT40 | $ADD_OPT41")" check
+fi
+n='contexts #6077: count changing after two restarts refuses claim with Nodes error (catches: unbounded restarts or accepting drift after two restarts)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read REST issue facts for the GitHub query Nodes" 2 '20,none,20,none,20' \
+    "$(printf '%s\n%s\n%s\n%s\n' "$SINGLE_CLAIM70" "$SINGLE_CLAIM70 | $ADD_OPT40" "$SINGLE_CLAIM70 | $ADD_OPT40 | $ADD_OPT41" "$SINGLE_CLAIM70 | $ADD_OPT40 | $ADD_OPT41 | $ADD_OPT42")" claim 70 7002
+fi
+n='contexts #6077: restarted read still refuses missing page (catches: missing page accepted after a totalCount restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"40\": {nodes: null}})")" check
+fi
+n='contexts #6077: restarted read still refuses reused cursor (catches: reused cursor accepted after a totalCount restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"20\": {pageInfo: {hasNextPage: true, endCursor: \"20\"}}})")" check
+fi
+n='contexts #6077: restarted read still refuses duplicate id (catches: duplicate context id accepted after a totalCount restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"20\": {nodes: [{__typename: \"CheckRun\", id: \"CR_0\", name: \"test\", databaseId: 900, status: \"COMPLETED\", conclusion: \"SUCCESS\"}]}})")" check
+fi
+n='contexts #6077: restarted read still refuses short final count (catches: final count short of totalCount accepted after restart)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none,20,40' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextPages = {\"40\": {nodes: []}})")" check
+fi
+n='contexts #6077: malformed non-integer count change does not restart (catches: malformed totalCount triggering a restart instead of failing closed)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 0 '20' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | pull(31; .contextPages = {\"20\": {totalCount: 43.5}})")" check
+fi
+n='contexts #6077: changed commit oid on restart fails closed (catches: commit oid check skipped on restarted first page)'
+if selected "$n" && take; then
+  cases=$((cases + 1))
+  context_restart_case "$n" 2 "can't read the issues outside specs" 1 '20,none' \
+    "$(printf '%s\n%s\n' "$MANY31" "$MANY31 | $ADD_OPT40 | pull(31; .contextOids = {\"0\": sha(99)})")" check
+fi
 # #923: aggregate rollup state and non-required contexts do not decide CI.
 expect 'CI: cancelled non-required check cannot block three required successes' 0 check.json 'ci31 | pull(31; .rollup = "FAILURE" | .checks += [{name: "changelog", databaseId: 200, status: "COMPLETED", conclusion: "CANCELLED"}])' -- check <<EOF
 review #31 for #12 at $S31: first review

@@ -1,0 +1,574 @@
+import ast
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+GATES_DIR = HERE / 'gates'
+INIT = GATES_DIR / '__init__.py'
+TEMPO = GATES_DIR / 'tempo.py'
+NOW = 1797400800
+NOW_ISO = '2026-12-16T06:00:00Z'
+RECENT_ISO = '2026-12-16T05:30:00Z'
+OLD_ISO = '2026-12-16T04:00:00Z'
+CASE = 'nightly: absent workflow preserves other due work'
+LINES = 'look #4: something else\nstart #13: W3: widget page (spec #10)\nmerge #12 at abc\n'
+TWO_STARTS = (
+    'start #13: W3: widget page (spec #10)\n'
+    'start #14: W4: billing page (spec #10)\n'
+    'start #15: W5: admin page (spec #10)\n'
+)
+
+FAKE_OPENWIZ = """#!/bin/sh
+if [ -n "${FAKE_OPENWIZ_LOG:-}" ]; then
+  printf '%s\\n' "$*" >> "$FAKE_OPENWIZ_LOG"
+fi
+if [ -n "${FAKE_OPENWIZ_ENV_LOG:-}" ]; then
+  printf 'GH=%s GITHUB=%s KEY=%s\\n' "${GH_TOKEN:-unset}" "${GITHUB_TOKEN:-unset}" "${OPENWIZ_GITHUB_APP_KEY:-unset}" >> "$FAKE_OPENWIZ_ENV_LOG"
+fi
+case "${FAKE_OPENWIZ_MODE:-ok}" in
+  ok)
+    cat "$FAKE_OPENWIZ_JSON" ;;
+  badjson)
+    printf '{not json\\n' ;;
+  badschema)
+    printf '{"schema":"wrong.v1","lanes":[]}\\n' ;;
+  fail)
+    printf 'SYNTHETIC_SECRET_ERR\\n' >&2
+    exit 1 ;;
+  hang)
+    printf '%s\\n' "$$" > "$FAKE_OPENWIZ_HANG_PID"
+    sleep 60 ;;
+esac
+"""
+
+TRAP_BIN = """#!/bin/sh
+printf '%s %s\\n' "$(basename "$0")" "$*" >> "$FAKE_NET_LOG"
+exit 99
+"""
+
+
+def catches(reason):
+    if not reason.startswith('catches: '):
+        raise ValueError(reason)
+
+    def mark(fn):
+        fn.catches = reason
+        return fn
+
+    return mark
+
+
+def make_usage(lanes):
+    return json.dumps({'schema': 'openwiz.usage.v1', 'lanes': lanes})
+
+
+def healthy_lanes(left_credits=None):
+    lane = {
+        'lane': 'local:claude:demo',
+        'label': 'demo',
+        'driver': 'local',
+        'source': 'local meter',
+        'status': 'signed-in',
+        'windows': [{'label': '5h', 'used_percent': 25, 'resets_at': '2026-12-16T09:00:00Z'}],
+        'checked_at': NOW_ISO,
+    }
+    if left_credits is not None:
+        lane['left'] = {'amount': left_credits, 'unit': 'credits'}
+    return [lane]
+
+
+def unavailable_lanes():
+    return [{
+        'lane': 'local:claude:demo',
+        'label': 'demo',
+        'driver': 'local',
+        'source': 'local meter',
+        'status': 'unavailable',
+        'reason': 'probe-failed',
+        'message': 'probe failed',
+        'windows': [],
+        'checked_at': NOW_ISO,
+    }]
+
+
+def write_exec(path, text):
+    path.write_text(text, encoding='utf-8')
+    path.chmod(0o755)
+
+
+class TempoEnv:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.cwd = self.root / 'repo'
+        self.state = self.root / 'state'
+        self.bin = self.root / 'bin'
+        self.cwd.mkdir()
+        self.state.mkdir()
+        self.bin.mkdir()
+        self.net_log = self.root / 'net.log'
+        self.openwiz_log = self.root / 'openwiz.log'
+        self.openwiz_env_log = self.root / 'openwiz-env.log'
+        self.openwiz_json = self.root / 'usage.json'
+        self.hang_pid = self.root / 'hang.pid'
+        self.runs = self.state / 'runs.json'
+        self.costs = self.state / 'costs.jsonl'
+        self.events = self.state / 'tempo' / 'events.jsonl'
+        self.openwiz_json.write_text(make_usage(healthy_lanes()), encoding='utf-8')
+        write_exec(self.bin / 'openwiz', FAKE_OPENWIZ)
+        for tool in ('gh', 'room-cli', 'curl', 'wget'):
+            write_exec(self.bin / tool, TRAP_BIN)
+
+    def write_fleet(self, body):
+        p = self.cwd / 'docs' / 'agents' / 'fleet.md'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding='utf-8')
+        return p
+
+    def write_runs(self, runs_map, repo='example/project'):
+        self.runs.write_text(json.dumps({'repo': repo, 'runs': runs_map}), encoding='utf-8')
+        return self.runs
+
+    def write_costs(self, rows):
+        text = ''.join((r if isinstance(r, str) else json.dumps(r)) + '\n' for r in rows)
+        self.costs.write_text(text, encoding='utf-8')
+        return self.costs
+
+    def write_history(self, rows):
+        p = self.cwd / '.openwiz' / 'usage' / 'history.v1.jsonl'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(''.join((r if isinstance(r, str) else json.dumps(r)) + '\n' for r in rows), encoding='utf-8')
+        return p
+
+    def env(self, extra=None, include_runs=True, include_costs=False, include_openwiz=True):
+        path = os.environ.get('PATH', '')
+        if include_openwiz:
+            path = f'{self.bin}{os.pathsep}{path}'
+        else:
+            no_ow = self.root / 'bin-no-ow'
+            no_ow.mkdir(exist_ok=True)
+            for tool in ('gh', 'room-cli', 'curl', 'wget'):
+                write_exec(no_ow / tool, TRAP_BIN)
+            path = f'{no_ow}{os.pathsep}{path}'
+        env = {
+            'PATH': path,
+            'HOME': str(self.root / 'home'),
+            'LAUNCH_FLEET_STATE_DIR': str(self.state),
+            'LAUNCH_FLEET_NOW': str(NOW),
+            'FAKE_NET_LOG': str(self.net_log),
+            'FAKE_OPENWIZ_LOG': str(self.openwiz_log),
+            'FAKE_OPENWIZ_ENV_LOG': str(self.openwiz_env_log),
+            'FAKE_OPENWIZ_JSON': str(self.openwiz_json),
+            'FAKE_OPENWIZ_HANG_PID': str(self.hang_pid),
+            'GH_TOKEN': 'synthetic-token-must-not-reach-openwiz',
+            'GITHUB_TOKEN': 'synthetic-token-must-not-reach-openwiz',
+            'OPENWIZ_GITHUB_APP_KEY': 'synthetic-key-must-not-reach-openwiz',
+        }
+        if include_runs:
+            env['LAUNCH_FLEET_RUNS'] = str(self.runs)
+        if include_costs:
+            env['LAUNCH_FLEET_COSTS'] = str(self.costs)
+        if extra:
+            for k, v in extra.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
+        return env
+
+    def run_gate(self, text=LINES, **kwargs):
+        self.assert_exists_tempo()
+        return subprocess.run(
+            [sys.executable, '-I', str(INIT)],
+            input=text,
+            cwd=str(self.cwd),
+            env=self.env(**kwargs),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def assert_exists_tempo(self):
+        if not TEMPO.is_file():
+            raise AssertionError('missing gate file: ' + str(TEMPO))
+
+    def read_events(self):
+        if not self.events.exists():
+            return []
+        return [json.loads(line) for line in self.events.read_text(encoding='utf-8').splitlines() if line.strip()]
+
+
+class TempoGateTests(unittest.TestCase):
+    @catches('catches: absent Tempo table altering due lines, writing events, or running openwiz/network commands')
+    def test_no_tempo_table_keeps_start_path_byte_identical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            r1 = t.run_gate(LINES)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r1.stdout, LINES)
+            self.assertEqual(r1.stderr, '')
+            self.assertFalse(t.events.exists())
+            self.assertFalse(t.openwiz_log.exists())
+            self.assertFalse(t.net_log.exists())
+
+            t.write_fleet('# Fleet\n\n## CI checks\n\n| Check | Runs |\n| --- | --- |\n| `ci` | all |\n')
+            r2 = t.run_gate(LINES)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(r2.stdout, LINES)
+            self.assertFalse(t.events.exists())
+            self.assertFalse(t.openwiz_log.exists())
+            self.assertFalse(t.net_log.exists())
+
+    @catches('catches: agent cap of 2 with 2 running agents across hosts admitting a 3rd start or omitting cap/count')
+    def test_agent_cap_holds_at_cap_and_names_cap_and_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n')
+            t.write_runs({
+                '10': {'host': 'local', 'run': 'run-10'},
+                '11': {'host': 'vps', 'run': 'run-11'},
+                '12': {'host': 'boat', 'run': 'run-12', 'stopped': True},
+            })
+            r = t.run_gate(LINES)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('look #13: start held by gate tempo:', r.stdout)
+            self.assertNotIn('start #13:', r.stdout)
+            self.assertIn('2', r.stdout)
+            self.assertIn('2 of 2', r.stdout)
+            events = t.read_events()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]['action'], 'raise')
+            self.assertEqual(events[0]['time'], NOW_ISO)
+            self.assertEqual(events[0]['reading'], {'agents': 2})
+            self.assertEqual(events[0]['limit'], {'max_agents': 2})
+
+            t.write_runs({'10': {'host': 'local', 'run': 'run-10'}})
+            r2 = t.run_gate(TWO_STARTS, extra={'LAUNCH_FLEET_NOW': str(NOW + 60)})
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            out_lines = r2.stdout.splitlines()
+            self.assertTrue(out_lines[0].startswith('start #13:'), r2.stdout)
+            self.assertIn('look #14: start held by gate tempo:', out_lines[1])
+            self.assertIn('2 of 2', out_lines[1])
+            self.assertIn('look #15: start held by gate tempo:', out_lines[2])
+
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 0 |\n')
+            t.write_runs({})
+            r3 = t.run_gate(LINES, extra={'LAUNCH_FLEET_NOW': str(NOW + 120)})
+            self.assertIn('look #13: start held by gate tempo:', r3.stdout)
+            self.assertIn('0 of 0', r3.stdout)
+
+    @catches('catches: release after an agent-cap hold failing to append a lower event or truncating prior raise events')
+    def test_agent_cap_release_appends_lower_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n')
+            t.write_runs({
+                '10': {'host': 'local', 'run': 'run-10'},
+                '11': {'host': 'vps', 'run': 'run-11'},
+            })
+            r1 = t.run_gate(LINES)
+            self.assertIn('look #13: start held by gate tempo:', r1.stdout)
+            first_bytes = t.events.read_bytes()
+
+            t.write_runs({
+                '10': {'host': 'local', 'run': 'run-10'},
+                '11': {'host': 'vps', 'run': 'run-11', 'stopped': True},
+            })
+            r2 = t.run_gate(LINES, extra={'LAUNCH_FLEET_NOW': str(NOW + 120)})
+            self.assertEqual(r2.stdout, LINES)
+            second_bytes = t.events.read_bytes()
+            self.assertTrue(second_bytes.startswith(first_bytes))
+            events = t.read_events()
+            self.assertEqual([e['action'] for e in events], ['raise', 'lower'])
+            self.assertEqual(events[1]['reading'], {'agents': 1})
+            self.assertEqual(events[1]['limit'], {'max_agents': 2})
+
+            r3 = t.run_gate(LINES, extra={'LAUNCH_FLEET_NOW': str(NOW + 240)})
+            self.assertEqual(r3.stdout, LINES)
+            self.assertEqual(t.events.read_bytes(), second_bytes)
+
+    @catches('catches: hourly spend over the limit failing to hold, counting stale records, or blocking spend at the limit')
+    def test_spend_over_hourly_limit_holds_and_at_limit_allows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max spend per hour | 10 credits |\n')
+            t.write_costs([
+                {'time': OLD_ISO, 'credits': 50},
+                {'time': RECENT_ISO, 'record': 'launch-fleet: cost: Ticket #10 cost (PR #20): builder 4.00 credits; total 4.00 credits, unknown tokens'},
+                {'time': NOW_ISO, 'credits': 6.5},
+            ])
+            r1 = t.run_gate(LINES, include_costs=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertIn('look #13: start held by gate tempo:', r1.stdout)
+            self.assertIn('10.50', r1.stdout)
+            self.assertIn('10', r1.stdout)
+            self.assertEqual(t.openwiz_log.read_text(encoding='utf-8').strip(), 'usage --json')
+            self.assertEqual(t.openwiz_env_log.read_text(encoding='utf-8').strip(), 'GH=unset GITHUB=unset KEY=unset')
+            events = t.read_events()
+            self.assertEqual(events[-1]['action'], 'raise')
+            self.assertEqual(events[-1]['reading']['spend_per_hour'], '10.50')
+            self.assertEqual(events[-1]['limit']['max_spend_per_hour'], '10')
+
+            t.write_costs([
+                {'time': OLD_ISO, 'credits': 50},
+                {'time': RECENT_ISO, 'record': 'launch-fleet: cost: Ticket #10 cost (PR #20): builder 4.00 credits; total 4.00 credits, unknown tokens'},
+                {'time': NOW_ISO, 'credits': 6.0},
+            ])
+            r2 = t.run_gate(LINES, include_costs=True, extra={'LAUNCH_FLEET_NOW': str(NOW + 60)})
+            self.assertEqual(r2.stdout, LINES)
+            self.assertEqual([e['action'] for e in t.read_events()], ['raise', 'lower'])
+
+            t.costs.unlink()
+            t.openwiz_json.write_text(make_usage(healthy_lanes(left_credits=85)), encoding='utf-8')
+            t.write_history([
+                {
+                    'lane': 'local:claude:demo',
+                    'label': 'demo',
+                    'driver': 'local',
+                    'source': 'local meter',
+                    'status': 'signed-in',
+                    'windows': [{'label': '5h', 'used_percent': 10, 'resets_at': '2026-12-16T09:00:00Z'}],
+                    'left': {'amount': 100, 'unit': 'credits'},
+                    'checked_at': RECENT_ISO,
+                }
+            ])
+            r3 = t.run_gate(LINES, include_costs=False, extra={'LAUNCH_FLEET_NOW': str(NOW + 120)})
+            self.assertIn('look #13: start held by gate tempo:', r3.stdout)
+            self.assertIn('15.00', r3.stdout)
+
+            t.openwiz_json.write_text(make_usage(healthy_lanes(left_credits=95)), encoding='utf-8')
+            r4 = t.run_gate(LINES, include_costs=False, extra={'LAUNCH_FLEET_NOW': str(NOW + 180)})
+            self.assertEqual(r4.stdout, LINES)
+
+    @catches('catches: unknown spend or usage reading failing open with a spend limit, or blocking when only Max agents is set')
+    def test_unknown_spend_holds_when_spend_limit_set_and_ignored_when_only_agent_cap_set(self):
+        scenarios = [
+            ('missing-costs-and-history', lambda t: None, {}),
+            ('corrupt-costs', lambda t: t.write_costs(['{broken']), {'include_costs': True}),
+            ('unknown-cost-record', lambda t: t.write_costs([{'time': RECENT_ISO, 'record': 'launch-fleet: cost unknown (PR #20)'}]), {'include_costs': True}),
+            ('total-unknown-record', lambda t: t.write_costs([{'time': RECENT_ISO, 'record': 'launch-fleet: cost: Ticket #10 cost (PR #20): builder unknown; total unknown'}]), {'include_costs': True}),
+            ('null-credits', lambda t: t.write_costs([{'time': RECENT_ISO, 'credits': None}]), {'include_costs': True}),
+            ('openwiz-fail', lambda t: t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), {'include_costs': True, 'extra': {'FAKE_OPENWIZ_MODE': 'fail'}}),
+            ('openwiz-badjson', lambda t: t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), {'include_costs': True, 'extra': {'FAKE_OPENWIZ_MODE': 'badjson'}}),
+            ('openwiz-badschema', lambda t: t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), {'include_costs': True, 'extra': {'FAKE_OPENWIZ_MODE': 'badschema'}}),
+            ('openwiz-unavailable-lane', lambda t: (t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), t.openwiz_json.write_text(make_usage(unavailable_lanes()), encoding='utf-8')), {'include_costs': True}),
+            ('openwiz-missing', lambda t: t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), {'include_costs': True, 'include_openwiz': False}),
+            ('corrupt-history', lambda t: (t.write_costs([{'time': RECENT_ISO, 'credits': 1}]), t.write_history(['{not-json'])), {'include_costs': True}),
+        ]
+        for label, setup, kwargs in scenarios:
+            with self.subTest(mode='spend-limit', case=label), tempfile.TemporaryDirectory() as tmp:
+                t = TempoEnv(tmp)
+                t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max spend per hour | 10 credits |\n')
+                setup(t)
+                r = t.run_gate(LINES, **kwargs)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('look #13: start held by gate tempo:', r.stdout, label)
+                self.assertIn('unknown', r.stdout.lower(), label)
+                self.assertNotIn('SYNTHETIC_SECRET_ERR', r.stdout + r.stderr)
+
+            with self.subTest(mode='agent-cap-only', case=label), tempfile.TemporaryDirectory() as tmp:
+                t = TempoEnv(tmp)
+                t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n')
+                t.write_runs({'10': {'host': 'local', 'run': 'run-10'}})
+                setup(t)
+                r = t.run_gate(LINES, **kwargs)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout, LINES, label)
+                self.assertFalse(t.openwiz_log.exists(), label)
+
+        with self.subTest(mode='openwiz-timeout'), tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max spend per hour | 10 credits |\n')
+            t.write_costs([{'time': RECENT_ISO, 'credits': 1}])
+            r = t.run_gate(LINES, include_costs=True, extra={'FAKE_OPENWIZ_MODE': 'hang', 'LAUNCH_FLEET_TEMPO_USAGE_TIMEOUT': '1'})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('look #13: start held by gate tempo:', r.stdout)
+            self.assertIn('unknown', r.stdout.lower())
+            self.assertTrue(t.hang_pid.is_file())
+            pid = int(t.hang_pid.read_text(encoding='utf-8').strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    @catches('catches: tempo gate stopping, signalling, or editing any running agent or its runs record')
+    def test_running_agents_never_stopped_signalled_or_edited(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            driver_log = t.root / 'driver.log'
+            adapter = t.root / 'adapters' / 'local'
+            adapter.mkdir(parents=True)
+            write_exec(adapter / 'driver', f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{driver_log}"\nexit 99\n')
+            child = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)'])
+            try:
+                t.write_runs({
+                    '10': {'host': 'local', 'run': f'pid-{child.pid}'},
+                    '11': {'host': 'vps', 'run': 'run-11'},
+                })
+                before_hash = hashlib.sha256(t.runs.read_bytes()).hexdigest()
+                t.write_fleet(
+                    '# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n'
+                    '| Max agents | 2 |\n| Max spend per hour | 5 credits |\n'
+                )
+                t.write_costs([{'time': RECENT_ISO, 'credits': 20}])
+                extra = {'OPENWIZ_ADAPTERS': str(t.root / 'adapters')}
+                r1 = t.run_gate(LINES, include_costs=True, extra=extra)
+                self.assertIn('look #13: start held by gate tempo:', r1.stdout)
+                t.write_costs(['{broken'])
+                r2 = t.run_gate(LINES, include_costs=True, extra={**extra, 'LAUNCH_FLEET_NOW': str(NOW + 60)})
+                self.assertIn('look #13: start held by gate tempo:', r2.stdout)
+                self.assertIsNone(child.poll())
+                self.assertEqual(hashlib.sha256(t.runs.read_bytes()).hexdigest(), before_hash)
+                self.assertFalse(driver_log.exists())
+            finally:
+                child.terminate()
+                child.wait(timeout=5)
+
+    @catches('catches: tempo gate making any network call or overwriting/rewriting tempo/events.jsonl')
+    def test_events_file_is_append_only_local_and_zero_network_calls(self):
+        self.assertTrue(TEMPO.is_file(), 'missing tempo.py')
+        tree = ast.parse(TEMPO.read_text(encoding='utf-8'))
+        forbidden = {'urllib', 'http', 'socket', 'requests', 'httpx', 'ssl', 'ftplib', 'smtplib'}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn(alias.name.split('.')[0], forbidden)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertNotIn(node.module.split('.')[0], forbidden)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 1 |\n')
+            t.write_runs({'10': {'host': 'local', 'run': 'run-10'}})
+            t.run_gate(LINES)
+            snap1 = t.events.read_bytes()
+            mode = stat.S_IMODE(t.events.stat().st_mode)
+            self.assertEqual(mode, 0o600)
+
+            t.write_runs({'10': {'host': 'local', 'run': 'run-10', 'stopped': True}})
+            t.run_gate(LINES, extra={'LAUNCH_FLEET_NOW': str(NOW + 60)})
+            snap2 = t.events.read_bytes()
+            self.assertTrue(snap2.startswith(snap1))
+
+            t.write_runs({'10': {'host': 'local', 'run': 'run-10'}})
+            t.run_gate(LINES, extra={'LAUNCH_FLEET_NOW': str(NOW + 120)})
+            snap3 = t.events.read_bytes()
+            self.assertTrue(snap3.startswith(snap2))
+            self.assertEqual([e['action'] for e in t.read_events()], ['raise', 'lower', 'raise'])
+            for ev in t.read_events():
+                self.assertTrue({'time', 'reading', 'limit', 'action'} <= set(ev))
+            self.assertFalse(t.net_log.exists())
+
+    @catches('catches: malformed Tempo table, bad clock, or corrupt runs file failing open instead of holding')
+    def test_malformed_policy_and_corrupt_runs_fail_closed(self):
+        bad_tables = [
+            ('duplicate-section', '## Tempo\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n\n## Tempo\n| Setting | Value |\n| --- | --- |\n| Max agents | 3 |\n'),
+            ('unknown-setting', '## Tempo\n| Setting | Value |\n| --- | --- |\n| Max banana | 2 |\n'),
+            ('negative-agents', '## Tempo\n| Setting | Value |\n| --- | --- |\n| Max agents | -1 |\n'),
+            ('float-agents', '## Tempo\n| Setting | Value |\n| --- | --- |\n| Max agents | 2.5 |\n'),
+            ('wrong-spend-unit', '## Tempo\n| Setting | Value |\n| --- | --- |\n| Max spend per hour | 10 dollars |\n'),
+            ('negative-spend', '## Tempo\n| Setting | Value |\n| --- | --- |\n| Max spend per hour | -5 credits |\n'),
+            ('empty-tempo-section', '## Tempo\n\nNo limits written here.\n'),
+            ('duplicate-row', '## Tempo\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n| Max agents | 3 |\n'),
+        ]
+        for label, table in bad_tables:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                t = TempoEnv(tmp)
+                t.write_fleet('# Fleet\n\n' + table)
+                r = t.run_gate(LINES)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('look #13: start held by gate tempo:', r.stdout, label)
+
+        with self.subTest(case='corrupt-runs'), tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n')
+            t.runs.write_text('{bad json', encoding='utf-8')
+            r = t.run_gate(LINES)
+            self.assertIn('look #13: start held by gate tempo:', r.stdout)
+
+        with self.subTest(case='string-stopped-flag'), tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n')
+            t.write_runs({'10': {'host': 'local', 'run': 'run-10', 'stopped': 'false'}})
+            r = t.run_gate(LINES)
+            self.assertIn('look #13: start held by gate tempo:', r.stdout)
+
+        with self.subTest(case='missing-explicit-fleet-md'), tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            r = t.run_gate(LINES, extra={'LAUNCH_FLEET_FLEET_MD': str(t.root / 'missing-fleet.md')})
+            self.assertIn('look #13: start held by gate tempo:', r.stdout)
+
+    @catches('catches: failed events write or partial trailing line truncating existing events or breaking retry')
+    def test_events_write_failure_and_corrupt_tail_preserve_existing_data_and_allow_safe_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n| Setting | Value |\n| --- | --- |\n| Max agents | 1 |\n')
+            t.write_runs({'10': {'host': 'local', 'run': 'run-10'}})
+            t.events.parent.mkdir(parents=True, exist_ok=True)
+            seed = '{"action":"raise","limit":{"max_agents":1},"reading":{"agents":1},"time":"2026-12-16T05:00:00Z"}\n{"partial":'
+            t.events.write_text(seed, encoding='utf-8')
+            t.events.chmod(0o400)
+            try:
+                r1 = t.run_gate(LINES)
+                self.assertIn('look #13: start held by gate tempo:', r1.stdout)
+                self.assertEqual(t.events.read_text(encoding='utf-8'), seed)
+            finally:
+                t.events.chmod(0o600)
+
+            r2 = t.run_gate(LINES, extra={'LAUNCH_FLEET_NOW': str(NOW + 60)})
+            self.assertIn('look #13: start held by gate tempo:', r2.stdout)
+            after = t.events.read_text(encoding='utf-8')
+            self.assertTrue(after.startswith(seed))
+            last_row = json.loads(after.splitlines()[-1])
+            self.assertEqual(last_row['action'], 'raise')
+            self.assertEqual(last_row['time'], '2026-12-16T06:01:00Z')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n| Setting | Value |\n| --- | --- |\n| Max agents | 1 |\n')
+            t.write_runs({'10': {'host': 'local', 'run': 'run-10'}})
+            target = t.root / 'outside.txt'
+            target.write_text('keep-me\n', encoding='utf-8')
+            t.events.parent.mkdir(parents=True, exist_ok=True)
+            t.events.symlink_to(target)
+            r = t.run_gate(LINES)
+            self.assertIn('look #13: start held by gate tempo:', r.stdout)
+            self.assertEqual(target.read_text(encoding='utf-8'), 'keep-me\n')
+
+    @catches('catches: fleet.sh end-to-end start path breaking without Tempo or failing to hold with Tempo')
+    def test_fleet_sh_end_to_end_with_and_without_tempo_table(self):
+        self.assertTrue(TEMPO.is_file(), 'missing tempo.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            env_clear = dict(os.environ, TEST_ONLY=CASE, TEST_JOBS='1')
+            env_clear.pop('TEST_SHARD', None)
+            r_clear = subprocess.run(['sh', str(HERE / 'test.sh')], env=env_clear, capture_output=True, text=True, timeout=600)
+            self.assertEqual(r_clear.returncode, 0, r_clear.stdout + r_clear.stderr)
+
+            fleet_file = t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 1 |\n')
+            t.write_runs({'10': {'host': 'local', 'run': 'run-10'}})
+            env_hold = dict(
+                os.environ,
+                TEST_ONLY=CASE,
+                TEST_JOBS='1',
+                LAUNCH_FLEET_FLEET_MD=str(fleet_file),
+                LAUNCH_FLEET_RUNS=str(t.runs),
+                LAUNCH_FLEET_STATE_DIR=str(t.state),
+                LAUNCH_FLEET_NOW=str(NOW),
+            )
+            env_hold.pop('TEST_SHARD', None)
+            r_hold = subprocess.run(['sh', str(HERE / 'test.sh')], env=env_hold, capture_output=True, text=True, timeout=600)
+            self.assertNotEqual(r_hold.returncode, 0)
+            self.assertIn('-start #13: W3: widget page (spec #10)', r_hold.stdout)
+            self.assertIn('+look #13: start held by gate tempo: agent cap reached: 1 of 1 agents running; tried again on the next wake',
+                          r_hold.stdout)
+            self.assertEqual([e['action'] for e in t.read_events()], ['raise'])
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

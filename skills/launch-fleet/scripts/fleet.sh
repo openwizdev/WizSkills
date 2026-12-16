@@ -1548,8 +1548,8 @@ def repo_checks($p):
     elif ($W.checksIn // {}) | has($r) then $W.checksIn[$r]
     else null end;
 def required_ci($checks):
-  if $checks == null or ($checks | length) == 0 then "unreadable"
-  elif . == null or (.contexts.nodes | if type == "array" then length else 0 end) == 0 then "none"
+  if . == null or (.contexts.nodes | if type == "array" then length else 0 end) == 0 then "none"
+  elif $checks == null or ($checks | length) == 0 then "unreadable"
   else
     . as $r
     | [$checks[] as $n
@@ -2311,7 +2311,9 @@ def ticket_lines_now($s): . as $t
          elif any($rs[]; .error != null) then ([$rs[] | select(.error != null) | .error] | unique[] | look($p.number; $rs; .))
          elif $c.statusCheckRollup != null and $c.statusCheckRollup.contexts.pageInfo.hasNextPage != false then look(.number; $rs; "check contexts could not be read in full")
          else
-           ($c.statusCheckRollup | required_ci(repo_checks($p))) as $ci
+           (repo_checks($p)) as $checks
+           | ($c.statusCheckRollup | required_ci($checks)) as $ci
+           | ($checks == null or ($checks | length) == 0) as $unreadable_checks
            # GitHub shortens messageHeadline; the hand-back marker may be beyond
            # its ellipsis. Read the full subject, never a green word in the body.
            | ([$p.comments.nodes[] | select(.body | startswith("VERDICT: "))
@@ -2340,7 +2342,7 @@ def ticket_lines_now($s): . as $t
                   and ((try ($W.now - ($c.committedDate | fromdateiso8601)) catch -1) >= 7200) then
                  look($p.number; $rs; "CI is green at \($head) without a green commit subject; confirm hand-back or add green to the head subject")
                else empty end
-             elif $ci == "unreadable" then
+             elif $ci == "unreadable" or $unreadable_checks then
                look($p.number; $rs; "can'"'"'t read required CI checks for \($p.repository.nameWithOwner) from docs/agents/fleet.md")
              elif $ci != "green" then
                (if $ci == "failed" and (any($rs[]; (.r | test("^CI failure sent\\b")) and (.r | names($head))) | not) then

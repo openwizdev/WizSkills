@@ -665,7 +665,8 @@ class Review(unittest.TestCase):
         self.world({}, comments=[report(guard_full)])
         for name, (text, code, expected) in {
                 "logged at the re-check": (guard_recheck, 1, refused),
-                "kept open at the re-check": (kept_open, 0, "report ok")}.items():
+                "kept open at the re-check": (kept_open, 0, "report ok"),
+                "reclassed to log it": (RECHECK, 1, "R1: keeps its earlier class, guard")}.items():
             with self.subTest(name):
                 out = self.run_helper("check", self.file("r.md", text), "--repo", SKILLS, "--pr", "7")
                 self.assertEqual(out.returncode, code, out.stdout + out.stderr)
@@ -1344,7 +1345,9 @@ class Review(unittest.TestCase):
                             "--class guard at the final check": ("--class", "guard", "--logged", "final check"),
                             "Class: guard in the finding": ("--finding", guard_finding),
                             "Class: guard in the finding, another --class": ("--finding", guard_finding,
-                                                                            "--class", "files")}.items():
+                                                                            "--class", "files"),
+                            "Class: Guard in the finding": ("--finding", self.file(
+                                "guard2.md", "`src/cli.rs:30` (Sweep) The check passes a flag.\n  Class: Guard \n"))}.items():
             with self.subTest(name):
                 self.world({})
                 out = self.follow_up(*logged, *extra)

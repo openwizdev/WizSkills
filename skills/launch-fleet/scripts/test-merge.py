@@ -561,6 +561,8 @@ class LatestSources(unittest.TestCase):
                 ([fail, self.job(3, 'SUCCESS', app='other')], self.wait),
                 ([fail, passed, self.job(4, 'SUCCESS', workflow='Other')], ok),
                 ([fail, self.job(3, 'SUCCESS', second=1)], self.wait),
+                ([dict(old, startedAt=None), fail, self.job(3, 'SUCCESS', second=1)], self.wait),
+                ([dict(fail, checkSuite=None), dict(passed, checkSuite=None)], self.wait),
                 ([fail, self.job(3, 'SUCCESS', second=2)], ok),
             ]:
                 with self.subTest(queued=queued, runs=runs, catches='another source or earlier start hides failure'):

@@ -454,10 +454,10 @@ class Queue(unittest.TestCase):
 
         def with_ci(**overrides):
             value = fixture('2253-green-again')
-            for item in contexts(value)['nodes']:
-                if item.get('__typename') == 'CheckRun' and item.get('name') == 'ci':
-                    item.update(overrides)
-                    break
+            ci_runs = [item for item in contexts(value)['nodes']
+                       if item.get('__typename') == 'CheckRun' and item.get('name') == 'ci']
+            latest = max(ci_runs, key=lambda r: r['startedAt'])
+            latest.update(overrides)
             return value
 
         with self.subTest(case='753-shape-passes',

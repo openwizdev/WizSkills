@@ -18,6 +18,7 @@ def _load(name, file):
 
 post = _load('launch_fleet_post', 'post.py')
 records = _load('launch_fleet_records', 'records.py')
+checks = _load('launch_fleet_checks', 'checks.py')
 
 QUERY = '''query($owner: String!, $name: String!, $number: Int!, $removed: String, $checks: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
@@ -28,7 +29,7 @@ QUERY = '''query($owner: String!, $name: String!, $number: Int!, $removed: Strin
       pageInfo { hasNextPage endCursor } nodes { ... on RemovedFromMergeQueueEvent { createdAt reason actor { login } } } }
     commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $checks) {
       pageInfo { hasNextPage endCursor }
-      nodes { __typename ... on CheckRun { name status conclusion startedAt } ... on StatusContext { context state createdAt } } } } } } } } } }'''
+      nodes { __typename ... on CheckRun { name status conclusion startedAt completedAt checkSuite { status conclusion } } ... on StatusContext { context state createdAt } } } } } } } } } }'''
 PAGES = 50
 SHA = re.compile(r'[0-9a-f]{40}')
 TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
@@ -163,13 +164,27 @@ def run(n):
     why = 'a check on its head could not be read'
     need(isinstance(n, dict), why)
     if n.get('__typename') == 'CheckRun':
-        exact(n, ['__typename', 'name', 'status', 'conclusion', 'startedAt'], why)
+        base_keys = {'__typename', 'name', 'status', 'conclusion', 'startedAt'}
+        need(base_keys <= set(n) <= (base_keys | {'completedAt', 'checkSuite'}), why)
         need(isinstance(n['name'], str) and n['name'] and n['status'] in RUN_STATUS, why)
-        done = n['status'] == 'COMPLETED'
-        need((n['conclusion'] in CONCLUSIONS) if done else n['conclusion'] is None, why)
+        if 'completedAt' in n and n['completedAt'] is not None:
+            need(isinstance(n['completedAt'], str)
+                 and (n['completedAt'] == checks.GH_CLI_ZERO_TIME or checks.iso_stamp(n['completedAt']) is not None),
+                 why)
+        if 'checkSuite' in n and n['checkSuite'] is not None:
+            suite = exact(n['checkSuite'], ['status', 'conclusion'], why)
+            need(suite['status'] in RUN_STATUS
+                 and (suite['conclusion'] is None or suite['conclusion'] in CONCLUSIONS), why)
+        done = checks.check_completed(n)
+        if done:
+            need(n['conclusion'] in CONCLUSIONS, why)
+        elif n['conclusion'] is not None:
+            need(n['conclusion'] in CONCLUSIONS
+                 and checks.iso_stamp(n.get('completedAt')) is not None
+                 and isinstance(n.get('checkSuite'), dict), why)
         need(n['startedAt'] is None and not done or isinstance(n['startedAt'], str) and TIME.fullmatch(n['startedAt']),
              why)
-        return n['name'], ('done' if done else 'running'), n['conclusion'], n['startedAt']
+        return n['name'], ('done' if done else 'running'), (n['conclusion'] if done else None), n['startedAt']
     exact(n, ['__typename', 'context', 'state', 'createdAt'], why)
     need(n['__typename'] == 'StatusContext' and isinstance(n['context'], str) and n['context']
          and n['state'] in CONTEXT_STATES, why)

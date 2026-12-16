@@ -3008,7 +3008,6 @@ class SharedCheckEvaluation(unittest.TestCase):
         suite_running = {'status': 'IN_PROGRESS', 'conclusion': None}
         suite_failed = {'status': 'COMPLETED', 'conclusion': 'FAILURE'}
 
-        # 1. merge.py admit & merge (single-page QUERY and paged CHECKS_QUERY)
         zombie_pass = {'__typename': 'CheckRun', 'databaseId': 201, 'name': 'check', 'status': 'IN_PROGRESS',
                        'conclusion': 'SUCCESS', 'startedAt': '2026-12-16T01:27:46Z', 'completedAt': real_at,
                        'checkSuite': suite_ok}
@@ -3072,7 +3071,6 @@ class SharedCheckEvaluation(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn('blocked: not every required check is green on it: check', out)
 
-        # 2. fleet.sh GraphQL CheckRun fragments + required_ci / failing_checks jq rules
         fleet_text = (HERE / 'fleet.sh').read_text(encoding='utf-8')
         checkrun_lines = [line for line in fleet_text.splitlines() if '... on CheckRun {' in line]
         with self.subTest(case='fleet-sh-queries-fetch-suite-status-and-conclusion',

@@ -28,6 +28,7 @@ ISO_TIME = checks.ISO_TIME
 GH_CLI_ZERO_TIME = checks.GH_CLI_ZERO_TIME
 ACTION_JOB = checks.ACTION_JOB
 check_kind = checks.check_kind
+check_completed = checks.check_completed
 iso_stamp = checks.iso_stamp
 action_job_id = checks.action_job_id
 group_checks = checks.group_checks
@@ -110,10 +111,20 @@ def backoff_reason(stderr):
 
 
 def check_running(c):
+    kind = check_kind(c)
+    if kind == 'CheckRun':
+        return not check_completed(c)
+    if kind == 'StatusContext':
+        return c.get('state') in ('PENDING', 'EXPECTED')
     return c.get('status', 'COMPLETED') != 'COMPLETED' or c.get('state') in ('PENDING', 'EXPECTED')
 
 
 def check_green(c):
+    kind = check_kind(c)
+    if kind == 'CheckRun':
+        return check_completed(c) and c.get('conclusion') in GREEN
+    if kind == 'StatusContext':
+        return c.get('state') in GREEN
     done = c.get('conclusion') if 'conclusion' in c else c.get('state')
     return c.get('status', 'COMPLETED') == 'COMPLETED' and done in GREEN
 

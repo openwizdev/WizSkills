@@ -2189,7 +2189,6 @@ class NotCompletedChecks(unittest.TestCase):
         suite_ok = {'status': 'COMPLETED', 'conclusion': 'SUCCESS'}
         suite_running = {'status': 'IN_PROGRESS', 'conclusion': None}
 
-        # (label, check_run, want_running, want_green)
         cases = [
             ('753-shape-no-suite-in-session-stays-pending',
              {'__typename': 'CheckRun', 'name': 'context budget', 'status': 'IN_PROGRESS',

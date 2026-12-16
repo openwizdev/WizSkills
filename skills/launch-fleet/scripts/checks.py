@@ -7,6 +7,9 @@ sys.dont_write_bytecode = True
 ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
 GH_CLI_ZERO_TIME = '0001-01-01T00:00:00Z'
 ACTION_JOB = re.compile(r'^https://github\.com/[^/]+/[^/]+/actions/runs/[1-9][0-9]*/job/([1-9][0-9]*)$')
+FAILURE_CONCLUSIONS = frozenset((
+    'FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE',
+))
 
 
 def check_kind(item):
@@ -39,6 +42,24 @@ def action_job_id(item):
         return None
     found = ACTION_JOB.fullmatch(url)
     return int(found.group(1)) if found else None
+
+
+def check_completed(item):
+    if not isinstance(item, dict) or check_kind(item) != 'CheckRun':
+        return False
+    if item.get('status') == 'COMPLETED':
+        return True
+    if iso_stamp(item.get('completedAt')) is None:
+        return False
+    conclusion = item.get('conclusion')
+    if conclusion in FAILURE_CONCLUSIONS:
+        return True
+    if conclusion == 'SUCCESS':
+        suite = item.get('checkSuite')
+        return (isinstance(suite, dict)
+                and suite.get('status') == 'COMPLETED'
+                and suite.get('conclusion') == 'SUCCESS')
+    return False
 
 
 def group_checks(items):
@@ -74,7 +95,7 @@ def latest_check(group):
                 return None
         top = max(keys)
         winners = [c for c, k in zip(group, keys) if k == top]
-        outcomes = {(c.get('status', 'COMPLETED'), c.get('conclusion')) for c in winners}
+        outcomes = {(check_completed(c), c.get('conclusion') if check_completed(c) else None) for c in winners}
         return winners[0] if len(outcomes) == 1 else None
     times = [iso_stamp(c.get('createdAt') if isinstance(c.get('createdAt'), str) else c.get('startedAt'))
              for c in group]

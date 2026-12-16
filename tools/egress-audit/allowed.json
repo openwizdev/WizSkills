@@ -13,6 +13,7 @@
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "edd1d50b0d919941-1", "reason": "owner-started: read and hand back the assigned ticket and pull request"},
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "c6456785120a4a2d-1", "reason": "owner-started: read and hand back the assigned ticket and pull request"},
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "f0523b5b1bd718bd-1", "reason": "owner-started: read and hand back the assigned ticket and pull request"},
+  {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "a79da2ae50fb6c43-1", "reason": "owner-started: read the GitHub viewer identity when REST /user is unavailable"},
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "git ls-remote", "site": "65e6e7acd66eaf5f-1", "reason": "owner-started: read the destination refs before the requested push"},
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "git fetch", "site": "16be384337914049-1", "reason": "owner-started: fetch destination refs for the requested push checks"},
   {"path": "skills/build-ticket/scripts/ticket.py", "call": "gh api", "site": "7a25a8854afb99ec-1", "reason": "owner-started: read and hand back the assigned ticket and pull request"},

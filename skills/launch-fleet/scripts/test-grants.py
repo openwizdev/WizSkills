@@ -474,6 +474,20 @@ class ProtectedGrantProof(unittest.TestCase):
             ('truncated_reactions_fail_closed', [path],
              [reaction_comment('IC_trunc_1', grant_body, nodes=[rx()], has_next=True)],
              False, [], [path]),
+            ('owner_authored_f4_grant_with_owner_thumbs_up_refused', [path],
+             [reaction_comment('IC_owner_f4_rx_1', grant_body, author_type='User', login='owner-one', nodes=[rx()])],
+             False, [], [path]),
+            ('reacted_standalone_approval_refused_for_protected_path', [path, 'notes/unprotected.md'], [
+                reaction_comment('IC_standalone_bot_rx_1',
+                                 f'**Approved on its own by Owner, 2026-12-15:** widening.\n\n'
+                                 f'Owned paths: plus `{path}` and `notes/unprotected.md`', nodes=[rx()]),
+                reaction_comment('IC_standalone_owner_rx_2',
+                                 f'**Approved on its own by Owner, 2026-12-15:** widening.\n\n'
+                                 f'Owned paths: plus `{path}`', author_type='User', login='owner-one', nodes=[rx()]),
+            ], False, ['notes/unprotected.md'], [path]),
+            ('reacted_folder_grant_does_not_admit_protected_child', [path, 'tools/egress-audit/other.py'],
+             [reaction_comment('IC_folder_rx_1', '**F4 supporting edit granted:** `tools/egress-audit/`.', nodes=[rx()])],
+             False, ['tools/egress-audit/other.py'], [path]),
         ]
         for name, files, comments, ok, admitted, refused in cases:
             with self.subTest(case=name):
@@ -526,6 +540,16 @@ class ProtectedGrantProof(unittest.TestCase):
                                                  author_type='User', login='stranger-two', nodes=[rx()])),
             ('truncated_page', reaction_comment('IC_trunc', f'**F4 supporting edit granted:** `{path}`.',
                                                 nodes=[rx()], has_next=True)),
+            ('owner_authored_f4_with_rx', reaction_comment('IC_owner_f4', f'**F4 supporting edit granted:** `{path}`.',
+                                                           author_type='User', login='owner-one', nodes=[rx()])),
+            ('reacted_standalone_bot', reaction_comment(
+                'IC_standalone_rx',
+                f'**Approved on its own by Owner, 2026-12-15:** widening.\n\nOwned paths: plus `{path}`',
+                nodes=[rx()])),
+            ('reacted_folder_grant', reaction_comment('IC_folder_rx', '**F4 supporting edit granted:** `tools/egress-audit/`.',
+                                                      nodes=[rx()])),
+            ('wrong_path_f4_grant', reaction_comment('IC_other_path', '**F4 supporting edit granted:** `notes/other.md`.',
+                                                     nodes=[rx()])),
         ]
         for label, bad in bad_comments:
             with self.subTest(case=label):
@@ -533,6 +557,45 @@ class ProtectedGrantProof(unittest.TestCase):
                     g.check_grant(*protected_fixture(), fleet_md=PROTECTED_FLEET, grant_comment=bad),
                     dict(purpose_current=False, diff_current=False, next='end', effects=[]),
                 )
+
+    def test_on1_production_caller_fails_closed_on_protected_grant_without_reaction(self):
+        on1_spec = importlib.util.spec_from_file_location('on1', HERE / 'on1.py')
+        on1 = importlib.util.module_from_spec(on1_spec)
+        on1_spec.loader.exec_module(on1)
+        path = 'tools/egress-audit/allowed.json'
+
+        def bundle_for(target_path):
+            args = fixture()
+            args[0]['paths'][0]['path'] = target_path
+            args[4]['purposes'][0]['path'] = target_path
+            args[4]['ownership'][0]['path'] = target_path
+            args[0]['material'] = g.material(args[4])
+            args[0]['rule']['revision'] = args[0]['material']['rule_digest']
+            args[3]['material'] = copy.deepcopy(args[0]['material'])
+            args[3]['rule'] = copy.deepcopy(args[0]['rule'])
+            args[6][0].update(path=target_path, resolved_path=target_path)
+            args[5].update(material=copy.deepcopy(args[0]['material']), diff_digest=digest(args[6]),
+                           paths=copy.deepcopy(args[0]['paths']))
+            keys = ('grant', 'envelope', 'intent', 'snapshot', 'sources', 'assessment', 'changes', 'history')
+            return dict(zip(keys, args))
+
+        prot = bundle_for(path)
+        consumer = {'ticket': prot['grant']['ticket']}
+        record = {'repository': prot['grant']['repository'], 'spec': prot['grant']['spec']}
+        current = copy.deepcopy(prot['grant']['approval'])
+        self.assertFalse(on1.grant_valid(prot, consumer, record, current))
+        self.assertEqual(g.check_grant(**copy.deepcopy(prot)),
+                         dict(purpose_current=False, diff_current=False, next='end', effects=[]))
+        unprot = bundle_for('tests/refusal.py')
+        self.assertTrue(on1.grant_valid(unprot, consumer, record, current))
+        with_valid_rx = dict(copy.deepcopy(prot), fleet_md=PROTECTED_FLEET,
+                             grant_comment=reaction_comment('IC_on1_ok', f'**F4 supporting edit granted:** `{path}`.',
+                                                            nodes=[rx()]))
+        self.assertTrue(on1.grant_valid(with_valid_rx, consumer, record, current))
+        with_owner_f4 = dict(copy.deepcopy(prot), fleet_md=PROTECTED_FLEET,
+                             grant_comment=reaction_comment('IC_on1_owner', f'**F4 supporting edit granted:** `{path}`.',
+                                                            author_type='User', login='owner-one', nodes=[rx()]))
+        self.assertFalse(on1.grant_valid(with_owner_f4, consumer, record, current))
 
     def test_malformed_protected_paths_or_missing_owner_fails_closed(self):
         for label, bad_fleet in (

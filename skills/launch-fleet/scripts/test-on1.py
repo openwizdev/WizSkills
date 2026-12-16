@@ -433,6 +433,153 @@ class On1Proof(unittest.TestCase):
         with self.assertRaises(ValueError):
             on1.check_on1(record, snap, sources, never)
 
+    def test_check_on1_enforces_fleet_protected_paths_and_live_grant_comment(self):
+        protected_refusal_fleet = test_grants.PROTECTED_FLEET.replace(
+            '- `tools/egress-audit/allowed.json`',
+            '- `tools/egress-audit/allowed.json`\n- `tests/refusal.py`',
+        )
+        allowlist = 'tools/egress-audit/allowed.json'
+
+        def retarget_grant(record, snap, sources, target_path):
+            bundle = grant_of(sources)
+            bundle['grant']['paths'][0]['path'] = target_path
+            bundle['sources']['purposes'][0]['path'] = target_path
+            bundle['sources']['ownership'][0]['path'] = target_path
+            bundle['grant']['material'] = on1.grants.material(bundle['sources'])
+            bundle['grant']['rule']['revision'] = bundle['grant']['material']['rule_digest']
+            bundle['snapshot']['material'] = copy.deepcopy(bundle['grant']['material'])
+            bundle['snapshot']['rule'] = copy.deepcopy(bundle['grant']['rule'])
+            bundle['changes'][0].update(path=target_path, resolved_path=target_path)
+            bundle['assessment'].update(
+                material=copy.deepcopy(bundle['grant']['material']),
+                diff_digest=digest(bundle['changes']),
+                paths=copy.deepcopy(bundle['grant']['paths']),
+            )
+
+        def good_comment(path):
+            return test_grants.reaction_comment(
+                f'IC_on1_{path}', f'**F4 supporting edit granted:** `{path}`.', nodes=[test_grants.rx()],
+            )
+
+        def protect_refusal_in_sources(record, snap, sources):
+            sources['fleet_md'] = protected_refusal_fleet
+
+        def protect_refusal_in_bundle(record, snap, sources):
+            sources.pop('fleet_md', None)
+            grant_of(sources)['fleet_md'] = protected_refusal_fleet
+
+        for name, mutator in (
+            ('protected-refusal-no-reaction-sources', protect_refusal_in_sources),
+            ('protected-refusal-no-reaction-bundle', protect_refusal_in_bundle),
+        ):
+            with self.subTest(name):
+                out = run(mutator)
+                self.assertFalse(out['evidence_current'], name)
+                self.assertEqual((out['result']['state'], out['result']['reason']), ('refused', 'stale_binding'))
+
+        def protect_refusal_with_rx(record, snap, sources):
+            sources['fleet_md'] = protected_refusal_fleet
+            grant_of(sources)['grant_comment'] = good_comment('tests/refusal.py')
+
+        out = run(protect_refusal_with_rx)
+        self.assertTrue(out['evidence_current'], out['detail'])
+        self.assertEqual((out['result']['state'], out['result']['reason']), ('disabled', 'unfenced_effect'))
+
+        def allowlist_bundle_evidence(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources.pop('fleet_md', None)
+            grant_of(sources)['fleet_md'] = test_grants.PROTECTED_FLEET
+            grant_of(sources)['grant_comment'] = good_comment(allowlist)
+
+        def allowlist_sources_evidence(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources['fleet_md'] = test_grants.PROTECTED_FLEET
+            grant_of(sources)['grant_comment'] = good_comment(allowlist)
+
+        for name, mutator in (
+            ('allowlist-valid-bundle-evidence', allowlist_bundle_evidence),
+            ('allowlist-valid-sources-evidence', allowlist_sources_evidence),
+        ):
+            with self.subTest(name):
+                out = run(mutator)
+                self.assertTrue(out['evidence_current'], out['detail'])
+                self.assertEqual((out['result']['state'], out['result']['reason']), ('disabled', 'unfenced_effect'))
+
+        def missing_policy(record, snap, sources):
+            sources.pop('fleet_md', None)
+            grant_of(sources).pop('fleet_md', None)
+
+        def conflicting_policy(record, snap, sources):
+            sources['fleet_md'] = test_grants.PROTECTED_FLEET
+            grant_of(sources)['fleet_md'] = protected_refusal_fleet
+
+        def malformed_policy(record, snap, sources):
+            sources['fleet_md'] = test_grants.PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`\n', '')
+
+        def allowlist_no_comment(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources['fleet_md'] = test_grants.PROTECTED_FLEET
+
+        def allowlist_excluded_comment(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources['fleet_md'] = test_grants.PROTECTED_FLEET
+            grant_of(sources)['grant_comment'] = test_grants.reaction_comment(
+                'IC_on1_excl', f'**F4 supporting edit granted:** `notes/ok.md`.\n\nExcluded: `{allowlist}`.',
+                nodes=[test_grants.rx()],
+            )
+
+        def allowlist_edited_after(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources['fleet_md'] = test_grants.PROTECTED_FLEET
+            grant_of(sources)['grant_comment'] = test_grants.reaction_comment(
+                'IC_on1_edit', f'**F4 supporting edit granted:** `{allowlist}`.',
+                edited='2026-12-15T10:02:00Z', nodes=[test_grants.rx()],
+            )
+
+        def allowlist_owner_authored(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources['fleet_md'] = test_grants.PROTECTED_FLEET
+            grant_of(sources)['grant_comment'] = test_grants.reaction_comment(
+                'IC_on1_owner', f'**F4 supporting edit granted:** `{allowlist}`.',
+                author_type='User', login='owner-one', nodes=[test_grants.rx()],
+            )
+
+        for name, mutator in (
+            ('absent-fleet-policy', missing_policy),
+            ('conflicting-fleet-policy', conflicting_policy),
+            ('malformed-fleet-policy', malformed_policy),
+            ('allowlist-absent-comment', allowlist_no_comment),
+            ('allowlist-excluded-comment', allowlist_excluded_comment),
+            ('allowlist-edited-after', allowlist_edited_after),
+            ('allowlist-owner-authored', allowlist_owner_authored),
+        ):
+            with self.subTest(name):
+                out = run(mutator)
+                self.assertFalse(out['evidence_current'], name)
+                self.assertEqual((out['result']['state'], out['result']['reason']), ('refused', 'stale_binding'))
+
+        for name, mutator in (
+            ('bad-sources-fleet-type', lambda r, s, src: src.__setitem__('fleet_md', 123)),
+            ('bad-bundle-fleet-type', lambda r, s, src: grant_of(src).__setitem__('fleet_md', 123)),
+            ('bad-grant-comment-type', lambda r, s, src: grant_of(src).__setitem__('grant_comment', 'not-a-dict')),
+            ('injected-protected-override', lambda r, s, src: grant_of(src).__setitem__('protected', [])),
+        ):
+            with self.subTest(name), self.assertRaises(ValueError):
+                run(mutator)
+
+        record, snap, sources = fixture()
+        retarget_grant(record, snap, sources, allowlist)
+        sources['fleet_md'] = test_grants.PROTECTED_FLEET
+        record['verification']['before_digest'] = digest(sources)
+        before_record, before_snap, before_sources = copy.deepcopy((record, snap, sources))
+        first = on1.check_on1(record, snap, sources, never)
+        self.assertFalse(first['evidence_current'])
+        self.assertEqual((record, snap, sources), (before_record, before_snap, before_sources))
+        grant_of(sources)['grant_comment'] = good_comment(allowlist)
+        record['verification']['before_digest'] = digest(sources)
+        second = on1.check_on1(record, snap, sources, never)
+        self.assertTrue(second['evidence_current'], second['detail'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=1)

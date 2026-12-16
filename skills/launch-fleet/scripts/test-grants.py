@@ -616,6 +616,80 @@ class ProtectedGrantProof(unittest.TestCase):
             {'ok': False, 'admitted': [], 'refused': ['tools/egress-audit/allowed.json']},
         )
 
+    def test_protected_grant_rejects_excluded_or_ambiguous_text(self):
+        path = 'tools/egress-audit/allowed.json'
+
+        def protected_fixture():
+            args = fixture()
+            args[0]['paths'][0]['path'] = path
+            args[4]['purposes'][0]['path'] = path
+            args[4]['ownership'][0]['path'] = path
+            args[0]['material'] = g.material(args[4])
+            args[0]['rule']['revision'] = args[0]['material']['rule_digest']
+            args[3]['material'] = copy.deepcopy(args[0]['material'])
+            args[3]['rule'] = copy.deepcopy(args[0]['rule'])
+            args[6][0].update(path=path, resolved_path=path)
+            args[5].update(material=copy.deepcopy(args[0]['material']), diff_digest=digest(args[6]),
+                           paths=copy.deepcopy(args[0]['paths']))
+            return args
+
+        refused_bodies = [
+            ('excluded-second-paragraph', f'**F4 supporting edit granted:** `notes/ok.md`.\n\nExcluded: `{path}`.'),
+            ('excluded-same-line-parens', f'**F4 supporting edit granted:** `notes/ok.md` (excluding `{path}`).'),
+            ('negated-same-line', f'**F4 supporting edit granted:** `notes/ok.md`, not `{path}`.'),
+            ('excluded-second-sentence', f'**F4 supporting edit granted:** `notes/ok.md`. Excluded: `{path}`.'),
+            ('unrelated-second-paragraph', f'**F4 supporting edit granted:** `notes/ok.md`.\n\nNote: `{path}` stays protected.'),
+            ('next-line-excluded', f'**F4 supporting edit granted:** `notes/ok.md`.\nExcluded: `{path}`.'),
+            ('bullet-with-excluded-note', f'**F4 supporting edits granted:**\n- `notes/ok.md`\n- `{path}` (excluded)'),
+            ('contradicted-in-body', f'**F4 supporting edit granted:** `{path}`.\n\nExcluded: `{path}`.'),
+            ('revoked-in-body', f'**F4 supporting edit granted:** `{path}`.\n\nRevoked.'),
+            ('blockquoted-marker', f'> **F4 supporting edit granted:** `{path}`.'),
+            ('fenced-marker', f'```\n**F4 supporting edit granted:** `{path}`.\n```'),
+            ('mid-sentence-marker', f'Do not treat as F4 supporting edit granted: `{path}`.'),
+            ('other-repo-declaration', f'**F4 supporting edit granted:** `{path}` in `example/other`.'),
+            ('multi-repo-ambiguous', f'**F4 supporting edits granted:** `notes/ok.md` in `example/project`, `{path}` in `example/other`.'),
+        ]
+        for label, body in refused_bodies:
+            comment = reaction_comment(f'IC_r1_{label}', body, nodes=[rx()])
+            with self.subTest(reader='comment', case=label):
+                self.assertEqual(
+                    g.check_comment_grants([comment], 'example/project', PROTECTED_FLEET, [path]),
+                    {'ok': False, 'admitted': [], 'refused': [path]},
+                )
+            with self.subTest(reader='grant', case=label):
+                self.assertEqual(
+                    g.check_grant(*protected_fixture(), fleet_md=PROTECTED_FLEET, grant_comment=comment),
+                    dict(purpose_current=False, diff_current=False, next='end', effects=[]),
+                )
+
+        admitted_bodies = [
+            ('positive-multi-path', f'**F4 supporting edits granted:** `notes/ok.md`, `{path}`.',
+             f'**F4 supporting edits granted:** `notes/ok.md`, `{path}`.'),
+            ('positive-bullets', f'**F4 supporting edits granted:**\n- `notes/ok.md`\n- `{path}`',
+             f'**F4 supporting edits granted:**\n- `notes/ok.md`\n- `{path}`'),
+            ('positive-repo-with-why', f'**F4 supporting edit granted:** `{path}` in `example/project`.\n\nWhy: synthetic allowlist update.',
+             f'**F4 supporting edit granted:** `{path}` in `synthetic/ops`.\n\nWhy: synthetic allowlist update.'),
+        ]
+        for label, comment_body, grant_body in admitted_bodies:
+            with self.subTest(reader='comment-ok', case=label):
+                comment = reaction_comment(f'IC_ok_c_{label}', comment_body, nodes=[rx()])
+                self.assertEqual(
+                    g.check_comment_grants([comment], 'example/project', PROTECTED_FLEET, [path]),
+                    {'ok': True, 'admitted': [path], 'refused': []},
+                )
+            with self.subTest(reader='grant-ok', case=label):
+                comment = reaction_comment(f'IC_ok_g_{label}', grant_body, nodes=[rx()])
+                self.assertEqual(
+                    g.check_grant(*protected_fixture(), fleet_md=PROTECTED_FLEET, grant_comment=comment),
+                    dict(purpose_current=True, diff_current=True, next='end', effects=[]),
+                )
+
+    def test_check_grant_requires_policy_instead_of_single_default_path(self):
+        self.assertEqual(
+            g.check_grant(*fixture()),
+            dict(purpose_current=False, diff_current=False, next='end', effects=[]),
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

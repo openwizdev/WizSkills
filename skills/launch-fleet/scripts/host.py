@@ -140,7 +140,9 @@ class Outcome(Exception):
 
 
 class Full(Exception):
-    pass
+    def __init__(self, host, refusal):
+        super().__init__(host)
+        self.host, self.refusal = host, refusal
 
 
 class Refused(Outcome):
@@ -385,7 +387,7 @@ def models_row(text, provider, model, taking, picked):
     return chosen[1:] if chosen and chosen[0] else None
 
 
-def roster_start(text, entries, repo, n, harness, model, skill, picked):
+def roster_start_picks(text, entries, repo, n, harness, model, skill, picked):
     taking = SKILL_ROLES.get(skill)
     if taking is None:
         raise Outcome('refused: the Roster gives no role to the %s skill' % skill)
@@ -393,16 +395,19 @@ def roster_start(text, entries, repo, n, harness, model, skill, picked):
         raise Outcome(ROWLESS)
     provider = 'claude-code' if harness == 'claude' else harness
     row = models_row(text, provider, model, taking, picked)
-    chosen = pick(entries, repo, int(n), taking, {'provider': provider, 'model': model,
-                                                  'model_name': row[0] if row else model})
-    if chosen['look']:
-        raise Outcome(chosen['look'])
+    picks = roster_picks(entries, repo, int(n), taking, {'provider': provider, 'model': model,
+                                                         'model_name': row[0] if row else model})
     if row is None:
         raise Outcome("refused: the Models table's %s row does not start %s %s" % (picked, provider, model))
     if row[1] is not None and not EFFORT.fullmatch(row[1]):
         raise Outcome("refused: the Models table's Effort for %s %s is not one plain word driver v1 takes: %s"
                       % (provider, model, row[1]))
-    return taking, chosen['pick'], row[1]
+    return taking, picks, row[1]
+
+
+def roster_start(text, entries, repo, n, harness, model, skill, picked):
+    taking, picks, effort = roster_start_picks(text, entries, repo, n, harness, model, skill, picked)
+    return taking, picks[0], effort
 
 
 def settings_start(skill, row):
@@ -572,14 +577,22 @@ def call(host, command, given, deadline=None):
 
 def tried(host, command, given, spill=False, deadline=None):
     """call(), with a refused start or wake tried twice more after BACKOFF (#1446)."""
-    for wait in BACKOFF if command in RETRIED else ():
+    waits = BACKOFF if command in RETRIED else ()
+    for i, wait in enumerate(waits):
         try:
             return call(host, command, given, deadline)
         except Refused as refusal:
-            if cant_set(given, refusal) or (spill and full(refusal)):
+            if cant_set(given, refusal):
                 raise
+            if i == 0 and spill and full(refusal):
+                raise Full(host, refusal)
             time.sleep(wait)
-    return call(host, command, given, deadline)
+    try:
+        return call(host, command, given, deadline)
+    except Refused as refusal:
+        if not waits and spill and full(refusal):
+            raise Full(host, refusal)
+        raise
 
 
 def cant_set(given, refusal):
@@ -717,10 +730,10 @@ def attempt(repo, n, host, command, given, spill=False, deadline=None):
     """tried(); after its last refusal, the Outcome line, with #N told (#1446). The driver's run id."""
     try:
         return tried(host, command, given, spill, deadline)
+    except Full as stopped:
+        logged(repo, n, host, command, stopped.refusal)
+        raise
     except Refused as refusal:
-        if spill and full(refusal):
-            logged(repo, n, host, command, refusal)
-            raise Full(host)
         if cant_set(given, refusal):
             told(repo, n, host, given, logged(repo, n, host, command, refusal))
         next_text = public(refusal.next)
@@ -896,11 +909,8 @@ def main(argv):
                                                                      'model': start_model, 'model_name': start_model})
                 picked = picks[0]
             else:
-                taking, picked, effort = roster_start(text, entries, repo, n, argv[3], argv[4], skill, row)
-                provider = 'claude-code' if argv[3] == 'claude' else argv[3]
-                row_info = models_row(text, provider, argv[4], taking, row)
-                picks = roster_picks(entries, repo, int(n), taking, {'provider': provider, 'model': argv[4],
-                                                                     'model_name': row_info[0]})
+                taking, picks, effort = roster_start_picks(text, entries, repo, n, argv[3], argv[4], skill, row)
+                picked = picks[0]
     elif run:
         taking = run.get('role')
     if kind == 'start':

@@ -137,6 +137,17 @@ def sibling(name):
 
 
 post, status, host, card = sibling('post'), sibling('status'), sibling('host'), sibling('card')
+HOSTS_WAIT = re.compile(r'waits: every host is full \([a-z0-9]+(?:-[a-z0-9]+)*(?:, [a-z0-9]+(?:-[a-z0-9]+)*)*\); '
+                        r'the start is tried again on the next wake')
+ROSTER_WAIT = re.compile(r'roster: every entry for the (%s) role is full; the start waits'
+                         % '|'.join(host.ROSTER_ROLES))
+
+
+def capacity_wait(r):
+    if r.returncode != 1:
+        return False
+    line = r.stdout.strip().split('\n')[0]
+    return bool(HOSTS_WAIT.fullmatch(line) or ROSTER_WAIT.fullmatch(line))
 
 
 class Refused(Exception):
@@ -556,7 +567,13 @@ class Session:
             jobs = [self.detached("#%s's start" % n, 'host.py', 'start', self.repo, n, self.a.harness, self.a.model,
                                   *row)
                     for n, _ in claims]
+            waited = False
             for (n, claim), r in zip(claims, self.answers(jobs)):
+                if capacity_wait(r):
+                    self.edit(claim, 'launch-fleet: start withdrawn')
+                    waited = True
+                    self.again = True
+                    continue
                 if r.returncode:
                     stops.append(self.refusal(claim, 'launch-fleet: start refused: %s', n, r))
                     continue
@@ -566,6 +583,8 @@ class Session:
                 started.append(n)
             if stops:
                 raise NeedsYou('; '.join(stops))
+            if waited:
+                break
         return started
 
     def checked(self, n, branch):
@@ -649,15 +668,33 @@ class Session:
             raise NeedsYou(str(e)) from e
         return (text, entries) if entries else None
 
-    def roster_assignment(self, roster, number, skill, harness, model, row):
+    def saved_run(self, number, role):
+        if not os.environ.get('LAUNCH_FLEET_RUNS'):
+            return None
+        try:
+            saved = host.load(self.repo)['runs'].get(str(number))
+        except host.Unreadable as e:
+            raise NeedsYou(str(e)) from e
+        return saved if saved and saved.get('role') == role else None
+
+    def roster_candidates(self, roster, number, skill, harness, model, row):
         if roster is None or row is None:
-            return None, None
+            return None, [], None
         text, entries = roster
         try:
-            _, entry, effort = host.roster_start(text, entries, self.repo, number, harness, model, skill, row)
+            return host.roster_start_picks(text, entries, self.repo, number, harness, model, skill, row)
         except host.Outcome:
+            return None, [], None
+
+    def roster_assignment(self, roster, number, skill, harness, model, row):
+        taking, picks, effort = self.roster_candidates(roster, number, skill, harness, model, row)
+        if not picks:
             return None, None
-        return entry, effort
+        saved = self.saved_run(number, taking)
+        if saved is not None:
+            entry = next((item for item in picks if item['driver'] == saved['host']), None)
+            return (entry, effort) if entry else (None, None)
+        return picks[0], effort
 
     def roster_note_matches(self, note, entry, effort):
         if not entry or note['harness'] != entry['note']['harness']:
@@ -704,14 +741,20 @@ class Session:
         except host.Unreadable:
             return False
 
-    def review_host_name(self, p, row, roster, picked):
+    def review_host_names(self, p, row, roster, picked):
         if roster is not None:
-            entry, _ = (self.roster_assignment(roster, p, 'review-ticket', cli_harness(row[0]), row[1], picked)
-                        if row else (None, None))
-            return entry['driver'] if entry else ''
+            _, entries, _ = (self.roster_candidates(roster, p, 'review-ticket', cli_harness(row[0]), row[1], picked)
+                             if row else (None, [], None))
+            return [entry['driver'] for entry in entries]
         r = script('host.py', 'which')
         out = r.stdout.strip() if r.returncode == 0 else ''
-        return out[len('host: '):] if out.startswith('host: ') and out != 'host: none' else ''
+        if not out.startswith('host: ') or out == 'host: none':
+            return []
+        return [part.strip() for part in out[len('host: '):].split(',') if part.strip()]
+
+    def review_host_name(self, p, row, roster, picked):
+        names = self.review_host_names(p, row, roster, picked)
+        return names[0] if names else ''
 
     def remote_review_host(self, p, row, roster, picked):
         return self.driver_has_own_sandbox(self.review_host_name(p, row, roster, picked))
@@ -742,13 +785,15 @@ class Session:
             if not self.other_family_ok(built, row[0]):
                 raise NeedsYou('the review of #%s waits: the models rule names no other-family reviewer' % p)
             picked = self.review_row(built, row, roster[0]) if roster is not None else None
-            host_name = self.review_host_name(p, row, roster, picked)
+            host_names = self.review_host_names(p, row, roster, picked)
+            host_name = host_names[0] if host_names else ''
             remote = self.driver_has_own_sandbox(host_name)
             local_cli = cli_harness(row[0], host_name)
+            start_cli = cli_harness(row[0], host_name if len(host_names) == 1 else None)
             local_other = bool(row[0] in REVIEW_HARNESSES and shutil.which(local_cli))
             if remote or local_other:
                 if roster is None:
-                    return local_cli, row[1], 'other-family', []
+                    return start_cli, row[1], 'other-family', []
                 if picked is None:
                     raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
                                    % (p, row[0]))
@@ -756,9 +801,11 @@ class Session:
             raise NeedsYou("#%s's reviewer harness %s is not installed, so its review waits"
                            % (n, row[0] or 'other-family'))
         picked = self.review_row(built, row) if roster is not None else None
-        host_name = self.review_host_name(p, row, roster, picked)
+        host_names = self.review_host_names(p, row, roster, picked)
+        host_name = host_names[0] if host_names else ''
         remote = self.driver_has_own_sandbox(host_name)
         local_cli = cli_harness(row[0], host_name) if row is not None else None
+        start_cli = cli_harness(row[0], host_name if len(host_names) == 1 else None) if row is not None else None
         local_other = bool(
             (row is not None and self.other_family_ok(built, row[0]) and shutil.which(local_cli))
             or (built in OTHER and shutil.which('claude') and shutil.which('codex'))
@@ -770,7 +817,7 @@ class Session:
             if not self.other_family_ok(built, row[0]):
                 raise NeedsYou('the review of #%s waits: the models rule names no other-family reviewer' % p)
             if roster is None:
-                return local_cli, row[1], 'other-family', []
+                return start_cli, row[1], 'other-family', []
             if picked is None:
                 raise NeedsYou('the review of #%s waits: the models rule names no Models row for its %s reviewer'
                                % (p, row[0]))
@@ -907,6 +954,10 @@ class Session:
         since = int(time.time())
         r, = self.answers([self.detached("#%s's review start" % p, 'host.py', 'start', self.repo, p, harness, model,
                                          'review-ticket', *row)])
+        if capacity_wait(r):
+            self.edit(claim, 'launch-fleet: review withdrawn %s' % head)
+            self.again = True
+            return False
         if r.returncode:
             usage_family = 'antigravity' if harness == 'agy' else harness
             raise NeedsYou(self.refusal(claim, 'launch-fleet: review refused %s: %%s%s' % (head, rest.replace('%', '%%')),

@@ -94,6 +94,8 @@ SUITES = {
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-ping.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-records.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-record-kinds.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-lease.py'],
+                     ['python3', '-I', 'skills/launch-fleet/scripts/test-reap.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-status.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-context.py'],
                      ['python3', '-I', 'skills/launch-fleet/scripts/test-ops-starts.py'],
@@ -152,8 +154,8 @@ PARTS = {'launch-fleet': (['sh', 'skills/launch-fleet/scripts/test.sh'], 10, 'ch
 
 COMMAND_GROUPS = {
     'launch-fleet': (
-        ('test-merge.py', 'test-gates.py', 'test-tempo.py', 'test-cross-repo-facts.py'),
-        ('test-session.py', 'test-session-2.py', 'test-brief.py'),
+        ('test-merge.py', 'test-gates.py', 'test-tempo.py'),
+        ('test-session.py', 'test-session-2.py', 'test-brief.py', 'test-cross-repo-facts.py'),
         ('test-status.py', 'test-host.py', 'test-post.py'),
     ),
     'install': (('test_first_fleet.py',),),

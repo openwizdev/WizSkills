@@ -629,6 +629,13 @@ def spec_unticked_sha256(raw_bytes):
     return hashlib.sha256(b'\n'.join(out)).hexdigest()
 
 
+def catches(reason):
+    def mark(fn):
+        fn.catches = reason
+        return fn
+    return mark
+
+
 class SpecGoal(unittest.TestCase):
     GOAL = ('Keep builders and reviewers anchored to `$USER`, "quotes", \'ticks\', #4923 & café —\n'
             'byte for byte across long multi-agent fleets.')
@@ -655,11 +662,14 @@ class SpecGoal(unittest.TestCase):
             digest = spec_unticked_sha256(raw)
         return path, digest
 
+    @catches("catches: a builder, fresh, reviewer or re-check brief dropping, altering or misplacing the approved spec's verbatim goal paragraph, rejecting a checkbox-only tick, or breaking on option order.")
     def test_builder_and_reviewer_briefs_open_with_the_verbatim_approved_goal(self):
-        """catches: a builder, fresh, reviewer or re-check brief dropping, altering or misplacing the approved spec's verbatim goal paragraph, rejecting a checkbox-only tick, or breaking on option order."""
         md_path, md_hash = self.write_spec('spec.md', self.SPEC_BODY, as_json=False)
         json_path, json_hash = self.write_spec('spec.json', self.SPEC_BODY, as_json=True)
         ticked_path, _ = self.write_spec('spec-ticked.md', self.SPEC_BODY.replace('- [ ]', '- [x]'), as_json=False)
+        crlf_path, crlf_hash = self.write_spec('spec-crlf.md', self.SPEC_BODY.replace('\n', '\r\n'), as_json=False)
+        comment_before_body = '## Goal\n<!-- note -->\nDirect goal line.\n\n## Next\n'
+        comment_before_path, comment_before_hash = self.write_spec('comment-before.md', comment_before_body)
         snap_path, _ = snapshot_file(self.dir.name, 'synthetic-owner/synthetic-tracker', 12)
         roles = [
             ('builder', TICKET),
@@ -669,7 +679,7 @@ class SpecGoal(unittest.TestCase):
             ('re-check', PR, HEAD, OLD, 'R1,R2', 'none'),
         ]
         for path, digest, label in ((md_path, md_hash, 'md'), (json_path, json_hash, 'json'),
-                                    (ticked_path, md_hash, 'ticked')):
+                                    (ticked_path, md_hash, 'ticked'), (crlf_path, crlf_hash, 'crlf')):
             expected_prefix = f'Spec goal (verbatim from the approved spec, sha256 {digest}):\n{self.GOAL}\n\n'
             for args in roles:
                 with self.subTest(fmt=label, args=args):
@@ -679,6 +689,11 @@ class SpecGoal(unittest.TestCase):
                     self.assertEqual((code, err), (0, ''), err)
                     self.assertEqual(out, expected_prefix + base_out)
                     self.assertNotIn('Second paragraph of background', out)
+        code, out, err = brief_full('builder', TICKET, '--spec', comment_before_path, '--spec-hash', comment_before_hash)
+        self.assertEqual((code, err), (0, ''), err)
+        self.assertTrue(out.startswith(
+            f'Spec goal (verbatim from the approved spec, sha256 {comment_before_hash}):\nDirect goal line.\n\n'
+        ))
         base_snap_code, base_snap_out = brief('builder', TICKET, '--snapshot', snap_path)
         self.assertEqual(base_snap_code, 0)
         want_snap = f'Spec goal (verbatim from the approved spec, sha256 {md_hash}):\n{self.GOAL}\n\n' + base_snap_out
@@ -695,8 +710,8 @@ class SpecGoal(unittest.TestCase):
             (0, want_same, ''),
         )
 
+    @catches('catches: brief.py silently re-quoting a spec edited after approval instead of refusing with empty stdout and a clear hash-mismatch reason.')
     def test_edited_spec_after_approval_refuses_with_a_clear_reason(self):
-        """catches: brief.py silently re-quoting a spec edited after approval instead of refusing with empty stdout and a clear hash-mismatch reason."""
         md_path, md_hash = self.write_spec('edited.md', self.SPEC_BODY, as_json=False)
         json_path, json_hash = self.write_spec('edited.json', self.SPEC_BODY, as_json=True)
         for path, digest, edited in (
@@ -718,12 +733,13 @@ class SpecGoal(unittest.TestCase):
                 self.assertIn('edited after approval', err)
                 self.assertEqual(path.read_text(encoding='utf-8'), content)
 
+    @catches('catches: a spec without a ## Goal paragraph producing a blank goal block, pulling a fake ## Goal out of a code fence or comment, or skipping hash verification when no goal exists.')
     def test_spec_with_no_goal_paragraph_says_so_rather_than_printing_an_empty_block(self):
-        """catches: a spec without a ## Goal paragraph producing a blank goal block, pulling a fake ## Goal out of a code fence or comment, or skipping hash verification when no goal exists."""
         cases = (
             ('no-heading', '## Problem Statement\n\nOnly a problem statement.\n\n## Solution\n\nA solution.\n'),
             ('empty-goal-before-next', '## Goal\n\n   \n\n## Problem Statement\n\nDetails.\n'),
             ('empty-goal-at-eof', '## Goal\n\n'),
+            ('goal-only-fence', '## Goal\n\n```text\nnot prose\n```\n'),
             ('fenced-goal', '## Problem Statement\n\n```markdown\n## Goal\n\nNot a real goal.\n```\n'),
             ('tilde-fenced-goal', '## Problem Statement\n\n~~~\n## Goal\n\nNot a real goal.\n~~~\n'),
             ('commented-goal', '<!--\n## Goal\n\nHidden goal.\n-->\n## Problem Statement\n\nDetails.\n'),
@@ -749,8 +765,8 @@ class SpecGoal(unittest.TestCase):
                 self.assertEqual((code, out), (1, ''))
                 self.assertIn('edited after approval', err)
 
+    @catches('catches: ambiguous duplicate ## Goal sections, truncated/corrupt spec files, missing/malformed --spec-hash, or non-builder/reviewer briefs slipping past fail-closed validation or mutating input files.')
     def test_duplicate_goal_sections_and_bad_spec_inputs_refuse_and_preserve_files_across_retry(self):
-        """catches: ambiguous duplicate ## Goal sections, truncated/corrupt spec files, missing/malformed --spec-hash, or non-builder/reviewer briefs slipping past fail-closed validation or mutating input files."""
         dup_body = '## Goal\n\nFirst goal.\n\n## Goal\n\nSecond goal.\n'
         dup_path, dup_hash = self.write_spec('dup.md', dup_body)
         code, out, err = brief_full('builder', TICKET, '--spec', dup_path, '--spec-hash', dup_hash)
@@ -781,6 +797,8 @@ class SpecGoal(unittest.TestCase):
         bad_utf8.write_bytes(b'\xff\xfe## Goal\n')
         no_body_json = Path(self.dir.name) / 'no-body.json'
         no_body_json.write_text(json.dumps({'title': 'missing body'}), encoding='utf-8')
+        dup_key_json = Path(self.dir.name) / 'dup-key.json'
+        dup_key_json.write_text('{"body": "## Goal\\n\\nOne\\n", "body": "## Goal\\n\\nTwo\\n"}', encoding='utf-8')
         missing = Path(self.dir.name) / 'missing.md'
         for bad_args in (
             ('builder', TICKET, '--spec', ok_path),
@@ -793,6 +811,7 @@ class SpecGoal(unittest.TestCase):
             ('builder', TICKET, '--spec', self.dir.name, '--spec-hash', ok_hash),
             ('builder', TICKET, '--spec', bad_utf8, '--spec-hash', ok_hash),
             ('builder', TICKET, '--spec', no_body_json, '--spec-hash', ok_hash),
+            ('builder', TICKET, '--spec', dup_key_json, '--spec-hash', ok_hash),
             ('diagnose', '--spec', ok_path, '--spec-hash', ok_hash),
             ('fleet', 4001, 'synthetic-owner/synthetic-repo', '--spec', ok_path, '--spec-hash', ok_hash),
             ('wake', 4001, 'synthetic-owner/synthetic-repo', '--spec', ok_path, '--spec-hash', ok_hash),
@@ -804,8 +823,8 @@ class SpecGoal(unittest.TestCase):
                 self.assertEqual((code, out), (2, ''))
                 self.assertTrue(err)
 
+    @catches('catches: missing or drifted review-ticket goal reference wording, or treating a no on serves-the-goal as a blocking verdict.')
     def test_review_goal_reference_adds_the_goal_check_as_non_blocking_finding(self):
-        """catches: missing or drifted review-ticket goal reference wording, or treating a no on serves-the-goal as a blocking verdict."""
         goal_doc = HERE.parents[1] / 'review-ticket' / 'references' / 'goal.md'
         self.assertTrue(goal_doc.is_file(), f'missing {goal_doc}')
         text = goal_doc.read_text(encoding='utf-8')

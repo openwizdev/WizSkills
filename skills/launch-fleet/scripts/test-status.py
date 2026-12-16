@@ -1991,6 +1991,331 @@ class Run(Tracker):
         self.assertEqual(code, 0)
         self.assertEqual(waits, [1.0])
 
+    def write_args(self, state, step, stamp, note_id='104', why=None, pr=None):
+        return type('Args', (), {'repo': REPO, 'ticket': 12, 'agent': 'builder', 'state': state, 'why': why,
+                                 'harness': 'Claude Code', 'model': 'Opus 5.5 Medium', 'skills': SKILLS,
+                                 'step': step, 'time': stamp, 'pr': pr, 'preview': None, 'note': note_id})()
+
+    def test_a_resume_recovers_from_an_intervening_stale_heartbeat_and_keeps_unrelated_holds(self):
+        status = self.load_status_module()
+        t0, t1 = ago(10), ago(1)
+
+        def run_race(resume_state, when_beat_lands='before-settling', login=BOT, setup=None, extra_before_settling=None):
+            self.setUp()
+            self.world['login'] = login
+            self.ticket(self.world)['comments'][3] = comment(104, login, note(state='working', time=ago(25)), minutes=25)
+            self.save()
+            asked = self.write('asking', 'asked which file to change', t0, '--note', '104')
+            self.assertEqual(asked.returncode, 0, asked.stderr)
+            self.assertEqual(self.ticket()['labels'], ['ready-for-agent', 'needs-info'])
+            if setup is not None:
+                setup()
+            env = {'PATH': str(self.dir / 'bin') + ':' + os.environ['PATH'],
+                   'FAKE_GH_WORLD': str(self.dir / 'world.json'),
+                   'FAKE_GH_LOG': str(self.dir / 'gh.log'), 'FAKE_GH_PAGE': self.page}
+            orig_send, orig_settling = status.send, status.settling
+            paused, delivered, resume_out = [None], [None], io.StringIO()
+            in_resume = [False]
+
+            def deliver_pending():
+                if paused[0] is not None and delivered[0] is None:
+                    method, path, payload = paused[0]
+                    delivered[0] = orig_send(method, path, payload)
+
+            @contextlib.contextmanager
+            def hooked_settling(repo, n):
+                if in_resume[0] and when_beat_lands == 'before-settling':
+                    deliver_pending()
+                    if extra_before_settling is not None:
+                        extra_before_settling()
+                with orig_settling(repo, n) as locked:
+                    yield locked
+
+            def hooked_send(method, path, payload=None):
+                if not in_resume[0] and method == 'PATCH' and paused[0] is None:
+                    paused[0] = (method, path, payload)
+                    in_resume[0] = True
+                    try:
+                        status.write(self.write_args(resume_state, 'got the answer', t1),
+                                     datetime.now(timezone.utc), out=resume_out)
+                    finally:
+                        in_resume[0] = False
+                    return delivered[0] if delivered[0] is not None else orig_send(method, path, payload)
+                result = orig_send(method, path, payload)
+                if in_resume[0] and when_beat_lands == 'before-readback' and method == 'PATCH':
+                    deliver_pending()
+                return result
+
+            beat_args = type('Args', (), {'repo': REPO, 'ticket': 12, 'agent': 'builder', 'note': '104',
+                                          'floor': t0, 'unverified': None})()
+            beat_err, beat_stopped, beat_result = io.StringIO(), False, None
+            saved = signal.getsignal(signal.SIGALRM)
+            try:
+                with mock.patch.dict(os.environ, env), mock.patch.object(status, 'send', hooked_send), \
+                        mock.patch.object(status, 'settling', hooked_settling), contextlib.redirect_stderr(beat_err):
+                    try:
+                        beat_result = status.heartbeat(beat_args, time.monotonic())
+                    except status.Stop:
+                        beat_stopped = True
+            finally:
+                signal.signal(signal.SIGALRM, saved)
+            return beat_stopped, beat_result, resume_out.getvalue(), beat_err.getvalue()
+
+        with self.subTest(case='before-settling-working'):
+            stopped, result, out, err = run_race('working', 'before-settling')
+            self.assertFalse(stopped, err)
+            self.assertEqual(result, t1, err)
+            self.assertEqual(self.ticket()['comments'][3]['body'], note(state='working', step='got the answer', time=t1))
+            self.assertEqual(self.ticket()['labels'], ['ready-for-agent'])
+            self.assertEqual([(e['event'], e['actor']['login']) for e in self.ticket()['events']],
+                             [('labeled', BOT), ('unlabeled', BOT)])
+            self.assertNotIn('needs-info left on', out)
+
+        with self.subTest(case='before-settling-done'):
+            stopped, _, out, err = run_race('done', 'before-settling')
+            self.assertTrue(stopped, err)
+            self.assertEqual(self.ticket()['comments'][3]['body'], note(state='done', step='got the answer', time=t1))
+            self.assertEqual(self.ticket()['labels'], ['ready-for-agent'])
+            self.assertNotIn('needs-info left on', out)
+
+        with self.subTest(case='before-readback-working'):
+            stopped, result, out, err = run_race('working', 'before-readback')
+            self.assertFalse(stopped, err)
+            self.assertEqual(result, t1, err)
+            self.assertEqual(self.ticket()['comments'][3]['body'], note(state='working', step='got the answer', time=t1))
+            self.assertEqual(self.ticket()['labels'], ['ready-for-agent'])
+            self.assertNotIn('needs-info left on', out)
+
+        with self.subTest(case='person-account-before-settling'):
+            stopped, result, out, err = run_race('working', 'before-settling', login='synthetic-owner')
+            self.assertFalse(stopped, err)
+            self.assertEqual(result, t1, err)
+            self.assertEqual(self.ticket()['comments'][3]['body'], note(state='working', step='got the answer', time=t1))
+            self.assertEqual(self.ticket()['labels'], ['ready-for-agent'])
+            self.assertNotIn('needs-info left on', out)
+
+        def drop_proof_and_relabel_by_person():
+            for path in (self.dir / 'state' / 'openwiz').rglob('*.json'):
+                path.unlink()
+            world = self.load()
+            world['issues'][0]['events'] = [{'event': 'labeled', 'label': {'name': 'needs-info'},
+                                             'actor': {'login': 'synthetic-owner'}, 'created_at': ago(0)}]
+            (self.dir / 'world.json').write_text(json.dumps(world))
+
+        with self.subTest(case='preserves-unrelated-maintainer-hold'):
+            stopped, _, out, err = run_race('working', 'before-settling', setup=drop_proof_and_relabel_by_person)
+            self.assertFalse(stopped, err)
+            self.assertEqual(self.ticket()['comments'][3]['body'], note(state='working', step='got the answer', time=t1))
+            self.assertEqual(self.ticket()['labels'], ['ready-for-agent', 'needs-info'])
+            self.assertIn('needs-info left on', out)
+
+        def add_rival_asking_note():
+            world = self.load()
+            world['issues'][0]['comments'].append(comment(105, BOT, note(agent='reviewer', state='asking',
+                                                                         step='reviewer question')))
+            (self.dir / 'world.json').write_text(json.dumps(world))
+
+        with self.subTest(case='preserves-other-live-asking-note'):
+            stopped, _, _, err = run_race('working', 'before-settling', setup=add_rival_asking_note)
+            self.assertFalse(stopped, err)
+            self.assertEqual(self.ticket()['comments'][3]['body'], note(state='working', step='got the answer', time=t1))
+            self.assertEqual(self.ticket()['labels'], ['ready-for-agent', 'needs-info'])
+
+        with self.subTest(case='preserves-genuine-new-asking-edit'):
+            t2 = ago(0)
+            new_ask = note(state='asking', step='asked a second question', time=t2)
+            def write_new_ask():
+                second = self.write('asking', 'asked a second question', t2, '--note', '104')
+                self.assertEqual(second.returncode, 0, second.stderr)
+            stopped, _, _, err = run_race('working', 'before-settling', extra_before_settling=write_new_ask)
+            self.assertFalse(stopped, err)
+            self.assertEqual(self.ticket()['comments'][3]['body'], new_ask)
+            self.assertEqual(self.ticket()['labels'], ['ready-for-agent', 'needs-info'])
+
+    def test_a_beat_stops_on_releases_and_preserves_newer_updates_during_history_and_restore(self):
+        status = self.load_status_module()
+        t0, t1, t2 = ago(25), ago(2), ago(1)
+        pr_url = f'https://github.com/{REPO}/pull/42'
+        resumed = note(state='working', step='got the answer', time=t1)
+        cases = (
+            ('done-during-history', 'asking', resumed, 'history', 'done', None, 'handed back', None, True),
+            ('stopped-during-history', 'asking', resumed, 'history', 'stopped', 'cancelled', 'cancelled by user',
+             None, True),
+            ('newer-working-during-history', 'asking', resumed, 'history', 'working', None, 'opened the pull request',
+             pr_url, False),
+            ('done-during-clean-beat-history', 'working', None, 'history', 'done', None, 'handed back', None, True),
+            ('done-before-restore-patch', 'asking', resumed, 'restore', 'done', None, 'handed back', None, True),
+            ('stopped-before-restore-patch', 'asking', resumed, 'restore', 'stopped', 'cancelled', 'cancelled by user',
+             None, True),
+            ('newer-working-before-restore-patch', 'asking', resumed, 'restore', 'working', None,
+             'opened the pull request', pr_url, False),
+        )
+        for name, start_state, raced, hook_at, later_state, why, step, pr, expect_stop in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                self.ticket(self.world)['comments'][3] = comment(104, BOT, note(state=start_state, time=t0), minutes=25)
+                if raced is not None:
+                    self.world['race_edit'] = [{'edit': 104, 'body': raced}]
+                self.save()
+                expected = note(state=f'{later_state} ({why})' if why else later_state, step=step, time=t2, pr=pr)
+                extra = (['--why', why] if why else []) + (['--pr', pr] if pr else [])
+                injected = [False]
+
+                def inject_later():
+                    if not injected[0]:
+                        injected[0] = True
+                        wrote = self.write(later_state, step, t2, '--note', '104', *extra)
+                        self.assertEqual(wrote.returncode, 0, wrote.stderr)
+
+                orig_replaced, orig_send = status.replaced, status.send
+                patches = [0]
+
+                def hooked_replaced(*args, **kwargs):
+                    if hook_at == 'history':
+                        inject_later()
+                    return orig_replaced(*args, **kwargs)
+
+                def hooked_send(method, path, payload=None):
+                    if method == 'PATCH':
+                        patches[0] += 1
+                        if hook_at == 'restore' and patches[0] == 2:
+                            inject_later()
+                    return orig_send(method, path, payload)
+
+                with mock.patch.object(status, 'replaced', hooked_replaced), \
+                        mock.patch.object(status, 'send', hooked_send):
+                    if expect_stop:
+                        with self.assertRaises(status.Stop):
+                            self.beat_once(status, floor=t0, save=False)
+                    else:
+                        floor, err = self.beat_once(status, floor=t0, save=False)
+                        self.assertEqual(floor, t2, err)
+                self.assertTrue(injected[0])
+                self.assertEqual(self.ticket()['comments'][3]['body'], expected)
+                self.assertEqual(self.ticket()['labels'], ['ready-for-agent'])
+
+    def test_a_slow_initial_heartbeat_never_extends_the_lease_deadline(self):
+        status = self.load_status_module()
+
+        with self.subTest(case='slow-initial-history-then-failed-patches'):
+            self.setUp()
+            self.save()
+            now, alarm, stopping, initial_history = 0, None, [], False
+            transport = subprocess.run
+            worker = mock.Mock(pid=9012)
+            process = mock.Mock(wraps=subprocess, Popen=mock.Mock(return_value=worker),
+                                TimeoutExpired=subprocess.TimeoutExpired)
+
+            def wait(timeout):
+                nonlocal now
+                now += timeout
+                raise subprocess.TimeoutExpired('synthetic command', timeout)
+
+            def run(command, **kwargs):
+                nonlocal now, initial_history
+                if command[:2] == ['gh', 'api']:
+                    if not initial_history and 'userContentEdits' in (kwargs.get('input') or ''):
+                        initial_history = True
+                        now += 90
+                        return transport(command, **kwargs)
+                    if now >= 900:
+                        if 'PATCH' in command:
+                            body_out = 'HTTP/2 502\n\n' if kwargs.get('text') else b'HTTP/2 502\n\n'
+                            err_out = 'gh: Bad Gateway (HTTP 502)\n' if kwargs.get('text') else b''
+                            return subprocess.CompletedProcess(command, 1, body_out, err_out)
+                        if alarm is not None and now + 110 >= alarm:
+                            now = alarm
+                            signal.raise_signal(signal.SIGALRM)
+                        now += 110
+                return transport(command, **kwargs)
+
+            def timer(which, seconds):
+                nonlocal alarm
+                self.assertEqual(which, signal.ITIMER_REAL)
+                alarm = now + seconds if seconds else None
+
+            worker.wait.side_effect = wait
+            env = {'PATH': str(self.dir / 'bin') + ':' + os.environ['PATH'],
+                   'FAKE_GH_WORLD': str(self.dir / 'world.json'), 'FAKE_GH_LOG': str(self.dir / 'gh.log')}
+            saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM)}
+            err = io.StringIO()
+            try:
+                with mock.patch.dict(os.environ, env), mock.patch.object(status.time, 'monotonic', lambda: now), \
+                        mock.patch.object(subprocess, 'run', run), mock.patch.object(signal, 'setitimer', timer), \
+                        mock.patch.object(status, 'subprocess', process), \
+                        mock.patch.object(status, 'stop_group', lambda proc: stopping.append((proc.pid, now))), \
+                        contextlib.redirect_stderr(err):
+                    code = status.main(['run', '--repo', REPO, '--ticket', '12', '--agent', 'builder', '--note', '104',
+                                        '--every', '900', '--', 'synthetic-command'])
+            finally:
+                for sig, handler in saved.items():
+                    signal.signal(sig, handler)
+            self.assertEqual(code, 3, err.getvalue())
+            [(pid, stopped)] = stopping
+            self.assertEqual(pid, worker.pid)
+            self.assertLess(stopped + status.GRACE, 1800)
+            self.assertIsNone(alarm)
+
+        with self.subTest(case='slow-initial-beat-past-margin-stops-before-waiting'):
+            now, waits, stopping = [0.0], [], []
+            worker = mock.Mock(pid=9013)
+
+            def slow_beat(_args, _ok_at):
+                now[0] += 1690.0
+                return '2030-01-02T03:00:00Z'
+
+            def record_wait(timeout):
+                waits.append(timeout)
+                return 0
+
+            worker.wait.side_effect = record_wait
+            process = mock.Mock(wraps=subprocess, Popen=mock.Mock(return_value=worker),
+                                TimeoutExpired=subprocess.TimeoutExpired)
+            saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+            err = io.StringIO()
+            try:
+                with mock.patch.object(status.time, 'monotonic', side_effect=lambda: now[0]), \
+                        mock.patch.object(status, 'heartbeat', side_effect=slow_beat), \
+                        mock.patch.object(status, 'subprocess', process), \
+                        mock.patch.object(status, 'stop_group', lambda proc: stopping.append((proc.pid, now[0]))), \
+                        contextlib.redirect_stderr(err):
+                    code = status.main(['run', '--repo', REPO, '--ticket', '12', '--agent', 'builder', '--note', '104',
+                                        '--every', '900', '--', 'synthetic-command'])
+            finally:
+                for sig, handler in saved.items():
+                    signal.signal(sig, handler)
+            self.assertEqual(code, 3, err.getvalue())
+            self.assertEqual(waits, [])
+            self.assertEqual(stopping, [(worker.pid, 1690.0)])
+
+        with self.subTest(case='slow-initial-beat-clamps-first-wait-to-conservative-deadline'):
+            now, waits = [100.0], []
+            worker = mock.Mock(pid=9014)
+
+            def slow_beat(_args, _ok_at):
+                now[0] += 800.0
+                return '2030-01-02T03:00:00Z'
+
+            def record_wait(timeout):
+                waits.append(timeout)
+                return 0
+
+            worker.wait.side_effect = record_wait
+            process = mock.Mock(wraps=subprocess, Popen=mock.Mock(return_value=worker),
+                                TimeoutExpired=subprocess.TimeoutExpired)
+            saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+            try:
+                with mock.patch.object(status.time, 'monotonic', side_effect=lambda: now[0]), \
+                        mock.patch.object(status, 'heartbeat', side_effect=slow_beat), \
+                        mock.patch.object(status, 'subprocess', process):
+                    code = status.main(['run', '--repo', REPO, '--ticket', '12', '--agent', 'builder', '--note', '104',
+                                        '--every', '900', '--', 'synthetic-command'])
+            finally:
+                for sig, handler in saved.items():
+                    signal.signal(sig, handler)
+            self.assertEqual(code, 0)
+            self.assertEqual(waits, [880.0])
+
 
 class WakeRepair(Tracker):
 

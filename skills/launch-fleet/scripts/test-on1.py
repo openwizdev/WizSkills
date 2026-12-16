@@ -440,11 +440,15 @@ class On1Proof(unittest.TestCase):
         )
         allowlist = 'tools/egress-audit/allowed.json'
 
-        def retarget_grant(record, snap, sources, target_path):
+        def retarget_grant(record, snap, sources, target_path, evidence_url=None):
             bundle = grant_of(sources)
             bundle['grant']['paths'][0]['path'] = target_path
             bundle['sources']['purposes'][0]['path'] = target_path
             bundle['sources']['ownership'][0]['path'] = target_path
+            if evidence_url is not None:
+                ev = dict(evidence_class='fixture', source=evidence_url, value='synthetic protected grant comment')
+                bundle['sources']['evidence'] = [ev]
+                bundle['grant']['evidence'] = [dict(evidence_class='fixture', source=evidence_url, digest=digest(ev['value']))]
             bundle['grant']['material'] = on1.grants.material(bundle['sources'])
             bundle['grant']['rule']['revision'] = bundle['grant']['material']['rule_digest']
             bundle['snapshot']['material'] = copy.deepcopy(bundle['grant']['material'])
@@ -457,7 +461,7 @@ class On1Proof(unittest.TestCase):
             )
 
         def good_comment(path):
-            return test_grants.reaction_comment(
+            return test_grants.bound_reaction_comment(
                 f'IC_on1_{path}', f'**F4 supporting edit granted:** `{path}`.', nodes=[test_grants.rx()],
             )
 
@@ -560,9 +564,39 @@ class On1Proof(unittest.TestCase):
         def allowlist_owner_authored(record, snap, sources):
             retarget_grant(record, snap, sources, allowlist)
             sources['fleet_md'] = test_grants.PROTECTED_FLEET
-            grant_of(sources)['grant_comment'] = test_grants.reaction_comment(
+            grant_of(sources)['grant_comment'] = test_grants.bound_reaction_comment(
                 'IC_on1_owner', f'**F4 supporting edit granted:** `{allowlist}`.',
                 author_type='User', login='owner-one', nodes=[test_grants.rx()],
+            )
+
+        none_indented_fleet = test_grants.PROTECTED_FLEET.replace(
+            '- `tools/egress-audit/allowed.json`', 'none\n\n  - `tools/egress-audit/allowed.json`')
+
+        def none_indented_policy_in_sources(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources['fleet_md'] = none_indented_fleet
+
+        def allowlist_unbound_comment(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources['fleet_md'] = test_grants.PROTECTED_FLEET
+            grant_of(sources)['grant_comment'] = test_grants.reaction_comment(
+                'IC_on1_unbound', f'**F4 supporting edit granted:** `{allowlist}`.', nodes=[test_grants.rx()],
+            )
+
+        def allowlist_wrong_ticket_comment(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources['fleet_md'] = test_grants.PROTECTED_FLEET
+            grant_of(sources)['grant_comment'] = test_grants.bound_reaction_comment(
+                'IC_on1_wrong_t', f'**F4 supporting edit granted:** `{allowlist}`.', ticket=9999,
+                nodes=[test_grants.rx()],
+            )
+
+        def allowlist_unlinked_pr_comment(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources['fleet_md'] = test_grants.PROTECTED_FLEET
+            grant_of(sources)['grant_comment'] = test_grants.bound_reaction_comment(
+                'IC_on1_bad_pr', f'**F4 supporting edit granted:** `{allowlist}`.', pr=77,
+                linked_tickets=[{'repository': 'synthetic/ops', 'number': 9999}], nodes=[test_grants.rx()],
             )
 
         for name, mutator in (
@@ -571,12 +605,16 @@ class On1Proof(unittest.TestCase):
             ('malformed-fleet-policy', malformed_policy),
             ('incomplete-fleet-policy-sources', incomplete_policy_in_sources),
             ('incomplete-fleet-policy-bundle', incomplete_policy_in_bundle),
+            ('none-indented-fleet-policy-sources', none_indented_policy_in_sources),
             ('allowlist-absent-comment', allowlist_no_comment),
+            ('allowlist-unbound-comment', allowlist_unbound_comment),
+            ('allowlist-wrong-ticket-comment', allowlist_wrong_ticket_comment),
+            ('allowlist-unlinked-pr-comment', allowlist_unlinked_pr_comment),
             ('allowlist-excluded-comment', allowlist_excluded_comment),
             ('allowlist-edited-after', allowlist_edited_after),
             ('allowlist-owner-authored', allowlist_owner_authored),
         ):
-            with self.subTest(name):
+            with self.subTest(name, catches=f'{name} bypasses ON1 protected grant guard'):
                 out = run(mutator)
                 self.assertFalse(out['evidence_current'], name)
                 self.assertEqual((out['result']['state'], out['result']['reason']), ('refused', 'stale_binding'))
@@ -606,6 +644,109 @@ class On1Proof(unittest.TestCase):
         record['verification']['before_digest'] = digest(sources)
         second = on1.check_on1(record, snap, sources, never)
         self.assertTrue(second['evidence_current'], second['detail'])
+
+    def test_check_on1_live_fetches_policy_and_bound_comment_via_graphql(self):
+        allowlist = 'tools/egress-audit/allowed.json'
+        issue_url = 'https://github.com/synthetic/ops/issues/9001#issuecomment-9050'
+        pr_url = 'https://github.com/synthetic/ops/pull/77#issuecomment-9055'
+        body = f'**F4 supporting edit granted:** `{allowlist}`.'
+
+        def make_live(evidence_url):
+            record, snap, sources = fixture()
+            sources.pop('fleet_md', None)
+            bundle = grant_of(sources)
+            bundle['grant']['paths'][0]['path'] = allowlist
+            bundle['sources']['purposes'][0]['path'] = allowlist
+            bundle['sources']['ownership'][0]['path'] = allowlist
+            if evidence_url is not None:
+                ev = dict(evidence_class='fixture', source=evidence_url, value='synthetic protected grant comment')
+                bundle['sources']['evidence'] = [ev]
+                bundle['grant']['evidence'] = [dict(evidence_class='fixture', source=evidence_url, digest=digest(ev['value']))]
+            bundle['grant']['material'] = on1.grants.material(bundle['sources'])
+            bundle['grant']['rule']['revision'] = bundle['grant']['material']['rule_digest']
+            bundle['snapshot']['material'] = copy.deepcopy(bundle['grant']['material'])
+            bundle['snapshot']['rule'] = copy.deepcopy(bundle['grant']['rule'])
+            bundle['changes'][0].update(path=allowlist, resolved_path=allowlist)
+            bundle['assessment'].update(
+                material=copy.deepcopy(bundle['grant']['material']),
+                diff_digest=digest(bundle['changes']),
+                paths=copy.deepcopy(bundle['grant']['paths']),
+            )
+            record['verification']['before_digest'] = digest(sources)
+            return record, snap, sources
+
+        state = {
+            'fleet_md': test_grants.PROTECTED_FLEET,
+            'fail': False,
+            'pr_closing': [{'number': 9001, 'repository': {'nameWithOwner': 'synthetic/ops'}}],
+            'issue_nodes': [{
+                'id': 'IC_on1_live_9050', 'databaseId': 9050, 'url': issue_url,
+                'createdAt': '2026-12-15T10:00:00Z', 'lastEditedAt': None,
+                'author': {'__typename': 'Bot', 'login': 'fleet-app'}, 'body': body,
+                'reactions': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [test_grants.rx()]},
+            }],
+            'pr_nodes': [{
+                'id': 'IC_on1_live_9055', 'databaseId': 9055, 'url': pr_url,
+                'createdAt': '2026-12-15T10:00:00Z', 'lastEditedAt': None,
+                'author': {'__typename': 'Bot', 'login': 'fleet-app'}, 'body': body,
+                'reactions': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [test_grants.rx()]},
+            }],
+        }
+
+        def fake_graphql(query, variables):
+            if state['fail']:
+                raise ValueError('simulated graphql read outage')
+            if 'object(expression:' in query:
+                return {'repository': {'object': {'text': state['fleet_md']}}}
+            if 'issue(number:' in query:
+                return {'repository': {'issue': {'number': variables['number'], 'comments': {
+                    'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': copy.deepcopy(state['issue_nodes'])}}}}
+            if 'pullRequest(number:' in query:
+                return {'repository': {'pullRequest': {
+                    'number': variables['number'],
+                    'body': 'Part of #9001' if state['pr_closing'][0]['number'] == 9001 else 'Part of #8888',
+                    'closingIssuesReferences': {'nodes': copy.deepcopy(state['pr_closing'])},
+                    'comments': {'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                                 'nodes': copy.deepcopy(state['pr_nodes'])},
+                }}}
+            raise ValueError('unexpected query')
+
+        record, snap, sources = make_live(issue_url)
+        before = copy.deepcopy((record, snap, sources))
+        state['fail'] = True
+        failed = on1.check_on1_live(record, snap, sources, never, graphql=fake_graphql)
+        self.assertFalse(failed['evidence_current'])
+        self.assertEqual((failed['result']['state'], failed['result']['reason']), ('refused', 'incomplete_read'))
+        self.assertEqual((record, snap, sources), before)
+        state['fail'] = False
+        passed = on1.check_on1_live(record, snap, sources, never, graphql=fake_graphql)
+        self.assertTrue(passed['evidence_current'], passed['detail'])
+        self.assertEqual((passed['result']['state'], passed['result']['reason']), ('disabled', 'unfenced_effect'))
+        self.assertEqual((record, snap, sources), before)
+
+        passed_pr = on1.check_on1_live(*make_live(pr_url), never, graphql=fake_graphql)
+        self.assertTrue(passed_pr['evidence_current'], passed_pr['detail'])
+
+        # Missing comment reference, missing comment on ticket, wrong ticket, and unlinked PR refuse
+        for label, url, mut in (
+            ('missing-comment-ref', None, None),
+            ('missing-comment-id', 'https://github.com/synthetic/ops/issues/9001#issuecomment-9999', None),
+            ('wrong-ticket-ref', 'https://github.com/synthetic/ops/issues/8888#issuecomment-9050', None),
+            ('unlinked-pr', pr_url, lambda: state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}])),
+            ('none-indented-policy', issue_url, lambda: state.__setitem__(
+                'fleet_md', test_grants.PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`', 'none\n\n  - `tools/egress-audit/allowed.json`'))),
+        ):
+            saved = copy.deepcopy(state)
+            try:
+                if mut:
+                    mut()
+                with self.subTest(case=label, catches=f'{label} passes check_on1_live instead of failing closed'):
+                    out = on1.check_on1_live(*make_live(url), never, graphql=fake_graphql)
+                    self.assertFalse(out['evidence_current'], label)
+                    self.assertEqual(out['result']['state'], 'refused')
+            finally:
+                state.clear()
+                state.update(saved)
 
 
 if __name__ == '__main__':

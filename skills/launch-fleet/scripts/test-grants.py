@@ -403,7 +403,8 @@ PROTECTED_FLEET = (
 
 
 def reaction_comment(cid, body, *, author_type='Bot', login='fleet-app', created='2026-12-15T10:00:00Z',
-                     edited=None, include_edited=True, nodes=(), has_next=False):
+                     edited=None, include_edited=True, nodes=(), has_next=False,
+                     repository=None, subject=None, database_id=None, url=None, linked_tickets=None):
     row = {
         'id': cid,
         'createdAt': created,
@@ -414,7 +415,31 @@ def reaction_comment(cid, body, *, author_type='Bot', login='fleet-app', created
     }
     if include_edited:
         row['lastEditedAt'] = edited
+    if repository is not None:
+        row['repository'] = repository
+    if subject is not None:
+        row['subject'] = copy.deepcopy(subject)
+    if database_id is not None:
+        row['databaseId'] = database_id
+    if url is not None:
+        row['url'] = url
+    if linked_tickets is not None:
+        row['linked_tickets'] = copy.deepcopy(linked_tickets)
     return row
+
+
+def bound_reaction_comment(cid, body, *, repository='synthetic/ops', ticket=9001, pr=None,
+                           database_id=9050, linked_tickets=None, **kwargs):
+    if pr is not None:
+        subject = {'kind': 'pull_request', 'number': pr}
+        url = f'https://github.com/{repository}/pull/{pr}#issuecomment-{database_id}'
+        if linked_tickets is None:
+            linked_tickets = [{'repository': repository, 'number': ticket}]
+    else:
+        subject = {'kind': 'issue', 'number': ticket}
+        url = f'https://github.com/{repository}/issues/{ticket}#issuecomment-{database_id}'
+    return reaction_comment(cid, body, repository=repository, subject=subject, database_id=database_id,
+                            url=url, linked_tickets=linked_tickets, **kwargs)
 
 
 def rx(login='owner-one', content='THUMBS_UP', created='2026-12-15T10:01:00Z', user_type='User'):
@@ -511,13 +536,13 @@ class ProtectedGrantProof(unittest.TestCase):
                            paths=copy.deepcopy(args[0]['paths']))
             return args
 
-        good_comment = reaction_comment('IC_good', f'**F4 supporting edit granted:** `{path}`.', nodes=[rx()])
+        good_comment = bound_reaction_comment('IC_good', f'**F4 supporting edit granted:** `{path}`.', nodes=[rx()])
         self.assertEqual(
             g.check_grant(*protected_fixture(), fleet_md=PROTECTED_FLEET, grant_comment=good_comment),
             dict(purpose_current=True, diff_current=True, next='end', effects=[]),
         )
-        edited_before = reaction_comment('IC_before', f'**F4 supporting edit granted:** `{path}`.',
-                                         edited='2026-12-15T10:00:30Z', nodes=[rx()])
+        edited_before = bound_reaction_comment('IC_before', f'**F4 supporting edit granted:** `{path}`.',
+                                               edited='2026-12-15T10:00:30Z', nodes=[rx()])
         self.assertTrue(
             g.check_grant(*protected_fixture(), fleet_md=PROTECTED_FLEET, grant_comment=edited_before)['diff_current']
         )
@@ -527,29 +552,29 @@ class ProtectedGrantProof(unittest.TestCase):
         )
         bad_comments = [
             ('missing_comment', None),
-            ('no_reaction', reaction_comment('IC_no', f'**F4 supporting edit granted:** `{path}`.')),
-            ('other_login', reaction_comment('IC_other', f'**F4 supporting edit granted:** `{path}`.',
-                                             nodes=[rx(login='stranger-two')])),
-            ('edited_after', reaction_comment('IC_after', f'**F4 supporting edit granted:** `{path}`.',
-                                              edited='2026-12-15T10:02:00Z', nodes=[rx()])),
-            ('edited_same_second', reaction_comment('IC_same', f'**F4 supporting edit granted:** `{path}`.',
-                                                    edited='2026-12-15T10:01:00Z', nodes=[rx()])),
-            ('reposted_predated', reaction_comment('IC_repost', f'**F4 supporting edit granted:** `{path}`.',
-                                                   created='2026-12-15T10:05:00Z', nodes=[rx()])),
-            ('outsider_author', reaction_comment('IC_out', f'**F4 supporting edit granted:** `{path}`.',
-                                                 author_type='User', login='stranger-two', nodes=[rx()])),
-            ('truncated_page', reaction_comment('IC_trunc', f'**F4 supporting edit granted:** `{path}`.',
-                                                nodes=[rx()], has_next=True)),
-            ('owner_authored_f4_with_rx', reaction_comment('IC_owner_f4', f'**F4 supporting edit granted:** `{path}`.',
-                                                           author_type='User', login='owner-one', nodes=[rx()])),
-            ('reacted_standalone_bot', reaction_comment(
+            ('no_reaction', bound_reaction_comment('IC_no', f'**F4 supporting edit granted:** `{path}`.')),
+            ('other_login', bound_reaction_comment('IC_other', f'**F4 supporting edit granted:** `{path}`.',
+                                                   nodes=[rx(login='stranger-two')])),
+            ('edited_after', bound_reaction_comment('IC_after', f'**F4 supporting edit granted:** `{path}`.',
+                                                    edited='2026-12-15T10:02:00Z', nodes=[rx()])),
+            ('edited_same_second', bound_reaction_comment('IC_same', f'**F4 supporting edit granted:** `{path}`.',
+                                                          edited='2026-12-15T10:01:00Z', nodes=[rx()])),
+            ('reposted_predated', bound_reaction_comment('IC_repost', f'**F4 supporting edit granted:** `{path}`.',
+                                                         created='2026-12-15T10:05:00Z', nodes=[rx()])),
+            ('outsider_author', bound_reaction_comment('IC_out', f'**F4 supporting edit granted:** `{path}`.',
+                                                       author_type='User', login='stranger-two', nodes=[rx()])),
+            ('truncated_page', bound_reaction_comment('IC_trunc', f'**F4 supporting edit granted:** `{path}`.',
+                                                      nodes=[rx()], has_next=True)),
+            ('owner_authored_f4_with_rx', bound_reaction_comment('IC_owner_f4', f'**F4 supporting edit granted:** `{path}`.',
+                                                                 author_type='User', login='owner-one', nodes=[rx()])),
+            ('reacted_standalone_bot', bound_reaction_comment(
                 'IC_standalone_rx',
                 f'**Approved on its own by Owner, 2026-12-15:** widening.\n\nOwned paths: plus `{path}`',
                 nodes=[rx()])),
-            ('reacted_folder_grant', reaction_comment('IC_folder_rx', '**F4 supporting edit granted:** `tools/egress-audit/`.',
-                                                      nodes=[rx()])),
-            ('wrong_path_f4_grant', reaction_comment('IC_other_path', '**F4 supporting edit granted:** `notes/other.md`.',
-                                                     nodes=[rx()])),
+            ('reacted_folder_grant', bound_reaction_comment('IC_folder_rx', '**F4 supporting edit granted:** `tools/egress-audit/`.',
+                                                            nodes=[rx()])),
+            ('wrong_path_f4_grant', bound_reaction_comment('IC_other_path', '**F4 supporting edit granted:** `notes/other.md`.',
+                                                           nodes=[rx()])),
         ]
         for label, bad in bad_comments:
             with self.subTest(case=label):
@@ -590,12 +615,12 @@ class ProtectedGrantProof(unittest.TestCase):
         self.assertFalse(on1.grant_valid(unprot, consumer, record, current))
         self.assertTrue(on1.grant_valid(unprot, consumer, record, current, PROTECTED_FLEET))
         with_valid_rx = dict(copy.deepcopy(prot), fleet_md=PROTECTED_FLEET,
-                             grant_comment=reaction_comment('IC_on1_ok', f'**F4 supporting edit granted:** `{path}`.',
-                                                            nodes=[rx()]))
+                             grant_comment=bound_reaction_comment('IC_on1_ok', f'**F4 supporting edit granted:** `{path}`.',
+                                                                  nodes=[rx()]))
         self.assertTrue(on1.grant_valid(with_valid_rx, consumer, record, current))
         with_owner_f4 = dict(copy.deepcopy(prot), fleet_md=PROTECTED_FLEET,
-                             grant_comment=reaction_comment('IC_on1_owner', f'**F4 supporting edit granted:** `{path}`.',
-                                                            author_type='User', login='owner-one', nodes=[rx()]))
+                             grant_comment=bound_reaction_comment('IC_on1_owner', f'**F4 supporting edit granted:** `{path}`.',
+                                                                  author_type='User', login='owner-one', nodes=[rx()]))
         self.assertFalse(on1.grant_valid(with_owner_f4, consumer, record, current))
 
     def test_malformed_protected_paths_or_missing_owner_fails_closed(self):
@@ -606,6 +631,8 @@ class ProtectedGrantProof(unittest.TestCase):
             "| --- | --- |\n"
             "| Record authors | `fleet-app[bot]`, `owner-one` |\n"
         )
+        none_with_indented = PROTECTED_FLEET.replace(
+            '- `tools/egress-audit/allowed.json`', 'none\n\n  - `tools/egress-audit/allowed.json`')
         for label, bad_fleet in (
             ('missing_section', missing_section),
             ('empty', PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`\n', '')),
@@ -616,8 +643,15 @@ class ProtectedGrantProof(unittest.TestCase):
                                                              '- `tools/egress-audit/allowed.json`\n- none\n')),
             ('duplicate_none', missing_section + '\n## Protected paths\n\n- none\n- none\n'),
             ('qualified_none', missing_section + '\n## Protected paths\n\n- none (except tools/egress-audit/allowed.json)\n'),
+            ('none_with_indented_bullet', none_with_indented),
+            ('bare_none_then_indented_bullet', missing_section + '\n## Protected paths\n\nnone\n\n  - `tools/egress-audit/allowed.json`\n'),
+            ('none_with_prose', PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`', 'none')),
+            ('indented_bullet_alone', PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`', '  - `tools/egress-audit/allowed.json`')),
+            ('valid_plus_indented_bullet', PROTECTED_FLEET.replace(
+                '- `tools/egress-audit/allowed.json`', '- `tools/other.json`\n  - `tools/egress-audit/allowed.json`')),
+            ('star_bullet_mixed_with_none', missing_section + '\n## Protected paths\n\nnone\n* `tools/egress-audit/allowed.json`\n'),
         ):
-            with self.subTest(case=label), self.assertRaises(ValueError):
+            with self.subTest(case=label, catches=f'{label} malformed protected policy accepted'), self.assertRaises(ValueError):
                 g.protected_paths(bad_fleet)
         for label, explicit_none in (
             ('bare_none', missing_section + '\n## Protected paths\n\nnone\n'),
@@ -638,6 +672,8 @@ class ProtectedGrantProof(unittest.TestCase):
         no_rx_comment = reaction_comment('IC_no_rx', '**F4 supporting edit granted:** `tools/egress-audit/allowed.json`.')
         with self.assertRaises(ValueError):
             g.check_comment_grants([no_rx_comment], 'example/project', missing_section, ['tools/egress-audit/allowed.json'])
+        with self.assertRaises(ValueError):
+            g.check_comment_grants([no_rx_comment], 'example/project', none_with_indented, ['tools/egress-audit/allowed.json'])
         explicit_none_fleet = missing_section + '\n## Protected paths\n\nnone\n'
         self.assertEqual(
             g.check_comment_grants([no_rx_comment], 'example/project', explicit_none_fleet, ['tools/egress-audit/allowed.json']),
@@ -645,6 +681,10 @@ class ProtectedGrantProof(unittest.TestCase):
         )
         self.assertEqual(
             g.check_grant(*fixture(), fleet_md=missing_section),
+            dict(purpose_current=False, diff_current=False, next='end', effects=[]),
+        )
+        self.assertEqual(
+            g.check_grant(*fixture(), fleet_md=none_with_indented),
             dict(purpose_current=False, diff_current=False, next='end', effects=[]),
         )
         self.assertEqual(
@@ -688,17 +728,25 @@ class ProtectedGrantProof(unittest.TestCase):
             ('mid-sentence-marker', f'Do not treat as F4 supporting edit granted: `{path}`.'),
             ('other-repo-declaration', f'**F4 supporting edit granted:** `{path}` in `example/other`.'),
             ('multi-repo-ambiguous', f'**F4 supporting edits granted:** `notes/ok.md` in `example/project`, `{path}` in `example/other`.'),
+            ('header-paren-exclusion', f'**F4 supporting edit granted (excluding `{path}`):** `{path}`.'),
+            ('header-paren-revoked', f'**F4 supporting edit granted (revoked):** `{path}`.'),
+            ('header-paren-note', f'**F4 supporting edit granted (notes only):** `{path}`.'),
+            ('header-unbalanced-bold', f'**F4 supporting edit granted: `{path}`.'),
+            ('header-code-indented', f'    **F4 supporting edit granted:** `{path}`.'),
+            ('header-dangling-and', f'**F4 supporting edits granted:** and\n- `{path}`'),
+            ('bullet-code-indented', f'**F4 supporting edits granted:**\n    - `{path}`'),
         ]
         for label, body in refused_bodies:
             comment = reaction_comment(f'IC_r1_{label}', body, nodes=[rx()])
-            with self.subTest(reader='comment', case=label):
+            bound_comment = bound_reaction_comment(f'IC_r1_{label}', body, nodes=[rx()])
+            with self.subTest(reader='comment', case=label, catches=f'{label} bypasses canonical protected F4 guard'):
                 self.assertEqual(
                     g.check_comment_grants([comment], 'example/project', PROTECTED_FLEET, [path]),
                     {'ok': False, 'admitted': [], 'refused': [path]},
                 )
-            with self.subTest(reader='grant', case=label):
+            with self.subTest(reader='grant', case=label, catches=f'{label} bypasses canonical protected F4 guard'):
                 self.assertEqual(
-                    g.check_grant(*protected_fixture(), fleet_md=PROTECTED_FLEET, grant_comment=comment),
+                    g.check_grant(*protected_fixture(), fleet_md=PROTECTED_FLEET, grant_comment=bound_comment),
                     dict(purpose_current=False, diff_current=False, next='end', effects=[]),
                 )
 
@@ -709,6 +757,10 @@ class ProtectedGrantProof(unittest.TestCase):
              f'**F4 supporting edits granted:**\n- `notes/ok.md`\n- `{path}`'),
             ('positive-repo-with-why', f'**F4 supporting edit granted:** `{path}` in `example/project`.\n\nWhy: synthetic allowlist update.',
              f'**F4 supporting edit granted:** `{path}` in `synthetic/ops`.\n\nWhy: synthetic allowlist update.'),
+            ('positive-bold-before-colon', f'**F4 supporting edit granted**: `{path}`.',
+             f'**F4 supporting edit granted**: `{path}`.'),
+            ('positive-plain-marker', f'F4 supporting edit granted: `{path}`.',
+             f'F4 supporting edit granted: `{path}`.'),
         ]
         for label, comment_body, grant_body in admitted_bodies:
             with self.subTest(reader='comment-ok', case=label):
@@ -718,11 +770,137 @@ class ProtectedGrantProof(unittest.TestCase):
                     {'ok': True, 'admitted': [path], 'refused': []},
                 )
             with self.subTest(reader='grant-ok', case=label):
-                comment = reaction_comment(f'IC_ok_g_{label}', grant_body, nodes=[rx()])
+                comment = bound_reaction_comment(f'IC_ok_g_{label}', grant_body, nodes=[rx()])
                 self.assertEqual(
                     g.check_grant(*protected_fixture(), fleet_md=PROTECTED_FLEET, grant_comment=comment),
                     dict(purpose_current=True, diff_current=True, next='end', effects=[]),
                 )
+
+    def test_protected_grant_requires_bound_comment_and_live_graphql_evidence(self):
+        path = 'tools/egress-audit/allowed.json'
+
+        def protected_fixture(evidence_url=None):
+            args = fixture()
+            args[0]['paths'][0]['path'] = path
+            args[4]['purposes'][0]['path'] = path
+            args[4]['ownership'][0]['path'] = path
+            if evidence_url is not None:
+                ev = dict(evidence_class='fixture', source=evidence_url, value='synthetic protected grant comment')
+                args[4]['evidence'] = [ev]
+                args[0]['evidence'] = [dict(evidence_class='fixture', source=evidence_url, digest=digest(ev['value']))]
+            args[0]['material'] = g.material(args[4])
+            args[0]['rule']['revision'] = args[0]['material']['rule_digest']
+            args[3]['material'] = copy.deepcopy(args[0]['material'])
+            args[3]['rule'] = copy.deepcopy(args[0]['rule'])
+            args[6][0].update(path=path, resolved_path=path)
+            args[5].update(material=copy.deepcopy(args[0]['material']), diff_digest=digest(args[6]),
+                           paths=copy.deepcopy(args[0]['paths']))
+            return args
+
+        body = f'**F4 supporting edit granted:** `{path}`.'
+        refused_bindings = [
+            ('unbound_missing_container', reaction_comment('IC_unbound', body, nodes=[rx()]), None),
+            ('wrong_repository', bound_reaction_comment('IC_repo', body, repository='other/repo', nodes=[rx()]), None),
+            ('wrong_ticket', bound_reaction_comment('IC_ticket', body, ticket=9999, nodes=[rx()]), None),
+            ('pr_missing_linked_tickets', reaction_comment(
+                'IC_pr_no_link', body, repository='synthetic/ops', subject={'kind': 'pull_request', 'number': 77},
+                database_id=9050, url='https://github.com/synthetic/ops/pull/77#issuecomment-9050', nodes=[rx()]), None),
+            ('pr_linked_other_ticket', bound_reaction_comment(
+                'IC_pr_other', body, pr=77, linked_tickets=[{'repository': 'synthetic/ops', 'number': 9999}],
+                nodes=[rx()]), None),
+            ('url_mismatches_subject', reaction_comment(
+                'IC_url_bad', body, repository='synthetic/ops', subject={'kind': 'issue', 'number': 9001},
+                database_id=9050, url='https://github.com/synthetic/ops/issues/9999#issuecomment-9050', nodes=[rx()]), None),
+            ('url_mismatches_database_id', reaction_comment(
+                'IC_dbid_bad', body, repository='synthetic/ops', subject={'kind': 'issue', 'number': 9001},
+                database_id=9050, url='https://github.com/synthetic/ops/issues/9001#issuecomment-9051', nodes=[rx()]), None),
+            ('evidence_ref_mismatch', bound_reaction_comment('IC_ev_bad', body, database_id=9050, nodes=[rx()]),
+             'https://github.com/synthetic/ops/issues/9001#issuecomment-9051'),
+        ]
+        for label, bad_comment, ev_url in refused_bindings:
+            with self.subTest(case=label, catches=f'{label} admits protected grant without verified container binding'):
+                self.assertEqual(
+                    g.check_grant(*protected_fixture(ev_url), fleet_md=PROTECTED_FLEET, grant_comment=bad_comment),
+                    dict(purpose_current=False, diff_current=False, next='end', effects=[]),
+                )
+
+        pr_comment = bound_reaction_comment('IC_pr_ok', body, pr=77, database_id=9055, nodes=[rx()])
+        self.assertEqual(
+            g.check_grant(*protected_fixture('https://github.com/synthetic/ops/pull/77#issuecomment-9055'),
+                          fleet_md=PROTECTED_FLEET, grant_comment=pr_comment),
+            dict(purpose_current=True, diff_current=True, next='end', effects=[]),
+        )
+
+        # Live GraphQL reader boundary (policy + exact comment + paginated reactions + safe retry)
+        issue_url = 'https://github.com/synthetic/ops/issues/9001#issuecomment-9050'
+        pr_url = 'https://github.com/synthetic/ops/pull/77#issuecomment-9055'
+        state = {'fleet_md': PROTECTED_FLEET, 'fail_rx': False, 'issue_nodes': [
+            {
+                'id': 'IC_live_9050', 'databaseId': 9050, 'url': issue_url,
+                'createdAt': '2026-12-15T10:00:00Z', 'lastEditedAt': None,
+                'author': {'__typename': 'Bot', 'login': 'fleet-app'}, 'body': body,
+                'reactions': {'pageInfo': {'hasNextPage': True, 'endCursor': 'rx-1'},
+                              'nodes': [rx(login='stranger-two')]},
+            }
+        ], 'pr_closing': [{'number': 9001, 'repository': {'nameWithOwner': 'synthetic/ops'}}], 'pr_nodes': [
+            {
+                'id': 'IC_live_9055', 'databaseId': 9055, 'url': pr_url,
+                'createdAt': '2026-12-15T10:00:00Z', 'lastEditedAt': None,
+                'author': {'__typename': 'Bot', 'login': 'fleet-app'}, 'body': body,
+                'reactions': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [rx()]},
+            }
+        ]}
+
+        def fake_graphql(query, variables):
+            if 'object(expression:' in query:
+                return {'repository': {'object': {'text': state['fleet_md']}}}
+            if 'issue(number:' in query:
+                if variables.get('number') != 9001:
+                    return {'repository': {'issue': None}}
+                return {'repository': {'issue': {'number': 9001, 'comments': {
+                    'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': copy.deepcopy(state['issue_nodes'])}}}}
+            if 'pullRequest(number:' in query:
+                return {'repository': {'pullRequest': {
+                    'number': 77, 'body': 'Closes #9001' if state['pr_closing'][0]['number'] == 9001 else 'Closes #8888',
+                    'closingIssuesReferences': {'nodes': copy.deepcopy(state['pr_closing'])},
+                    'comments': {'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                                 'nodes': copy.deepcopy(state['pr_nodes'])},
+                }}}
+            if 'node(id:' in query:
+                if state['fail_rx']:
+                    raise ValueError('simulated reaction page read failure')
+                return {'node': {'reactions': {'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                                               'nodes': [rx()]}}}
+            raise ValueError('unexpected query')
+
+        args = protected_fixture(issue_url)
+        before = copy.deepcopy(args)
+        state['fail_rx'] = True
+        self.assertEqual(
+            g.check_grant_live(*args, graphql=fake_graphql),
+            dict(purpose_current=False, diff_current=False, next='end', effects=[]),
+        )
+        self.assertEqual(args, before)
+        state['fail_rx'] = False
+        self.assertEqual(
+            g.check_grant_live(*args, graphql=fake_graphql),
+            dict(purpose_current=True, diff_current=True, next='end', effects=[]),
+        )
+        self.assertEqual(
+            g.check_grant_live(*protected_fixture(pr_url), graphql=fake_graphql),
+            dict(purpose_current=True, diff_current=True, next='end', effects=[]),
+        )
+        # Missing comment on intended ticket or unlinked PR refuses
+        self.assertEqual(
+            g.check_grant_live(*protected_fixture('https://github.com/synthetic/ops/issues/9001#issuecomment-9999'),
+                               graphql=fake_graphql),
+            dict(purpose_current=False, diff_current=False, next='end', effects=[]),
+        )
+        state['pr_closing'] = [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]
+        self.assertEqual(
+            g.check_grant_live(*protected_fixture(pr_url), graphql=fake_graphql),
+            dict(purpose_current=False, diff_current=False, next='end', effects=[]),
+        )
 
     def test_check_grant_requires_policy_instead_of_single_default_path(self):
         self.assertEqual(

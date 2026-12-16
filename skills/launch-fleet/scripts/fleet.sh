@@ -1907,8 +1907,26 @@ def glob_re: explode as $c | ($c | length) as $n
           | .out += (if ($x | test("[.+?^${}()|\\[\\]\\\\]")) then "\\" + $x else $x end) | .i += 1 end)
   | .out + "$";
 def segment($p): . as $f | $f | test($p | glob_re);
+def segments_overlap($p; $q):
+  if $p == $q then true
+  elif ($p | test("[*?\\[]") | not) and ($q | test("[*?\\[]") | not) then false
+  elif ($p | test("[*?\\[]") | not) then ($p | segment($q))
+  elif ($q | test("[*?\\[]") | not) then ($q | segment($p))
+  elif ($p | contains("[")) or ($q | contains("[")) then true
+  else ($p | explode) as $a | ($q | explode) as $b
+    | ($a | length) as $m | ($b | length) as $n
+    | reduce range(1; $n + 1) as $j ([true]; . + [$b[$j - 1] == 42 and .[$j - 1]])
+    | reduce range(1; $m + 1) as $i (.;
+        . as $prev | $a[$i - 1] as $pc
+        | reduce range(1; $n + 1) as $j ([$pc == 42 and $prev[0]];
+            $b[$j - 1] as $qc
+            | . + [if $pc == 42 or $qc == 42 then $prev[$j] or .[$j - 1]
+                   else $prev[$j - 1] and ($pc == 63 or $qc == 63 or $pc == $qc) end]))
+    | .[$n] end;
 def overlaps($a; $b): ($a | rtrimstr("/") | split("/")) as $x | ($b | rtrimstr("/") | split("/")) as $y
-  | all(range([($x | length), ($y | length)] | min); $x[.] as $p | $y[.] as $q | ($p | segment($q)) or ($q | segment($p)));
+  | ([($x | length), ($y | length)] | min) as $n
+  | ([range($n) | select($x[.] == "**" or $y[.] == "**")] | first // $n) as $stop
+  | all(range($stop); segments_overlap($x[.]; $y[.]));
 # Two tickets'"'"' owned paths clash: one claims no path ([]) never clashes; an
 # unreadable side (null) always does; otherwise an overlap in one repository
 # where not both bullets say `(shared`.

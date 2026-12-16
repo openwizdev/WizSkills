@@ -29,7 +29,7 @@ QUERY = '''query($owner: String!, $name: String!, $number: Int!, $removed: Strin
       pageInfo { hasNextPage endCursor } nodes { ... on RemovedFromMergeQueueEvent { createdAt reason actor { login } } } }
     commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $checks) {
       pageInfo { hasNextPage endCursor }
-      nodes { __typename ... on CheckRun { name status conclusion startedAt completedAt checkSuite { status conclusion } } ... on StatusContext { context state createdAt } } } } } } } } } }'''
+      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { status conclusion } } ... on StatusContext { context state createdAt } } } } } } } } } }'''
 PAGES = 50
 SHA = re.compile(r'[0-9a-f]{40}')
 TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
@@ -165,8 +165,12 @@ def run(n):
     need(isinstance(n, dict), why)
     if n.get('__typename') == 'CheckRun':
         base_keys = {'__typename', 'name', 'status', 'conclusion', 'startedAt'}
-        need(base_keys <= set(n) <= (base_keys | {'completedAt', 'checkSuite'}), why)
+        need(base_keys <= set(n) <= (base_keys | {'databaseId', 'completedAt', 'checkSuite'}), why)
         need(isinstance(n['name'], str) and n['name'] and n['status'] in RUN_STATUS, why)
+        run_id = None
+        if 'databaseId' in n:
+            run_id = n['databaseId']
+            need(type(run_id) is int and run_id > 0, why)
         if 'completedAt' in n and n['completedAt'] is not None:
             need(isinstance(n['completedAt'], str)
                  and (checks.is_zero_time(n['completedAt']) or checks.iso_stamp(n['completedAt']) is not None),
@@ -184,13 +188,13 @@ def run(n):
                  and isinstance(n.get('checkSuite'), dict), why)
         need(n['startedAt'] is None and not done or isinstance(n['startedAt'], str) and TIME.fullmatch(n['startedAt']),
              why)
-        return n['name'], ('done' if done else 'running'), (n['conclusion'] if done else None), n['startedAt']
+        return n['name'], ('done' if done else 'running'), (n['conclusion'] if done else None), n['startedAt'], run_id
     exact(n, ['__typename', 'context', 'state', 'createdAt'], why)
     need(n['__typename'] == 'StatusContext' and isinstance(n['context'], str) and n['context']
          and n['state'] in CONTEXT_STATES, why)
     time_of(n['createdAt'], why)
     busy = n['state'] in ('PENDING', 'EXPECTED')
-    return n['context'], ('running' if busy else 'done'), (None if busy else n['state']), n['createdAt']
+    return n['context'], ('running' if busy else 'done'), (None if busy else n['state']), n['createdAt'], None
 
 
 def facts(repo, number):
@@ -242,29 +246,41 @@ def fleet_records(repo, number, head):
     return receipts, drops
 
 
+def run_after(later, earlier):
+    if later[3] != earlier[3]:
+        return later[3] > earlier[3]
+    return later[4] is not None and earlier[4] is not None and later[4] > earlier[4]
+
+
 def cause(head, removal, enqueued, runs, checks):
     at, reason = removal['createdAt'], removal['reason']
-    busy = sorted({name for name, state, _, _ in runs if state == 'running'})
+    busy = sorted({name for name, state, _, _, _ in runs if state == 'running'})
     if busy:
         return f"wait {head}: still running: {', '.join(busy)}"
     latest, red = {}, []
     for check in checks:
-        mine = sorted((r for r in runs if r[0] == check), key=lambda r: r[3])
+        mine = [r for r in runs if r[0] == check]
         if not mine:
             red.append(f'{check} (no run)')
             continue
-        last = [r for r in mine if r[3] == mine[-1][3]]
-        need(len({r[2] for r in last}) == 1, f'{check} has two runs started at {mine[-1][3]} that disagree')
-        latest[check] = mine[-1]
-        if mine[-1][2] != 'SUCCESS':
-            red.append(f'{check} ({mine[-1][2]})')
+        max_time = max(r[3] for r in mine)
+        at_max = [r for r in mine if r[3] == max_time]
+        if len(at_max) > 1 and all(r[4] is not None for r in at_max):
+            top_id = max(r[4] for r in at_max)
+            last = [r for r in at_max if r[4] == top_id]
+        else:
+            last = at_max
+        need(len({r[2] for r in last}) == 1, f'{check} has two runs started at {max_time} that disagree')
+        latest[check] = last[0]
+        if last[0][2] != 'SUCCESS':
+            red.append(f'{check} ({last[0][2]})')
     if red:
         return f"wait {head}: not green on it: {', '.join(red)}"
     if all(latest[c][3] > at for c in checks):
         return f'requeue {head}: every required check ran again after the removal and is green'
     group = [r for r in runs if enqueued is not None and enqueued <= r[3] <= at]
     failed = [r for r in group if r[2] not in NOT_FAILED]
-    duplicates = failed and all(r[2] == 'CANCELLED' and any(o[0] == r[0] and o[3] > r[3] and o[2] == 'SUCCESS'
+    duplicates = failed and all(r[2] == 'CANCELLED' and any(o[0] == r[0] and run_after(o, r) and o[2] == 'SUCCESS'
                                                             for o in runs) for r in failed)
     if duplicates:
         return f'requeue {head}: every required check is green on it, and its failed runs in the merge group were cancelled duplicates'

@@ -961,6 +961,149 @@ class AuditRouteTests(unittest.TestCase):
                 self.assertIn('utf8-bytes-div-4-ceil', proc.stdout)
                 self.assertIn('context-apply-records', proc.stdout)
 
+    @catches('catches: /wiz audit rejecting schema-valid spaced window labels or long lane IDs, or accepting invalid lane/window syntax')
+    def test_audit_validates_usage_lane_and_window_label_rules(self):
+        catalogue = json.dumps({
+            'schema': 'openwiz.cli.v1',
+            'kind': 'catalogue',
+            'commands': [{'name': 'audit', 'argv': ['audit']}],
+        })
+        long_lane_74 = 'local-driver-one:claude.code.profile.segment.alpha.beta.gamma:demo-lane-01'
+        long_lane_120 = (
+            'local-driver-one:seg.one.two.three.four.five.six.seven.eight.nine.ten.eleven.twelve.abc:'
+            'demo-lane-profile-00000000000001'
+        )
+        long_lane_121 = (
+            'local-driver-one:seg.one.two.three.four.five.six.seven.eight.nine.ten.eleven.twelve.abcx:'
+            'demo-lane-profile-00000000000001'
+        )
+        win_32 = '5 hour rolling usage window 0001'
+        win_33 = '5 hour rolling usage window 00001'
+
+        def with_usage(lane_val=None, win_val=None):
+            doc = copy.deepcopy(AUDIT_COMPLETE_FIXTURE)
+            if lane_val is not None:
+                doc['sections']['usage']['lanes'][0]['lane'] = lane_val
+            if win_val is not None:
+                doc['sections']['usage']['lanes'][0]['windows'][0]['label'] = win_val
+            return json.dumps(doc)
+
+        with tempfile.TemporaryDirectory(prefix='wiz-audit-labels-') as tmp:
+            root = Path(tmp)
+            for name, payload, expected in (
+                ('window-with-space', with_usage(win_val='5 hour'), '5 hour: latest 12%, max 71%'),
+                ('window-32-chars', with_usage(win_val=win_32), f'{win_32}: latest 12%, max 71%'),
+                ('lane-74-chars', with_usage(lane_val=long_lane_74), f'  {long_lane_74}: 6 readings'),
+                ('lane-120-chars', with_usage(lane_val=long_lane_120), f'  {long_lane_120}: 6 readings'),
+            ):
+                with self.subTest(valid=name):
+                    d = root / name
+                    d.mkdir()
+                    make_fake_audit_openwiz(d, '', audit_code=0, audit_stdout=payload, agent_help=catalogue)
+                    proc = self.run_audit_route(path_prefix=d)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stderr, '')
+                    self.assertIn(expected, proc.stdout)
+
+            for name, payload in (
+                ('lane-121-chars', with_usage(lane_val=long_lane_121)),
+                ('lane-no-colons', with_usage(lane_val='local_claude_demo')),
+                ('lane-upper-driver', with_usage(lane_val='Local:claude:demo')),
+                ('lane-33-char-suffix', with_usage(lane_val='local:claude:' + 'a' * 33)),
+                ('window-33-chars', with_usage(win_val=win_33)),
+                ('window-with-colon', with_usage(win_val='5h:extra')),
+            ):
+                with self.subTest(invalid=name):
+                    d = root / name
+                    d.mkdir()
+                    make_fake_audit_openwiz(d, '', audit_code=0, audit_stdout=payload, agent_help=catalogue)
+                    proc = self.run_audit_route(path_prefix=d)
+                    self.assertNotEqual(proc.returncode, 0, f'{name} unexpectedly succeeded')
+                    self.assertEqual(proc.stdout, '', f'{name} leaked stdout')
+                    self.assertTrue(proc.stderr.strip(), f'{name} wrote no stderr diagnostic')
+
+    @catches('catches: /wiz audit printing account-shaped, secret-shaped, or non-string usage lane/window fields')
+    def test_audit_rejects_private_and_nonstring_usage_fields(self):
+        catalogue = json.dumps({
+            'schema': 'openwiz.cli.v1',
+            'kind': 'catalogue',
+            'commands': [{'name': 'audit', 'argv': ['audit']}],
+        })
+        account_id = 'acct' + '_demo123'
+        secret_tag = 'sk-' + 'a1b2c3d4e5f6g7h8'
+        token_40 = 'a' * 40
+
+        def with_usage(lane_val=None, win_val=None):
+            doc = copy.deepcopy(AUDIT_COMPLETE_FIXTURE)
+            if lane_val is not None:
+                doc['sections']['usage']['lanes'][0]['lane'] = lane_val
+            if win_val is not None:
+                doc['sections']['usage']['lanes'][0]['windows'][0]['label'] = win_val
+            return json.dumps(doc)
+
+        bad_cases = (
+            ('window-account-shaped', with_usage(win_val=account_id), account_id),
+            ('window-secret-shaped', with_usage(win_val=secret_tag), secret_tag),
+            ('window-nonstring', with_usage(win_val=5), None),
+            ('lane-account-shaped', with_usage(lane_val='local:claude:' + account_id), account_id),
+            ('lane-40-char-token', with_usage(lane_val='local:' + token_40 + ':demo'), token_40),
+            ('lane-nonstring', with_usage(lane_val=123), None),
+        )
+        with tempfile.TemporaryDirectory(prefix='wiz-audit-privacy-') as tmp:
+            root = Path(tmp)
+            for name, payload, forbidden in bad_cases:
+                with self.subTest(case=name):
+                    d = root / name
+                    d.mkdir()
+                    make_fake_audit_openwiz(d, '', audit_code=0, audit_stdout=payload, agent_help=catalogue)
+                    proc = self.run_audit_route(path_prefix=d)
+                    self.assertNotEqual(proc.returncode, 0, f'{name} unexpectedly succeeded')
+                    self.assertEqual(proc.stdout, '', f'{name} leaked stdout')
+                    self.assertTrue(proc.stderr.strip(), f'{name} wrote no stderr diagnostic')
+                    if forbidden is not None:
+                        self.assertNotIn(forbidden, proc.stderr, f'{name} echoed rejected value on stderr')
+
+    @catches('catches: /wiz audit corrupting exact decimal spend or usage percentages via binary float parsing')
+    def test_audit_preserves_exact_decimal_values_without_float_loss(self):
+        catalogue = json.dumps({
+            'schema': 'openwiz.cli.v1',
+            'kind': 'catalogue',
+            'commands': [{'name': 'audit', 'argv': ['audit']}],
+        })
+        base = json.dumps(AUDIT_COMPLETE_FIXTURE)
+        valid_cases = (
+            ('spend-1e30', base.replace('1234.5', '1e30', 1),
+             'Spend: 1000000000000000000000000000000 credits', '1000000000000000019884624838656'),
+            ('spend-beyond-53bit', base.replace('1234.5', '9007199254740993.25', 1),
+             'Spend: 9007199254740993.25 credits', '9007199254740992'),
+            ('spend-beyond-28digit', base.replace('1234.5', '123456789012345678901234567890.125', 1),
+             'Spend: 123456789012345678901234567890.125 credits', '1234567890123456789012345679'),
+            ('usage-percent-no-round-up', base.replace('"max_used_percent": 71', '"max_used_percent": 99.99999999999999999', 1),
+             '5h: latest 12%, max 99.99999999999999999%', 'max 100%'),
+        )
+        with tempfile.TemporaryDirectory(prefix='wiz-audit-decimal-') as tmp:
+            root = Path(tmp)
+            for name, payload, expected, forbidden in valid_cases:
+                with self.subTest(case=name):
+                    d = root / name
+                    d.mkdir()
+                    make_fake_audit_openwiz(d, '', audit_code=0, audit_stdout=payload, agent_help=catalogue)
+                    proc = self.run_audit_route(path_prefix=d)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stderr, '')
+                    self.assertIn(expected, proc.stdout)
+                    self.assertNotIn(forbidden, proc.stdout)
+
+            with self.subTest(case='underflow-number-rejected'):
+                d = root / 'underflow'
+                d.mkdir()
+                make_fake_audit_openwiz(d, '', audit_code=0, audit_stdout=base.replace('1234.5', '1e-400', 1),
+                                        agent_help=catalogue)
+                proc = self.run_audit_route(path_prefix=d)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout, '')
+                self.assertTrue(proc.stderr.strip())
+
 
 if __name__ == '__main__':
     unittest.main()

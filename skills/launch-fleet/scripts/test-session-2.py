@@ -761,10 +761,12 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         self.ended(self.session(**self.guard()), 0)
         self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
 
-    def install_strict_local_driver(self):
+    def install_strict_local_driver(self, effort=False):
         shipped = json.loads((HERE / 'fixtures/driver-harnesses.json').read_text(encoding='utf-8'))['harnesses']
         self.assertIn('agy', shipped)
         self.assertNotIn('antigravity', shipped)
+        target = HERE / ('fixtures/roster/effort/driver.py' if effort else 'fixtures/driver.py')
+        extra = ', FAKE_EFFORT_MODE="takes"' if effort else ''
         driver = self.home / 'adapters/local/driver'
         driver.write_text(
             '#!%s -I\n'
@@ -778,10 +780,10 @@ class SessionRoutingAndIsolation(unittest.TestCase):
             '        print(json.dumps({"error": "unknown harness " + str(req.get("harness")), '
             '"next": "choose a shipped local harness"}))\n'
             '        sys.exit(1)\n'
-            'env = dict(os.environ, FAKE_DRIVER_HOST="local")\n'
+            'env = dict(os.environ, FAKE_DRIVER_HOST="local"%s)\n'
             'p = subprocess.run([sys.executable, "-I", %r, *sys.argv[1:]], input=raw, text=True, env=env)\n'
             'sys.exit(p.returncode)\n'
-            % (sys.executable, str(HERE / 'fixtures/driver-harnesses.json'), str(HERE / 'fixtures/driver.py'))
+            % (sys.executable, str(HERE / 'fixtures/driver-harnesses.json'), extra, str(target))
         )
         driver.chmod(0o755)
 
@@ -883,6 +885,53 @@ class SessionRoutingAndIsolation(unittest.TestCase):
         shutil.rmtree(self.home / '.local/state', ignore_errors=True)
         self.built(harness='Claude Code', model='Opus 5.5')
         _, sent = self.reviewed()
+        self.assertEqual([(s['harness'], s['model']) for s in sent], [('antigravity', 'gemini-4-neon')])
+
+    def test_local_roster_gemini_reviewer_starts_agy_for_primary_and_fallback_while_boat_keeps_antigravity(self):
+        (self.home / 'bin/codex').unlink()
+        (self.home / 'bin/agy').write_text('#!/bin/sh\nexit 0\n')
+        (self.home / 'bin/agy').chmod(0o755)
+        self.neon_reviewer_roster(
+            reviewer_entry="| antigravity | harness | local | reviewer | synthetic-owner's App |\n",
+        )
+        self.install_strict_local_driver(effort=True)
+        self.built(harness='Claude Code', model='Opus 5.5')
+        asked, sent = self.reviewed()
+        self.assertEqual(asked, [['12', 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer']])
+        self.assertEqual([(s['harness'], s['model'], s.get('effort')) for s in sent],
+                         [('agy', 'gemini-4-neon', 'high')])
+        self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+
+        fallback_models = (MODELS % ('Codex', 'codex')).rstrip('\n') + (
+            '\n| Reviewer fall-back 1 | Antigravity | Neon | High | '
+            '`--provider antigravity --model gemini-4-neon --reasoning-level high` |\n\n'
+        )
+        self.roster(
+            fallback_models,
+            entries=(ROSTER.split("| Claude Code |")[0]
+                     + "| Claude Code | harness | boat | builder | synthetic-owner's App |\n"
+                     + "| Codex | harness | boat | reviewer | synthetic-owner's App |\n"
+                     + "| antigravity | harness | local | reviewer | synthetic-owner's App |\n"),
+        )
+        self.install_strict_local_driver(effort=True)
+        self.change(lambda w: w.update(comments={}, prs={}, tickets={}, branches={}))
+        self.log.unlink(missing_ok=True)
+        shutil.rmtree(self.home / '.local/state', ignore_errors=True)
+        self.built(harness='Claude Code', model='Opus 5.5')
+        self.comment(12, 'launch-fleet: review refused %s: codex usage limit' % HEAD)
+        asked, sent = self.reviewed_any()
+        self.assertEqual(asked, [['12', 'antigravity', 'gemini-4-neon', 'review-ticket', '--row',
+                                  'Reviewer fall-back 1']])
+        self.assertEqual([(s['harness'], s['model'], s.get('effort')) for s in sent],
+                         [('agy', 'gemini-4-neon', 'high')])
+
+        self.neon_reviewer_roster()
+        self.change(lambda w: w.update(comments={}, prs={}, tickets={}, branches={}))
+        self.log.unlink(missing_ok=True)
+        shutil.rmtree(self.home / '.local/state', ignore_errors=True)
+        self.built(harness='Claude Code', model='Opus 5.5')
+        asked, sent = self.reviewed()
+        self.assertEqual(asked, [['12', 'antigravity', 'gemini-4-neon', 'review-ticket', '--row', 'Reviewer']])
         self.assertEqual([(s['harness'], s['model']) for s in sent], [('antigravity', 'gemini-4-neon')])
 
     def test_same_family_and_unselected_reviewers_stay_refused_when_neon_is_selected(self):

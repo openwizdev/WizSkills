@@ -62,10 +62,10 @@ def parse_owned(ticket, default_repo):
         return out
     body = ticket.get('body')
     if body is None:
-        return []
+        raise ValueError('ticket requires body or owned_paths')
     if not isinstance(body, str):
         raise ValueError('ticket body must be a string')
-    if APPROVE.section(body, 'Owned paths') is None:
+    if APPROVE.human(ticket) and APPROVE.section(body, 'Owned paths') is None:
         return []
     return APPROVE.owned(ticket, default_repo)
 
@@ -118,9 +118,44 @@ def normalize_tickets(tickets, default_repo):
         state = str(row.get('state', 'OPEN')).upper()
         if state not in ('OPEN', 'CLOSED'):
             raise ValueError(f'invalid state {state!r} for ticket #{num}')
-        rows.append({'number': num, 'blockers': sorted(blockers), 'state': state, 'owned': parse_owned(row, default_repo)})
+        rows.append({
+            'number': num,
+            'blockers': sorted(blockers),
+            'state': state,
+            'owned': parse_owned(row, default_repo) if state == 'OPEN' else [],
+        })
     rows.sort(key=lambda item: item['number'])
     return rows
+
+
+def is_glob(path):
+    return any(ch in path for ch in '*?[')
+
+
+def is_folder(path):
+    return path.endswith('/')
+
+
+def is_prefix(parent, child):
+    p = parent.rstrip('/').split('/')
+    c = child.rstrip('/').split('/')
+    return len(p) < len(c) and c[:len(p)] == p
+
+
+def is_concrete_file(path, other):
+    return not is_glob(path) and not is_folder(path) and not is_prefix(path, other)
+
+
+def collision_target(path_a, path_b):
+    if path_a == path_b:
+        return path_a
+    a_file = is_concrete_file(path_a, path_b)
+    b_file = is_concrete_file(path_b, path_a)
+    if a_file and not b_file:
+        return path_a
+    if b_file and not a_file:
+        return path_b
+    return max((path_a, path_b), key=lambda p: (len(p.rstrip('/').split('/')), not is_folder(p), len(p), p))
 
 
 def analyze(tickets, *, default_repo='', floor=DEFAULT_FLOOR):
@@ -133,10 +168,7 @@ def analyze(tickets, *, default_repo='', floor=DEFAULT_FLOOR):
     startable = sum(1 for r in open_rows if not any(b not in closed for b in r['blockers']))
     total = len(open_rows)
     share_exact = Fraction(startable, total)
-    collisions, seen_col, touching, col_counts = [], set(), {}, {}
-    for row in open_rows:
-        for repo, path, _ in row['owned']:
-            touching.setdefault((repo, path), set()).add(row['number'])
+    collisions, seen_col, col_pairs, col_tickets = [], set(), {}, {}
     for i, left in enumerate(open_rows):
         for right in open_rows[i + 1:]:
             for repo_a, path_a, shared_a in left['owned']:
@@ -149,15 +181,15 @@ def analyze(tickets, *, default_repo='', floor=DEFAULT_FLOOR):
                     seen_col.add(key)
                     collisions.append({'tickets': [left['number'], right['number']], 'repo': repo_a,
                                        'paths': [path_a, path_b], 'shared': [shared_a, shared_b]})
-                    hot_key = (repo_a, path_a if len(path_a) <= len(path_b) else path_b)
-                    col_counts[hot_key] = col_counts.get(hot_key, 0) + 1
-                    touching.setdefault(hot_key, set()).update((left['number'], right['number']))
+                    hot_key = (repo_a, collision_target(path_a, path_b))
+                    col_pairs.setdefault(hot_key, set()).add((left['number'], right['number']))
+                    col_tickets.setdefault(hot_key, set()).update((left['number'], right['number']))
     collisions.sort(key=lambda c: (c['tickets'], c['repo'], c['paths']))
-    candidates = [(-col_counts.get(k, 0), -len(nums), k[0], k[1], sorted(nums))
-                  for k, nums in touching.items() if col_counts.get(k, 0) > 0 or len(nums) >= 2]
+    candidates = [(-len(pairs), is_glob(k[1]) or is_folder(k[1]), -len(col_tickets[k]), k[0], k[1],
+                   sorted(col_tickets[k])) for k, pairs in col_pairs.items()]
     hottest_file, seam_proposal = None, None
     if candidates:
-        neg_cols, _, repo, path, nums = min(candidates)
+        neg_cols, _, _, repo, path, nums = min(candidates)
         count = -neg_cols
         hottest_file = {'repo': repo, 'path': path, 'tickets': nums, 'collisions': count}
         refs = ', '.join(f'#{n}' for n in nums)
@@ -178,8 +210,8 @@ def format_card_lines(report, override=None):
 
 
 def gate(tickets, *, fleet_path=None, override=None, default_repo=''):
-    if override is not None and not single_line(override):
-        raise ValueError('width override must be a single non-empty line')
+    if override is not None and (not single_line(override) or '```' in override or 'openwiz.decisions.' in override):
+        raise ValueError('width override must be a single non-empty line without code fences or record markers')
     report = analyze(tickets, default_repo=default_repo, floor=read_buildable_floor(fleet_path))
     if report['below_floor'] and override is None:
         detail = (f"plan below buildable floor: {report['startable']}/{report['total']} "

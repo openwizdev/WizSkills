@@ -43,16 +43,37 @@ def load_width():
     return module
 
 
+def load_approve():
+    spec = importlib.util.spec_from_file_location('to_tickets_approve', SCRIPTS / 'approve.py')
+    if spec is None or spec.loader is None:
+        raise FileNotFoundError(f'missing {SCRIPTS / "approve.py"}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def make_revision(spec_num, tickets):
+    approve = load_approve()
     ordered = sorted(tickets, key=lambda row: row['number'])
     lines = ['plan-graph revision v2', f'spec #{spec_num} body sha256 ' + '1' * 64]
     for row in ordered:
         blockers = ' '.join(f'#{n}' for n in sorted(row['blockers'])) or 'none'
+        digest = approve.unticked_sha256(row['body']) if 'body' in row else '2' * 64
         lines.append(
             f'ticket #{row["number"]} blocked-by {blockers} '
-            f'body sha256 {"2" * 64} title {row["title"]}'
+            f'body sha256 {digest} title {row["title"]}'
         )
     return '\n'.join(lines) + '\n'
+
+
+def split_card(stdout):
+    lines = stdout.splitlines()
+    if not lines or lines[0] != '```json':
+        raise AssertionError(f'expected opening ```json fence, got {lines[:2]!r}')
+    close = lines.index('```', 1)
+    record = json.loads('\n'.join(lines[1:close]))
+    prose = [line for line in lines[close + 1:] if line.strip()]
+    return record, prose
 
 
 def ticket_body(bullets):
@@ -209,6 +230,44 @@ class PlanWidthAnalysis(unittest.TestCase):
         self.assertEqual((res['startable'], res['total'], res['share']), (3, 5, 0.6))
         self.assertFalse(res['below_floor'])
 
+    @catches('catches: pooling folder or glob overlaps into a directory instead of attributing to concrete files')
+    def test_folder_and_glob_collisions_attribute_to_concrete_file(self):
+        w = load_width()
+        folder_mix = [
+            {'number': 501, 'title': 'Folder', 'blockers': [], 'body': ticket_body(['`src/`'])},
+            {'number': 502, 'title': 'A1', 'blockers': [], 'body': ticket_body(['`src/a.py`'])},
+            {'number': 503, 'title': 'B', 'blockers': [], 'body': ticket_body(['`src/b.py`'])},
+            {'number': 504, 'title': 'C', 'blockers': [], 'body': ticket_body(['`src/c.py`'])},
+            {'number': 505, 'title': 'A2', 'blockers': [], 'body': ticket_body(['`src/a.py`'])},
+        ]
+        res = w.analyze(folder_mix)
+        self.assertEqual(res['hottest_file']['path'], 'src/a.py')
+        self.assertEqual(res['hottest_file']['collisions'], 3)
+        self.assertEqual(res['hottest_file']['tickets'], [501, 502, 505])
+        self.assertEqual(res['seam_proposal']['file'], 'src/a.py')
+        self.assertEqual(res['seam_proposal']['collisions_removed'], 3)
+
+        glob_mix = [
+            {'number': 511, 'title': 'Glob', 'blockers': [], 'body': ticket_body(['`src/*.py`'])},
+            {'number': 512, 'title': 'A1', 'blockers': [], 'body': ticket_body(['`src/a.py`'])},
+            {'number': 513, 'title': 'B', 'blockers': [], 'body': ticket_body(['`src/b.py`'])},
+            {'number': 514, 'title': 'A2', 'blockers': [], 'body': ticket_body(['`src/a.py`'])},
+        ]
+        res_glob = w.analyze(glob_mix)
+        self.assertEqual(res_glob['hottest_file']['path'], 'src/a.py')
+        self.assertEqual(res_glob['hottest_file']['collisions'], 3)
+        self.assertEqual(res_glob['hottest_file']['tickets'], [511, 512, 514])
+
+        unresolved = [
+            {'number': 521, 'title': 'Folder', 'blockers': [], 'body': ticket_body(['`src/`'])},
+            {'number': 522, 'title': 'Glob', 'blockers': [], 'body': ticket_body(['`src/*.py`'])},
+            {'number': 523, 'title': 'File', 'blockers': [], 'body': ticket_body(['`src/x.py`'])},
+        ]
+        res_unres = w.analyze(unresolved)
+        self.assertEqual(res_unres['hottest_file']['path'], 'src/x.py')
+        self.assertEqual(res_unres['hottest_file']['collisions'], 2)
+        self.assertEqual(res_unres['hottest_file']['tickets'], [521, 522, 523])
+
 
 class RequestWidthGate(unittest.TestCase):
     @catches('catches: permitting approval below floor without override or omitting override reason from the card')
@@ -219,7 +278,7 @@ class RequestWidthGate(unittest.TestCase):
             {'number': 913, 'title': 'Third', 'blockers': [912], 'body': ticket_body(['`src/c.py`'])},
         ]
         tickets = [{'number': d['number'], 'title': d['title'], 'blockers': d['blockers']} for d in drafts]
-        rev = make_revision(META['spec'], tickets)
+        rev = make_revision(META['spec'], drafts)
         meta = dict(META, tickets=tickets)
 
         refused = run_request(meta, revision=rev, drafts=drafts, fleet='MISSING')
@@ -234,14 +293,11 @@ class RequestWidthGate(unittest.TestCase):
         reason = 'Schema migration forces strict 3-step ordering'
         allowed = run_request(meta, revision=rev, drafts=drafts, fleet='MISSING', override=reason)
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
-        lines = allowed.stdout.splitlines()
-        self.assertEqual(lines[:1], ['```json'])
-        self.assertEqual(lines[-1:], ['```'])
-        record = json.loads('\n'.join(lines[1:-1]))
+        record, prose = split_card(allowed.stdout)
         self.assertEqual(set(record), PLAN_APPROVAL_KEYS)
-        self.assertLessEqual(len(record['summary']), 10)
+        self.assertEqual(record['summary'], META['summary'])
         self.assertEqual(record['fingerprint'], hashlib.sha256(rev.encode('utf-8')).hexdigest())
-        joined = '\n'.join(record['summary'])
+        joined = '\n'.join(prose)
         self.assertIn('1/3', joined)
         self.assertIn('0.60', joined)
         self.assertIn(reason, joined)
@@ -254,16 +310,118 @@ class RequestWidthGate(unittest.TestCase):
             {'number': 923, 'title': 'Gamma', 'blockers': [], 'body': ticket_body(['`src/solo.py`'])},
         ]
         tickets = [{'number': d['number'], 'title': d['title'], 'blockers': d['blockers']} for d in drafts]
-        rev = make_revision(META['spec'], tickets)
+        rev = make_revision(META['spec'], drafts)
         meta = dict(META, tickets=tickets)
         res = run_request(meta, revision=rev, drafts=drafts, fleet='| Buildable floor | 0.5 |\n')
         self.assertEqual(res.returncode, 0, res.stderr)
-        record = json.loads('\n'.join(res.stdout.splitlines()[1:-1]))
+        record, prose = split_card(res.stdout)
         self.assertEqual(set(record), PLAN_APPROVAL_KEYS)
-        joined = '\n'.join(record['summary'])
+        self.assertEqual(record['summary'], META['summary'])
+        joined = '\n'.join(prose)
         self.assertIn('3/3', joined)
         self.assertIn('overlaps: 1', joined)
         self.assertIn('src/hub.py', joined)
+
+    @catches('catches: bypassing width gate on plain --revision invocation or altering spec_confirmation')
+    def test_plan_request_runs_width_gate_without_optional_flags(self):
+        drafts = [
+            {'number': 941, 'title': 'Blocked one', 'blockers': [940], 'body': ticket_body(['`src/a.py`'])},
+            {'number': 942, 'title': 'Blocked two', 'blockers': [941], 'body': ticket_body(['`src/b.py`'])},
+        ]
+        tickets = [{'number': d['number'], 'title': d['title'], 'blockers': d['blockers']} for d in drafts]
+        rev = make_revision(META['spec'], drafts)
+        meta = dict(META, tickets=tickets)
+
+        plain_plan = run_request(meta, revision=rev)
+        self.assertEqual(plain_plan.returncode, 1)
+        self.assertEqual(plain_plan.stdout, '')
+
+        spec_only = run_request(META, revision=None)
+        self.assertEqual(spec_only.returncode, 0, spec_only.stderr)
+        record, prose = split_card(spec_only.stdout)
+        self.assertEqual(record['kind'], 'spec_confirmation')
+        self.assertEqual(prose, [])
+
+    @catches('catches: accepting missing or stale ownership evidence or silent empty bodies')
+    def test_request_rejects_missing_or_stale_ownership_evidence(self):
+        w = load_width()
+        with self.assertRaises(ValueError):
+            w.analyze([{'number': 951, 'title': 'No body', 'blockers': []}])
+
+        body_a = ticket_body(['`src/hub.py`']) + '\n## Acceptance criteria\n\n- [ ] Check A\n'
+        body_b = ticket_body(['`src/hub.py`']) + '\n## Acceptance criteria\n\n- [ ] Check B\n'
+        drafts = [
+            {'number': 951, 'title': 'One', 'blockers': [], 'body': body_a},
+            {'number': 952, 'title': 'Two', 'blockers': [], 'body': body_b},
+        ]
+        tickets = [{'number': d['number'], 'title': d['title'], 'blockers': d['blockers']} for d in drafts]
+        rev = make_revision(META['spec'], drafts)
+        meta = dict(META, tickets=tickets)
+
+        no_bodies = run_request(meta, revision=rev, drafts=tickets, fleet='MISSING')
+        self.assertEqual(no_bodies.returncode, 1)
+        self.assertEqual(no_bodies.stdout, '')
+
+        stale_drafts = [
+            {'number': 951, 'title': 'One', 'blockers': [], 'body': ticket_body(['`src/other.py`'])},
+            {'number': 952, 'title': 'Two', 'blockers': [], 'body': body_b},
+        ]
+        stale = run_request(meta, revision=rev, drafts=stale_drafts, fleet='MISSING')
+        self.assertEqual(stale.returncode, 1)
+        self.assertEqual(stale.stdout, '')
+
+        ticked_drafts = [
+            {'number': 951, 'title': 'One', 'blockers': [], 'body': body_a.replace('- [ ]', '- [x]')},
+            {'number': 952, 'title': 'Two', 'blockers': [], 'body': body_b},
+        ]
+        ticked = run_request(meta, revision=rev, drafts=ticked_drafts, fleet='MISSING')
+        self.assertEqual(ticked.returncode, 0, ticked.stderr)
+        _, prose = split_card(ticked.stdout)
+        self.assertIn('overlaps: 1', '\n'.join(prose))
+
+        spoofed_owned = [
+            {'number': 951, 'title': 'One', 'blockers': [], 'body': body_a, 'owned_paths': ['src/other.py']},
+            {'number': 952, 'title': 'Two', 'blockers': [], 'body': body_b, 'owned_paths': ['src/another.py']},
+        ]
+        spoofed = run_request(meta, revision=rev, drafts=spoofed_owned, fleet='MISSING')
+        self.assertEqual(spoofed.returncode, 0, spoofed.stderr)
+        _, spoof_prose = split_card(spoofed.stdout)
+        self.assertIn('overlaps: 1', '\n'.join(spoof_prose))
+
+    @catches('catches: mutating or overflowing a full ten-line confirmed summary when rendering width or override')
+    def test_full_ten_line_summary_preserved_verbatim_with_and_without_override(self):
+        ten_lines = [f'Confirmed summary line {i}.' for i in range(1, 11)]
+        wide_drafts = [
+            {'number': 961, 'title': 'Alpha', 'blockers': [], 'body': ticket_body(['`src/a.py`'])},
+            {'number': 962, 'title': 'Beta', 'blockers': [], 'body': ticket_body(['`src/b.py`'])},
+        ]
+        wide_tickets = [{'number': d['number'], 'title': d['title'], 'blockers': d['blockers']} for d in wide_drafts]
+        wide_rev = make_revision(META['spec'], wide_drafts)
+        wide_meta = dict(META, summary=ten_lines, tickets=wide_tickets)
+
+        res_wide = run_request(wide_meta, revision=wide_rev, drafts=wide_drafts, fleet='MISSING')
+        self.assertEqual(res_wide.returncode, 0, res_wide.stderr)
+        rec_wide, prose_wide = split_card(res_wide.stdout)
+        self.assertEqual(rec_wide['summary'], ten_lines)
+        self.assertIn('Plan width: 2/2 buildable', '\n'.join(prose_wide))
+
+        serial_drafts = [
+            {'number': 963, 'title': 'Step 1', 'blockers': [], 'body': ticket_body(['`src/a.py`'])},
+            {'number': 964, 'title': 'Step 2', 'blockers': [963], 'body': ticket_body(['`src/b.py`'])},
+            {'number': 965, 'title': 'Step 3', 'blockers': [964], 'body': ticket_body(['`src/c.py`'])},
+        ]
+        serial_tickets = [{'number': d['number'], 'title': d['title'], 'blockers': d['blockers']} for d in serial_drafts]
+        serial_rev = make_revision(META['spec'], serial_drafts)
+        serial_meta = dict(META, summary=ten_lines, tickets=serial_tickets)
+        reason = 'Ordered migration steps'
+
+        res_serial = run_request(serial_meta, revision=serial_rev, drafts=serial_drafts, fleet='MISSING', override=reason)
+        self.assertEqual(res_serial.returncode, 0, res_serial.stderr)
+        rec_serial, prose_serial = split_card(res_serial.stdout)
+        self.assertEqual(rec_serial['summary'], ten_lines)
+        joined_serial = '\n'.join(prose_serial)
+        self.assertIn('Plan width: 1/3 buildable', joined_serial)
+        self.assertIn(f'Width override: {reason}', joined_serial)
 
     @catches('catches: bypassing width gate with mismatched draft blockers, corrupt inputs, or unsafe retry')
     def test_request_rejects_mismatched_drafts_and_retries_safely(self):
@@ -275,7 +433,10 @@ class RequestWidthGate(unittest.TestCase):
             {'number': 931, 'title': 'One', 'blockers': []},
             {'number': 932, 'title': 'Two', 'blockers': [931]},
         ]
-        rev = make_revision(META['spec'], real_tickets)
+        rev = make_revision(META['spec'], [
+            {'number': 931, 'title': 'One', 'blockers': [], 'body': drafts[0]['body']},
+            {'number': 932, 'title': 'Two', 'blockers': [931], 'body': drafts[1]['body']},
+        ])
         meta = dict(META, tickets=real_tickets)
 
         spoofed = run_request(meta, revision=rev, drafts=drafts, fleet='MISSING')
@@ -286,17 +447,12 @@ class RequestWidthGate(unittest.TestCase):
         self.assertEqual(no_rev.returncode, 1)
         self.assertEqual(no_rev.stdout, '')
 
-        overflow = dict(META, summary=[f'Line {i}' for i in range(10)], tickets=real_tickets[:1])
-        too_full = run_request(overflow, revision=make_revision(META['spec'], real_tickets[:1]), drafts=drafts[:1], fleet='MISSING')
-        self.assertEqual(too_full.returncode, 1)
-        self.assertEqual(too_full.stdout, '')
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             existing = root / 'keep.txt'
             existing.write_text('untouched\n', encoding='utf-8')
             ok_tickets = [{'number': 931, 'title': 'One', 'blockers': []}]
-            ok_rev = make_revision(META['spec'], ok_tickets)
+            ok_rev = make_revision(META['spec'], drafts[:1])
             failed = run_request(
                 dict(META, tickets=ok_tickets), revision=ok_rev, drafts='{bad json', fleet='MISSING', workdir=root,
             )

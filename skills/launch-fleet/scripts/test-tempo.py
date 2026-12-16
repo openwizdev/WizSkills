@@ -346,23 +346,67 @@ class TempoGateTests(unittest.TestCase):
             self.assertEqual(r2.stdout, LINES)
             self.assertEqual([e['action'] for e in t.read_events()], ['raise', 'lower'])
 
-            t.costs.unlink()
-            t.write_history([
-                history_row(HOUR_AGO_ISO, left_credits=100),
-                history_row(NOW_ISO, left_credits=85),
-            ])
-            r3 = t.run_gate(LINES, include_costs=False, extra={'LAUNCH_FLEET_NOW': str(NOW + 120)})
-            self.assertIn('look #13: start held by gate tempo:', r3.stdout)
-            self.assertIn('15.00', r3.stdout)
-            self.assertFalse(t.net_log.exists())
+    @catches('catches: a usage delta substituting for an absent or incomplete cost feed, or overriding complete costs')
+    def test_spend_requires_cost_feed_covering_the_hour(self):
+        start = {'time': HOUR_AGO_ISO, 'credits': 2}
+        end = {'time': NOW_ISO, 'credits': 3}
+        for case, rows in (
+            ('missing', None),
+            ('empty', []),
+            ('late start', [{'time': NOW - 3599, 'credits': 0}, end]),
+            ('invalid baseline', [{'time': OLD_ISO}, end]),
+            ('stale end', [start, {'time': NOW - 901, 'credits': 0}]),
+            ('future only', [start, {'time': NOW + 1, 'credits': 0}]),
+            ('partial write', [start, end, '{"time":']),
+            ('duplicate key', [start, end, '{"time":1797400800,"credits":30,"credits":0}']),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                t = TempoEnv(tmp)
+                t.write_fleet('## Tempo\n| Setting | Value |\n| --- | --- |\n| Max spend per hour | 10 credits |\n')
+                t.write_history([history_row(HOUR_AGO_ISO, left_credits=100), history_row(NOW_ISO, left_credits=95)])
+                if rows is not None:
+                    t.write_costs(rows)
+                held = t.run_gate()
+                self.assertEqual(held.returncode, 0, held.stderr)
+                self.assertIn('look #13: start held by gate tempo: spend per hour unknown', held.stdout)
+                self.assertEqual(t.read_events()[-1]['reading']['spend_per_hour'], 'unknown')
+                previous = t.events.read_bytes()
 
-            t.write_history([
-                history_row(HOUR_AGO_ISO, left_credits=100),
-                history_row(NOW_ISO, left_credits=95),
-            ])
-            r4 = t.run_gate(LINES, include_costs=False, extra={'LAUNCH_FLEET_NOW': str(NOW + 180)})
-            self.assertEqual(r4.stdout, LINES)
-            self.assertFalse(t.net_log.exists())
+                t.write_history([history_row(HOUR_AGO_ISO, left_credits=100), history_row(NOW_ISO, left_credits=85)])
+                feed = t.write_costs([end, start]).read_bytes()
+                retry = t.run_gate()
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertEqual(retry.stdout, LINES)
+                self.assertEqual(t.costs.read_bytes(), feed)
+                self.assertTrue(t.events.read_bytes().startswith(previous))
+                self.assertEqual([e['action'] for e in t.read_events()], ['raise', 'lower'])
+                self.assertEqual(t.read_events()[-1]['reading']['spend_per_hour'], '5.00')
+                t.write_history(['{broken'])
+                self.assertEqual(t.run_gate().stdout, LINES)
+                self.assertFalse(t.net_log.exists())
+
+    @catches('catches: exact-second cost coverage holding fresh feeds, or stale costs counting as current coverage')
+    def test_spend_cost_feed_freshness(self):
+        for case, age, max_age, admits in (
+            ('one second old', 1, None, True),
+            ('default boundary', 900, None, True),
+            ('past default', 901, None, False),
+            ('override boundary', 60, '60', True),
+            ('past override', 61, '60', False),
+            ('invalid override uses default', 900, 'invalid', True),
+            ('override cannot reach before the hour', 3601, '7200', False),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                t = TempoEnv(tmp)
+                t.write_fleet('## Tempo\n| Setting | Value |\n| --- | --- |\n| Max spend per hour | 10 credits |\n')
+                t.write_costs([{'time': NOW - 3601, 'credits': 50}, {'time': NOW - age, 'credits': 5}])
+                result = t.run_gate(extra={'LAUNCH_FLEET_TEMPO_MAX_AGE': max_age})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if admits:
+                    self.assertEqual(result.stdout, LINES)
+                else:
+                    self.assertIn('look #13: start held by gate tempo: spend per hour unknown', result.stdout)
+                    self.assertEqual(t.read_events()[-1]['reading']['spend_per_hour'], 'unknown')
 
     @catches('catches: unknown spend or usage reading failing open with a spend limit, or blocking when only Max agents is set')
     def test_unknown_spend_holds_when_spend_limit_set_and_ignored_when_only_agent_cap_set(self):

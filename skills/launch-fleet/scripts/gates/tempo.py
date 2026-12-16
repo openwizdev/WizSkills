@@ -100,13 +100,6 @@ def _read_now():
     return int(raw)
 
 
-def _max_age():
-    raw = os.environ.get('LAUNCH_FLEET_TEMPO_MAX_AGE', '')
-    if INT_RE.fullmatch(raw) and int(raw) > 0:
-        return min(int(raw), HOUR_SECONDS)
-    return DEFAULT_MAX_AGE
-
-
 def _state_dir():
     for key in ('LAUNCH_FLEET_STATE_DIR', 'OPENWIZ_STATE_DIR'):
         raw = os.environ.get(key, '')
@@ -317,125 +310,13 @@ def _decimal_amount(value):
     return d
 
 
-def _window_resets(row):
-    resets = {}
-    windows = row.get('windows')
-    if windows is not None:
-        if not isinstance(windows, list):
-            raise UnknownReading('usage history windows malformed')
-        for win in windows:
-            if not isinstance(win, dict) or not isinstance(win.get('label'), str):
-                raise UnknownReading('usage history window malformed')
-            raw_reset = win.get('resets_at')
-            if raw_reset is None:
-                resets[win['label']] = None
-            else:
-                rts = _parse_time(raw_reset)
-                if rts is None:
-                    raise UnknownReading('usage history reset timestamp invalid')
-                resets[win['label']] = rts
-    target = row.get('target')
-    if isinstance(target, dict) and 'by' in target:
-        by_ts = _parse_time(target['by'])
-        if by_ts is None:
-            raise UnknownReading('usage history target timestamp invalid')
-        resets['__target__'] = by_ts
-    return resets
-
-
-def _same_plan_period(span, base_ts, cur_ts):
-    base_resets = _window_resets(span[0][2])
-    cur_resets = _window_resets(span[-1][2])
-    for label in set(base_resets) & set(cur_resets):
-        if base_resets[label] != cur_resets[label]:
-            return False
-    prev_amt = None
-    for _, _, row in span:
-        if row.get('status') == 'unavailable':
-            return False
-        resets = _window_resets(row)
-        for rts in resets.values():
-            if rts is not None and base_ts < rts <= cur_ts:
-                return False
-        left = row.get('left')
-        if isinstance(left, dict) and left.get('unit') == 'credits':
-            amt = _decimal_amount(left.get('amount'))
-            if amt is None:
-                return False
-            if prev_amt is not None and amt > prev_amt:
-                return False
-            prev_amt = amt
-    return prev_amt is not None
-
-
-def _read_usage_credit_spend(now):
-    raw_hist = os.environ.get('LAUNCH_FLEET_USAGE_HISTORY', '')
-    hist_path = Path(raw_hist) if raw_hist else Path.cwd() / '.openwiz' / 'usage' / 'history.v1.jsonl'
-    if raw_hist and not hist_path.is_file():
-        raise UnknownReading('usage history missing')
-    if not hist_path.is_file():
-        return None
-    try:
-        lines = hist_path.read_text(encoding='utf-8').splitlines()
-    except (OSError, UnicodeDecodeError):
-        raise UnknownReading('usage history unreadable')
-    samples_by_lane = {}
-    for idx, line in enumerate(lines):
-        if not line.strip():
-            continue
-        try:
-            row = _strict_json(line)
-        except ValueError:
-            raise UnknownReading('usage history corrupt')
-        if (not isinstance(row, dict) or not isinstance(row.get('lane'), str)
-                or row.get('status') not in ('signed-in', 'signed-out', 'unavailable')):
-            raise UnknownReading('usage history entry malformed')
-        ts = _parse_time(row.get('checked_at'))
-        if ts is None:
-            raise UnknownReading('usage history timestamp invalid')
-        samples_by_lane.setdefault(row['lane'], []).append((ts, idx, row))
-    if not samples_by_lane:
-        return None
-    max_age = _max_age()
-    slack = min(max_age, DEFAULT_MAX_AGE)
-    window_start = now - HOUR_SECONDS
-    total_decrease = Decimal(0)
-    matched = False
-    for samples in samples_by_lane.values():
-        samples.sort(key=lambda item: (item[0], item[1]))
-        cur_ts, _, cur_row = samples[-1]
-        if cur_row['status'] == 'unavailable':
-            raise UnknownReading('usage lane unavailable')
-        left = cur_row.get('left')
-        if cur_row['status'] != 'signed-in' or not isinstance(left, dict) or left.get('unit') != 'credits':
-            continue
-        cur_amt = _decimal_amount(left.get('amount'))
-        if cur_amt is None:
-            raise UnknownReading('current credit balance invalid')
-        if cur_ts > now or now - cur_ts > max_age:
-            raise UnknownReading('usage snapshot stale')
-        candidates = []
-        for pos, (ts, _, row) in enumerate(samples[:-1]):
-            if ts >= cur_ts:
-                continue
-            if not (window_start - slack <= ts <= window_start + slack):
-                continue
-            b_left = row.get('left')
-            if row.get('status') != 'signed-in' or not isinstance(b_left, dict) or b_left.get('unit') != 'credits':
-                continue
-            b_amt = _decimal_amount(b_left.get('amount'))
-            if b_amt is None:
-                continue
-            candidates.append((pos, ts, b_amt))
-        if not candidates:
-            raise UnknownReading('insufficient hourly usage coverage')
-        base_pos, base_ts, base_amt = min(candidates, key=lambda c: (abs(c[1] - window_start), -c[1]))
-        span = samples[base_pos:]
-        if not _same_plan_period(span, base_ts, cur_ts):
-            raise UnknownReading('usage baseline crossed plan period or reset')
-        total_decrease += base_amt - cur_amt
-        matched = True
-    return total_decrease if matched else None
+def _max_cost_age():
+    raw = os.environ.get('LAUNCH_FLEET_TEMPO_MAX_AGE', '')
+    if not INT_RE.fullmatch(raw) or raw == '0':
+        return DEFAULT_MAX_AGE
+    if len(raw) > len(str(HOUR_SECONDS)):
+        return HOUR_SECONDS
+    return min(int(raw), HOUR_SECONDS)
 
 
 def _cost_records_path(sdir):
@@ -476,16 +357,18 @@ def _parse_cost_row_credits(row):
     raise UnknownReading('cost record missing credits')
 
 
-def _read_cost_records_spend(sdir, now):
+def _read_hourly_spend(sdir, now):
     path = _cost_records_path(sdir)
     if path is None:
-        return None
+        raise UnknownReading('cost records file missing')
     try:
         lines = path.read_text(encoding='utf-8').splitlines()
     except (OSError, UnicodeDecodeError):
         raise UnknownReading('cost records unreadable')
     total = Decimal(0)
     window_start = now - HOUR_SECONDS
+    freshness_start = now - _max_cost_age()
+    covers_start = covers_end = False
     for line in lines:
         if not line.strip():
             continue
@@ -502,18 +385,21 @@ def _read_cost_records_spend(sdir, now):
                 break
         if ts is None:
             raise UnknownReading('cost record timestamp invalid')
-        if window_start <= ts <= now:
-            total += _parse_cost_row_credits(row)
+        if ts > now or (ts < window_start and covers_start):
+            continue
+        try:
+            credits = _parse_cost_row_credits(row)
+        except UnknownReading:
+            if ts < window_start:
+                continue
+            raise
+        covers_start |= ts <= window_start
+        covers_end |= ts >= freshness_start
+        if ts >= window_start:
+            total += credits
+    if not (covers_start and covers_end):
+        raise UnknownReading('incomplete hourly cost coverage')
     return total
-
-
-def _read_hourly_spend(sdir, now):
-    usage_spend = _read_usage_credit_spend(now)
-    cost_spend = _read_cost_records_spend(sdir, now)
-    candidates = [v for v in (cost_spend, usage_spend) if v is not None]
-    if not candidates:
-        raise UnknownReading('no readable spend source')
-    return max(candidates)
 
 
 def _read_last_event(path):

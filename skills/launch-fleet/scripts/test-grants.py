@@ -930,6 +930,7 @@ class ProtectedGrantProof(unittest.TestCase):
             ('setext-underline-on-part-of', 'Part of #9001\n-------'),
             ('lazy-blockquote-part-of', 'Part of #8888\n\n> Example quote\nPart of #9001'),
             ('prose-continuation-part-of', 'Part of #8888\n\nTemplate example:\nPart of #9001'),
+            ('loose-list-continuation-part-of', 'Part of #8888\n\n- Template item:\n\n  Part of #9001'),
         ):
             state['pr_body'] = bad_pr_body
             with self.subTest(case=label, catches=f'{label} falsely links PR to target ticket'):

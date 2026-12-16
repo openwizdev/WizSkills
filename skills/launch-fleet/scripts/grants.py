@@ -241,9 +241,17 @@ COMMENT_URL = re.compile(
     re.I)
 COMMENT_REF_ID = re.compile(r'^(?:issue)?comment:([A-Za-z0-9_=-]+)$', re.I)
 STANDALONE_PART_OF = re.compile(
-    r'^[ ]{0,3}(?:\*\*Part of:?\*\*|Part of:?)\s+'
+    r'^(?:\*\*Part of:?\*\*|Part of:?)\s+'
     r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)'
     r'|([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#([1-9][0-9]*))\.?[ \t]*$', re.I)
+STANDALONE_LINK_LINE = re.compile(
+    r'^[ ]{0,3}(?:\*\*(?:Part of|Refs|Closes?|Fixes?|Resolves?):?\*\*|(?:Part of|Refs|Closes?|Fixes?|Resolves?):?)\s+'
+    r'(?:https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*'
+    r'|(?:[A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#[1-9][0-9]*)\.?[ \t]*$', re.I)
+FENCE_OPEN = re.compile(r'^[ ]{0,3}(`{3,}|~{3,})(.*)$')
+ATX_HEADING = re.compile(r'^[ ]{0,3}#{1,6}(?:[ \t]|$)')
+SETEXT_UNDERLINE = re.compile(r'^[ ]{0,3}(?:=+|-+)[ \t]*$')
+HTML_MARKUP = re.compile(r'<(?:[!?/]|[A-Za-z][A-Za-z0-9-]*(?:[\s/>]|$))')
 TICKET_REF = re.compile(
     r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)\b'
     r'|(?<![A-Za-z0-9_.-])([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#([1-9][0-9]*)\b)', re.I)
@@ -741,6 +749,95 @@ def extract_grant_comment_ref(grant, comment_ref=None):
     return base
 
 
+def _scan_html_comments(line, in_comment):
+    pos, out, had = 0, [], in_comment
+    while pos < len(line):
+        if in_comment:
+            close_at = line.find('-->', pos)
+            nested_at = line.find('<!--', pos)
+            if nested_at != -1 and (close_at == -1 or nested_at < close_at):
+                return None
+            if close_at == -1:
+                return ('', True, True)
+            in_comment = False
+            pos = close_at + 3
+        else:
+            open_at = line.find('<!--', pos)
+            stray_at = line.find('-->', pos)
+            if stray_at != -1 and (open_at == -1 or stray_at < open_at):
+                return None
+            if open_at == -1:
+                out.append(line[pos:])
+                break
+            out.append(line[pos:open_at])
+            had = True
+            in_comment = True
+            pos = open_at + 4
+    visible = ''.join(out)
+    if had and visible.strip():
+        return None
+    return (visible, had, in_comment)
+
+
+def _preamble_part_of_refs(repo, lines):
+    fence = None
+    in_comment = False
+    records = []
+    for idx, line in enumerate(lines):
+        if fence is not None:
+            char, length = fence
+            if re.match(r'^[ ]{0,3}' + re.escape(char) + r'{' + str(length) + r',}[ \t]*$', line):
+                fence = None
+            continue
+        scanned = _scan_html_comments(line, in_comment)
+        if scanned is None:
+            return [], set()
+        visible, had_comment, in_comment = scanned
+        if had_comment:
+            records.append((idx, 'comment', None))
+            continue
+        fm = FENCE_OPEN.match(visible)
+        if fm and not (fm.group(1)[0] == '`' and '`' in fm.group(2)):
+            fence = (fm.group(1)[0], len(fm.group(1)))
+            records.append((idx, 'other', None))
+            continue
+        if HTML_MARKUP.search(visible):
+            return [], set()
+        if ATX_HEADING.match(visible):
+            break
+        if SETEXT_UNDERLINE.match(visible):
+            if records and records[-1][1] in ('link', 'part_of', 'other'):
+                records.pop()
+                break
+            records.append((idx, 'other', None))
+            continue
+        if not visible.strip():
+            records.append((idx, 'blank', None))
+            continue
+        m = STANDALONE_PART_OF.match(visible)
+        if m:
+            r = (m.group(1) or m.group(3) or repo).lower()
+            n = int(m.group(2) or m.group(4))
+            records.append((idx, 'part_of', (r, n)))
+        elif STANDALONE_LINK_LINE.match(visible):
+            records.append((idx, 'link', None))
+        else:
+            records.append((idx, 'other', None))
+    if fence is not None or in_comment:
+        return [], set()
+    allowed_neighbor = {'blank', 'comment', 'link', 'part_of'}
+    part_of_refs, part_of_lines = [], set()
+    for pos, (idx, kind, ref) in enumerate(records):
+        if kind != 'part_of':
+            continue
+        prev_ok = (pos == 0) or (records[pos - 1][1] in allowed_neighbor)
+        next_ok = (pos + 1 == len(records)) or (records[pos + 1][1] in allowed_neighbor)
+        if prev_ok and next_ok:
+            part_of_refs.append(ref)
+            part_of_lines.add(idx)
+    return part_of_refs, part_of_lines
+
+
 def _linked_tickets_from_pr(repo, body, closing_nodes):
     refs = []
     for node in closing_nodes or ():
@@ -748,23 +845,9 @@ def _linked_tickets_from_pr(repo, body, closing_nodes):
             nwo = ((node.get('repository') or {}).get('nameWithOwner') or '')
             if type(nwo) is str and REPO_NAME.fullmatch(nwo):
                 refs.append({'repository': nwo.lower(), 'number': node['number']})
-    lines = (body or '').splitlines()
-    part_of_refs, part_of_lines = [], set()
-    in_fence = False
-    for idx, line in enumerate(lines):
-        if re.match(r'^\s*(```|~~~)', line):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        if line.startswith('## '):
-            break
-        m = STANDALONE_PART_OF.match(line)
-        if m:
-            r = (m.group(1) or m.group(3) or repo).lower()
-            n = int(m.group(2) or m.group(4))
-            part_of_refs.append((r, n))
-            part_of_lines.add(idx)
+    text = (body if type(body) is str else '').replace('\r\n', '\n').replace('\r', '\n')
+    lines = text.split('\n')
+    part_of_refs, part_of_lines = _preamble_part_of_refs(repo, lines)
     if part_of_refs:
         negated = set()
         for idx, line in enumerate(lines):

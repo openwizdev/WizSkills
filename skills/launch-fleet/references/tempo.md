@@ -16,11 +16,10 @@ Add an optional `## Tempo` section to the project's `docs/agents/fleet.md`. When
 ```
 
 - **Max agents:** non-negative integer cap on live agents across all hosts, read from the local runs file (`LAUNCH_FLEET_RUNS`, or `runs.json` / `runs-*.json` in the fleet state folder). Entries with `"stopped": true` are not counted. Pending admissions from earlier starts in the same wake are retained across runs-file refreshes and reconciled once they appear live or stopped so each ticket counts once. When active plus pending agents equal or exceed `Max agents`, the next start is held and waits for the next wake.
-- **Max spend per hour:** non-negative decimal credit limit (`credits` suffix optional), checked offline against local spend over the trailing 60 minutes from:
-  - local cost records (`LAUNCH_FLEET_COSTS`, or `costs.jsonl` / `tempo/costs.jsonl` under the fleet state folder) carrying either numeric `credits` or a `launch-fleet: cost` record line, and
-  - local usage snapshots in `.openwiz/usage/history.v1.jsonl` (written by `openwiz usage --record`, never by invoking live usage probes from the gate), requiring a fresh current sample (`<= 15m` old), a comparable baseline at the hourly boundary (`now - 3600 ± 15m`), and the same plan period (no reset between baseline and current, matching window `resets_at` values, and no mid-hour balance increase).
-  - Spend strictly above `Max spend per hour` holds the next start; spend at or below the limit is allowed.
-- **Fail closed on unknown:** if `Max spend per hour` is set and a cost record or local usage snapshot is unreadable, missing, corrupt, `unavailable`, stale, lacks hourly boundary coverage, or crosses a plan reset, the reading is `unknown` and the gate holds. When only `Max agents` is set, spend and usage snapshots are not read and an unknown spend reading is ignored. Malformed `## Tempo` tables, duplicate sections/rows, unknown settings, or unreadable runs files also fail closed.
+- **Max spend per hour** sets a non-negative decimal credit limit (the `credits` suffix is optional). The gate holds new starts until a local timestamped cost feed exists and covers the last hour. Usage history never supplies or changes this reading. The cost writer currently posts comments only, so setting a spend limit without a local feed holds every new start.
+  - Set `LAUNCH_FLEET_COSTS` to the feed path, or put `costs.jsonl` or `tempo/costs.jsonl` in the fleet state folder. Each JSON line needs a timestamp and either `credits` or a `launch-fleet: cost` record. Coverage requires a row at or before the hour’s start and a row in the second of the check. A zero-credit row can mark a boundary.
+  - The gate sums costs from the last 60 minutes, including both endpoints. Spend above the limit holds the start. Spend at or below it passes.
+- **Fail closed on unknown** means a missing, empty, unreadable, corrupt or incomplete feed holds the start with an `unknown` reading. With only `Max agents` set, the gate skips spend checks. Malformed `## Tempo` tables, duplicate sections/rows, unknown settings, or unreadable runs files also fail closed.
 
 ## Local events file
 

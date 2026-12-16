@@ -435,6 +435,7 @@ def covers(rule, path):
 
 
 GRANT_LINE = re.compile(r'\*\*F4 supporting edit granted:\*\* `([^`]*)`(.*)')
+CHECK_GRANT = re.compile(r'F4 supporting edits? granted', re.I)
 GRANT_REPO = re.compile(r'\bin\s+(`?)(' + REPO_NAME.pattern + r')\1(?=$|[\s,;.)])')
 
 
@@ -465,19 +466,39 @@ def fleet_covers(rule, path, n):
     return re.fullmatch(rf'{n}(?:[-.][^/]*)?', rest) is not None
 
 
+def check_grant_paths(body, here):
+    # The paths OpenWiz's tools/owned-paths/check.py (grant_paths) admits from one comment: every
+    # backticked path after the first marker, or none when the comment names only other repositories.
+    m = CHECK_GRANT.search(body)
+    if not m:
+        return set()
+    text, owner = body[m.end():], here.split('/')[0]
+    repos, paths = set(), set()
+    for t in re.finditer(r'`([^`]*)`', text):
+        token = t.group(1)
+        if (REPO_NAME.fullmatch(token) and text[:t.start()].endswith('in ')
+                and (token.split('/')[0].lower() == owner or '.' not in token.split('/')[1])):
+            repos.add(token.lower())
+        elif scope_path(token):
+            paths.add(token)
+    return paths if not repos or here in repos else set()
+
+
 def granted(items, trusted, here):
-    # Paths a record author granted on the ticket itself: a line that is exactly
-    # **F4 supporting edit granted:** and one backticked path, for this repository or none named.
+    # Paths a record author granted on the ticket itself: the first backticked path of a line that
+    # starts **F4 supporting edit granted:**, naming no other repository, and only when the
+    # owned-paths check admits that path from the same comment.
     paths = []
     for c in items:
         if author_of(c) not in trusted:
             continue
-        for line in str(c.get('body') or '').splitlines():
+        body = str(c.get('body') or '')
+        for line in body.splitlines():
             m = GRANT_LINE.fullmatch(line.strip())
-            if not m or '`' in GRANT_REPO.sub('', m.group(2)):
+            if not m:
                 continue
             repos = {r.group(2).lower() for r in GRANT_REPO.finditer(m.group(2))}
-            if (not repos or repos == {here}) and scope_path(m.group(1)):
+            if (not repos or repos == {here}) and m.group(1) in check_grant_paths(body, here):
                 paths.append(m.group(1))
     return paths
 

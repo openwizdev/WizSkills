@@ -909,5 +909,24 @@ class SpecGoal(unittest.TestCase):
         self.assertIn('not a block', text.lower())
 
 
+class SpecRequired(unittest.TestCase):
+    @catches('catches: a builder, fresh, reviewer or re-check brief that skips the goal check and prints a brief '
+             'when the launch passed no approved spec, or a refusal that leaks a brief or gives no reason.')
+    def test_a_goal_brief_without_spec_evidence_is_refused_with_a_clear_reason(self):
+        for args in (('builder', TICKET), ('fresh', TICKET, PR, 'room/12-synthetic', HEAD), ('reviewer', PR, HEAD),
+                     ('reviewer', PR, HEAD, 'same-family'), ('re-check', PR, HEAD, OLD, 'R1,R2', 'none')):
+            with self.subTest(args=args):
+                code, out, err = brief_full(*args)
+                self.assertEqual((code, out), (2, ''), err)
+                self.assertEqual(err, 'brief: refused: a %s brief needs the approved spec: pass --spec <file> and '
+                                      '--spec-hash <its approved sha256>' % args[0])
+        for args in (('diagnose',), ('fleet', 7, 'synthetic-owner/synthetic-repo'),
+                     ('tick', 'synthetic-owner/synthetic-repo')):
+            with self.subTest(args=args):
+                code, out, err = brief_full(*args)
+                self.assertEqual((code, err), (0, ''), err)
+                self.assertTrue(out)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -165,13 +165,11 @@ def check_grant(grant, envelope, intent, snapshot, sources, assessment, changes,
                 require(bound(event, grant) and event['operation_key'] == grant['operation_key'], 'conflicting grant identity')
                 require(event['status'] not in TERMINAL and event['supersedes'] is None, 'ended or replaced grant')
                 require(event == grant, 'contradictory grant decision')
-        if fleet_md is not None:
-            require(type(fleet_md) is str, 'invalid fleet policy')
-            protected = protected_paths(fleet_md)
-            authors = record_authors(fleet_md)
-            owner = owner_login(fleet_md) if protected else None
-        else:
-            require(protected is not None, 'missing protected-path policy')
+        require(type(fleet_md) is str and protected is None and owner is None and authors is None,
+                'missing protected-path policy')
+        protected = protected_paths(fleet_md)
+        authors = record_authors(fleet_md)
+        owner = owner_login(fleet_md) if protected else None
         if protected:
             touched = [p['path'] for p in grant['paths']]
             if type(changes) is list:
@@ -280,24 +278,35 @@ def is_trusted_bot(comment, bots):
     return False
 
 
+PROTECTED_NONE_LINE = re.compile(r'^(?:-\s+)?`?none`?\.?$', re.I)
+
+
 def protected_paths(fleet_md):
+    require(type(fleet_md) is str, 'invalid fleet policy')
     headings = sum(1 for line in fleet_md.splitlines()
                    if line.startswith('## ') and line[3:].strip().lower() == 'protected paths')
-    if headings == 0:
-        return []
+    require(headings >= 1, 'docs/agents/fleet.md is missing ## Protected paths section')
     require(headings == 1, 'docs/agents/fleet.md has duplicate ## Protected paths sections')
-    inside, paths = False, []
+    inside, paths, explicit_none = False, [], 0
     for line in fleet_md.splitlines():
         if line.startswith('## '):
             inside = line[3:].strip().lower() == 'protected paths'
             continue
-        if inside and line.startswith('- '):
+        if not inside:
+            continue
+        if PROTECTED_NONE_LINE.fullmatch(line.strip()):
+            explicit_none += 1
+            continue
+        if line.startswith('- '):
             tokens = re.findall(r'`([^`]*)`', line[2:])
             valid = [t for t in tokens if _is_path(t)]
             require(bool(valid) and len(valid) == len(tokens), 'malformed protected path entry in docs/agents/fleet.md')
             for p in valid:
                 if p not in paths:
                     paths.append(p)
+    if explicit_none:
+        require(explicit_none == 1 and not paths, 'malformed protected path entry in docs/agents/fleet.md')
+        return []
     require(bool(paths), 'docs/agents/fleet.md has an empty ## Protected paths section')
     return paths
 

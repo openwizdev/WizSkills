@@ -121,6 +121,11 @@ def grant_valid(bundle, consumer, record, current, fleet_md=None):
     effective_fleet = bundle['fleet_md'] if 'fleet_md' in bundle else fleet_md
     if type(effective_fleet) is not str:
         return False
+    try:
+        grants.protected_paths(effective_fleet)
+        grants.record_authors(effective_fleet)
+    except ValueError:
+        return False
     call = {k: copy.deepcopy(bundle[k]) for k in TYPES['grant']}
     call['fleet_md'] = effective_fleet
     call['grant_comment'] = copy.deepcopy(bundle.get('grant_comment'))

@@ -35,7 +35,9 @@ reaction (read through GraphQL, with no edit to the comment after the reaction),
 and nothing else counts. A deleted and reposted comment never inherits a
 reaction, a grant comment from an author outside `Record authors` confers
 nothing even with a reaction, and `grants.py` enforces this same rule before a
-builder treats a protected path as granted.
+builder treats a protected path as granted. A missing or malformed
+`## Protected paths` section fails closed; a repository with no protected paths
+declares `none` under `## Protected paths`.
 
 ## Inbox work on a finite wake
 

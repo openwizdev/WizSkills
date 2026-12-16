@@ -212,6 +212,32 @@ class Release(unittest.TestCase):
         repo.commit('pending')
         return repo.run('release', '--date', '2026-01-02', *args)
 
+    def test_release_updates_only_the_single_frontmatter_version(self):
+        """catches: a mixed or incomplete header causing the wrong release write."""
+        repo = Repo(self, {'alpha': '0.2.0', 'beta': '0.2.0'}, plugin='0.2.0')
+        repo.note('both', {'alpha': 'patch', 'beta': 'patch'})
+        rel = 'skills/beta/SKILL.md'
+        nested = skill_md('beta', body='version: 9.9.9').replace('version: 0.2.0', 'metadata:\n  version: "0.2.0"')
+        for bad in (nested.replace('metadata:', 'version: 0.2.0\nmetadata:'),
+                    nested.replace('metadata:', 'other:'), nested.split('---\n\n')[0]):
+            repo.write(rel, bad)
+            repo.commit('invalid header')
+            before = repo.snapshot()
+            code, output = repo.run('release', '--date', '2026-01-02', '--write')
+            self.assertNotEqual(code, 0, output)
+            self.assertEqual(repo.snapshot(), before)
+        repo.write(rel, nested)
+        repo.commit('valid header')
+        before = repo.snapshot()
+        args = ('release', '--date', '2026-01-02')
+        code, output = repo.run(*args)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(repo.snapshot(), before)
+        code, output = repo.run(*args, '--write')
+        self.assertEqual(code, 0, output)
+        self.assertEqual((repo.dir / rel).read_text(), nested.replace('0.2.0', '0.2.1'))
+        self.assertEqual((repo.dir / 'skills/alpha/SKILL.md').read_text(), skill_md('alpha', '0.2.1'))
+
     def test_a_few_fixes_make_a_patch_bundle(self):
         repo = Repo(self, {'alpha': '0.2.0', 'beta': '0.2.0', 'gamma': '0.2.0'}, plugin='0.2.0')
         repo.note('one', {'alpha': 'patch', 'beta': 'patch'}, 'Fixes a typo.')

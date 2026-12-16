@@ -64,6 +64,25 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 '''
 
 
+class Versions(unittest.TestCase):
+    def test_version_comes_from_one_declaration_in_the_first_header(self):
+        """catches: losing feedback attribution or trusting a body example."""
+        import runpy
+        with tempfile.TemporaryDirectory() as folder:
+            helper = Path(folder) / 'scripts/feedback.py'
+            helper.parent.mkdir()
+            shutil.copyfile(HELPER, helper)
+            read = runpy.run_path(str(helper))['read_skill_version']
+            self.assertIsNone(read())
+            for lines, expected in [('version: 0.2.0', 'feedback@0.2.0'),
+                                    ('metadata:\n  version: "0.2.0"', 'feedback@0.2.0'),
+                                    ('version: 0.2.0\nmetadata:\n  version: 0.3.0', None),
+                                    ('other:\n  version: 0.2.0', None), ('', None)]:
+                with self.subTest(lines=lines):
+                    (Path(folder) / 'SKILL.md').write_text(f'---\n{lines}\n---\nversion: 9.9.9\n')
+                    self.assertEqual(read(), expected)
+
+
 class Helper(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='feedback-proof-'))

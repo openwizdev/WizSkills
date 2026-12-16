@@ -49,21 +49,24 @@ def pos_float(raw):
     except ValueError as err: raise argparse.ArgumentTypeError('must be a positive number') from err
     if not math.isfinite(v) or v <= 0: raise argparse.ArgumentTypeError('must be a positive number')
     return v
+class ReportError(ValueError): pass
 def parse_dec(tok):
     try: f, d = float(tok), Decimal(tok)
-    except (ValueError, InvalidOperation) as err: raise ValueError(f'invalid JSON number: {tok}') from err
+    except (ValueError, InvalidOperation) as err: raise ReportError('invalid JSON number') from err
     if not math.isfinite(f) or not d.is_finite() or (d != 0 and not (-324 <= d.adjusted() <= 308)):
-        raise ValueError(f'overflowed JSON number: {tok}')
+        raise ReportError('overflowed JSON number')
     return d
 def loads_strict(text):
     def no_dups(pairs):
         out = {}
         for k, v in pairs:
-            if k in out: raise ValueError(f'duplicate JSON key: {k}')
+            if k in out: raise ReportError('duplicate JSON key')
             out[k] = v
         return out
-    def no_nonfinite(tok): raise ValueError(f'non-finite JSON number: {tok}')
-    return json.loads(text, object_pairs_hook=no_dups, parse_float=parse_dec, parse_constant=no_nonfinite)
+    def no_nonfinite(_tok): raise ReportError('non-finite JSON number')
+    try: return json.loads(text, object_pairs_hook=no_dups, parse_float=parse_dec, parse_constant=no_nonfinite)
+    except ReportError: raise
+    except (ValueError, RecursionError) as err: raise ReportError('malformed JSON') from err
 def is_num(v, integer=False):
     if isinstance(v, bool): return False
     if isinstance(v, int): return True

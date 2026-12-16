@@ -416,9 +416,12 @@ class Scope(Case):
         self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
         self.assertIn('supporting: notes/granted.md (F4 grant)', out.splitlines())
         self.assertEqual(self.comment_reads(), [f'repos/{REPO}/issues/41/comments'])
-        self.comments(41, *self.grant(('owner-1', f'{grant} in `{REPO}`')))
-        code, out, err = self.run_ticket('scope', REPO, '41')
-        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+        for name, body in (('this repository named', f'{grant} in `{REPO}`'),
+                           ('a backticked note after the path', f'{grant} (only the `scope` reader)')):
+            with self.subTest(name):
+                self.comments(41, *self.grant(('owner-1', body)))
+                code, out, err = self.run_ticket('scope', REPO, '41')
+                self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
         refused = {
             'a pull request comment': (self.grant(), {'7': [('owner-1', grant)]}),
             'another issue': (self.grant(), {'42': [('owner-1', grant)]}),
@@ -426,7 +429,11 @@ class Scope(Case):
             'another repository': (self.grant(('owner-1', f'{grant} in `example/elsewhere`')), {}),
             'another repository unquoted': (self.grant(('owner-1', f'{grant} in example/elsewhere')), {}),
             'the marker quoted inside a line': (self.grant(('owner-1', f'Body: {grant}')), {}),
-            'two paths on the line': (self.grant(('owner-1', f'{grant} and `src/other.py`')), {}),
+            'a second path on the line': (self.grant(('owner-1', '**F4 supporting edit granted:** '
+                                                       '`src/other.py` and `notes/granted.md`')), {}),
+            'a comment the owned-paths check drops for naming another repository': (self.grant(
+                ('owner-1', '**F4 supporting edit granted:** `src/other.py` (the parsing stays in `lib/core`)\n'
+                 + grant)), {}),
             'a deleted author': (self.grant((None, grant)), {}),
         }
         for name, (ticket_comments, elsewhere) in refused.items():

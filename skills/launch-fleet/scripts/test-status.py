@@ -1854,6 +1854,143 @@ class Run(Tracker):
         self.assertFalse(Path(self.out + '.pid').exists())
         self.assertEqual(self.writes(), [])
 
+    def load_status_module(self):
+        spec = importlib.util.spec_from_file_location('status_under_test', SCRIPT)
+        status = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(status)
+        return status
+
+    def beat_once(self, status, floor=None, save=True, args=None):
+        if save:
+            self.save()
+        if args is None:
+            args = type('Args', (), {'repo': REPO, 'ticket': 12, 'agent': 'builder', 'note': '104',
+                                     'floor': floor, 'unverified': None})()
+        env = {'PATH': str(self.dir / 'bin') + ':' + os.environ['PATH'], 'FAKE_GH_WORLD': str(self.dir / 'world.json'),
+               'FAKE_GH_LOG': str(self.dir / 'gh.log'), 'FAKE_GH_PAGE': self.page}
+        saved = signal.getsignal(signal.SIGALRM)
+        err = io.StringIO()
+        try:
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(err):
+                return status.heartbeat(args, time.monotonic()), err.getvalue()
+        finally:
+            signal.signal(signal.SIGALRM, saved)
+
+    def test_a_beat_that_races_an_asking_to_working_resume_restores_working_without_readding_needs_info(self):
+        status = self.load_status_module()
+        t0, t1 = ago(25), ago(1)
+        resumed = note(state='working', step='got the answer', time=t1)
+        self.ticket(self.world)['comments'][3] = comment(104, BOT, note(state='asking', time=t0), minutes=25)
+        self.world['race_edit'] = [{'edit': 104, 'body': resumed}]
+        floor, err = self.beat_once(status, floor=t0)
+        self.assertEqual(floor, t1, err)
+        self.assertEqual(self.ticket()['comments'][3]['body'], resumed)
+        self.assertEqual(self.ticket()['labels'], ['ready-for-agent'])
+        self.assertEqual([w for w in self.writes() if w[1].endswith('/labels')], [])
+        follow_up, err2 = self.beat_once(status, floor=floor, save=False)
+        self.assertNotEqual(follow_up, floor, err2)
+        self.assertEqual(self.ticket()['comments'][3]['body'],
+                         note(state='working', step='got the answer', time=follow_up))
+        self.assertEqual(self.ticket()['labels'], ['ready-for-agent'])
+
+    def test_a_beat_that_races_a_claiming_update_or_post_edit_preserves_the_newer_note(self):
+        status = self.load_status_module()
+        t0, t1, t2 = ago(25), ago(2), ago(1)
+        pr_url = f'https://github.com/{REPO}/pull/42'
+        for case, start_state, raced, after, expect_stop, expect_body in (
+            ('working-step-and-pr', 'working',
+             note(state='working', step='opened the pull request', pr=pr_url, time=t1),
+             None, False,
+             note(state='working', step='opened the pull request', pr=pr_url, time=t1)),
+            ('working-to-asking', 'working',
+             note(state='asking', step='need a decision', time=t1),
+             None, False,
+             note(state='asking', step='need a decision', time=t1)),
+            ('post-patch-newer-working', 'asking',
+             note(state='working', step='first resume', time=t1),
+             note(state='working', step='second step', time=t2),
+             False,
+             note(state='working', step='second step', time=t2)),
+            ('post-patch-done', 'asking',
+             note(state='working', step='got the answer', time=t1),
+             note(state='done', step='handed back', time=t2),
+             True,
+             note(state='done', step='handed back', time=t2)),
+        ):
+            with self.subTest(case=case):
+                self.setUp()
+                self.ticket(self.world)['comments'][3] = comment(104, BOT, note(state=start_state, time=t0), minutes=25)
+                self.world['race_edit'] = [{'edit': 104, 'body': raced}]
+                if after is not None:
+                    self.world['race_after_edit'] = [{'edit': 104, 'body': after}]
+                if expect_stop:
+                    with self.assertRaises(status.Stop):
+                        self.beat_once(status, floor=t0)
+                else:
+                    self.beat_once(status, floor=t0)
+                self.assertEqual(self.ticket()['comments'][3]['body'], expect_body)
+                self.assertEqual(self.ticket()['labels'], ['ready-for-agent'])
+
+        with self.subTest(case='failed-history-read-leaves-labels-untouched-and-retry-recovers'):
+            self.setUp()
+            resumed = note(state='working', step='got the answer', time=t1)
+            self.ticket(self.world)['comments'][3] = comment(104, BOT, note(state='asking', time=t0), minutes=25)
+            self.world.update(race_edit=[{'edit': 104, 'body': resumed}], history_fails=True)
+            args = type('Args', (), {'repo': REPO, 'ticket': 12, 'agent': 'builder', 'note': '104',
+                                     'floor': t0, 'unverified': None})()
+            with self.assertRaises(status.Failed):
+                self.beat_once(status, args=args)
+            self.assertEqual(self.ticket()['labels'], ['ready-for-agent'])
+            self.world = json.loads((self.dir / 'world.json').read_text())
+            self.world['history_fails'] = False
+            floor, err = self.beat_once(status, args=args)
+            self.assertEqual(floor, t1, err)
+            self.assertEqual(self.ticket()['comments'][3]['body'], resumed)
+            self.assertEqual(self.ticket()['labels'], ['ready-for-agent'])
+
+        with self.subTest(case='follow-up-beat-after-clean-resume-never-reverts-to-older-asking'):
+            self.setUp()
+            self.ticket(self.world)['comments'][3] = comment(104, BOT, note(state='asking', time=t0), minutes=25)
+            args = type('Args', (), {'repo': REPO, 'ticket': 12, 'agent': 'builder', 'note': '104',
+                                     'floor': None, 'unverified': None})()
+            args.floor, _ = self.beat_once(status, args=args)
+            resumed = self.write('working', 'got the answer', t1, '--note', '104')
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            follow_up, err = self.beat_once(status, save=False, args=args)
+            self.assertEqual(self.ticket()['comments'][3]['body'],
+                             note(state='working', step='got the answer', time=follow_up), err)
+            self.assertEqual(self.ticket()['labels'], ['ready-for-agent'])
+
+    def test_run_refreshes_ok_at_after_the_initial_heartbeat_before_waiting(self):
+        status = self.load_status_module()
+        now = [100.0]
+        waits = []
+        worker = mock.Mock(pid=9011)
+
+        def slow_beat(_args, _ok_at):
+            now[0] += 0.9
+            return '2030-01-02T03:00:00Z'
+
+        def record_wait(timeout):
+            waits.append(timeout)
+            return 0
+
+        worker.wait.side_effect = record_wait
+        process = mock.Mock(wraps=subprocess, Popen=mock.Mock(return_value=worker),
+                            TimeoutExpired=subprocess.TimeoutExpired)
+        saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+        try:
+            with mock.patch.object(status.time, 'monotonic', side_effect=lambda: now[0]), \
+                    mock.patch.object(status, 'heartbeat', side_effect=slow_beat), \
+                    mock.patch.object(status, 'subprocess', process):
+                code = status.main(['run', '--repo', REPO, '--ticket', '12', '--agent', 'builder', '--note', '104',
+                                    '--every', '1', '--', 'synthetic-command'])
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
+        self.assertEqual(code, 0)
+        self.assertEqual(waits, [1.0])
+
 
 class WakeRepair(Tracker):
 

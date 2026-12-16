@@ -86,6 +86,15 @@ class Repo:
 
 
 class Gate(unittest.TestCase):
+    def test_moving_the_version_still_requires_a_note(self):
+        repo = Repo(self, {'alpha': '0.2.0'})
+        repo.branch()
+        repo.write('skills/alpha/SKILL.md', skill_md('alpha').replace('version:', 'metadata:\n  version:'))
+        repo.commit('move version')
+        code, output = repo.run('check', '--base', 'main')
+        self.assertEqual(code, 1)
+        self.assertIn('`alpha` changed', output[0])
+
 
     def pr(self, change, skills=None):
         repo = Repo(self, skills or {'alpha': '0.2.0', 'beta': '0.2.0'})
@@ -213,7 +222,6 @@ class Release(unittest.TestCase):
         return repo.run('release', '--date', '2026-01-02', *args)
 
     def test_release_updates_only_the_single_frontmatter_version(self):
-        """catches: a mixed or incomplete header causing the wrong release write."""
         repo = Repo(self, {'alpha': '0.2.0', 'beta': '0.2.0'}, plugin='0.2.0')
         repo.note('both', {'alpha': 'patch', 'beta': 'patch'})
         rel = 'skills/beta/SKILL.md'
@@ -228,6 +236,7 @@ class Release(unittest.TestCase):
             self.assertEqual(repo.snapshot(), before)
         repo.write(rel, nested)
         repo.commit('valid header')
+        repo.branch()
         before = repo.snapshot()
         args = ('release', '--date', '2026-01-02')
         code, output = repo.run(*args)
@@ -237,6 +246,8 @@ class Release(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertEqual((repo.dir / rel).read_text(), nested.replace('0.2.0', '0.2.1'))
         self.assertEqual((repo.dir / 'skills/alpha/SKILL.md').read_text(), skill_md('alpha', '0.2.1'))
+        repo.commit('generated bumps')
+        self.assertEqual(repo.run('check', '--base', 'main'), (0, ['changeset check: pass (no skill changed)']))
 
     def test_a_few_fixes_make_a_patch_bundle(self):
         repo = Repo(self, {'alpha': '0.2.0', 'beta': '0.2.0', 'gamma': '0.2.0'}, plugin='0.2.0')

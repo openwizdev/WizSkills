@@ -768,6 +768,14 @@ class On1Proof(unittest.TestCase):
                 state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
                 state.__setitem__('pr_body', 'Part of #8888\n\n<!--\nExample:\nPart of #9001\n-->'),
             )),
+            ('unlinked-pr-heading-multiline-html-comment-example', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888\n\n## Example <!-- template note\nstill comment\n-->\nPart of #9001'),
+            )),
+            ('unlinked-pr-after-close-heading-multiline-comment', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888\n\n<!-- c1\nend --> ## Example <!-- template note\n-->\nPart of #9001'),
+            )),
             ('unlinked-pr-unclosed-html-comment', pr_url, lambda: (
                 state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
                 state.__setitem__('pr_body', 'Part of #8888\n\n<!-- unclosed\nPart of #9001'),

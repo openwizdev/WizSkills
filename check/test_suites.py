@@ -24,7 +24,8 @@ def listed(name):
 
 class CheckSuites(unittest.TestCase):
     def test_every_check_test_runs_in_the_check_suite(self):
-        tests = sorted(p.relative_to(HERE.parent).as_posix() for p in HERE.glob('test*.py'))
+        tests = sorted(p.relative_to(HERE.parent).as_posix() for folder in (HERE, HERE.parent / 'mcp')
+                       for p in folder.glob('test*.py'))
         self.assertIn('check/test_notice.py', tests)
         self.assertEqual(sorted(listed('check')), tests)
 
@@ -582,6 +583,31 @@ def count_test_sh_groups(test_sh, app_identity_count):
 
 
 class SplitSuites(unittest.TestCase):
+    def test_launch_fleet_map_covers_each_group_once(self):
+        """catches: missing groups and unused or oversized shard matrices."""
+        parts = [s for s in run.shards(run.ROOT) if s['name'].startswith('launch-fleet.')]
+        self.assertIn(len(parts), range(8, 11))
+        self.assertEqual({s['env'].get('TEST_SHARD_MAP') for s in parts}, {'check/launch-fleet-shards.map'})
+        script = (HERE.parent / 'skills/launch-fleet/scripts/test.sh').read_text()
+        _, groups = count_test_sh_groups(script, app_identity_fixture_count(HERE.parent))
+        rows = (HERE / 'launch-fleet-shards.map').read_text().splitlines()
+        pairs = [tuple(map(int, row.split())) for row in rows]
+        self.assertEqual(sorted(g for g, k in pairs), list(range(1, len(groups) + 1)))
+        self.assertEqual({k for g, k in pairs}, set(range(1, len(parts) + 1)))
+
+    def test_incomplete_map_stops_before_workers(self):
+        """catches: gaps below the mapped maximum silently dropping groups."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'shard map')
+            for data in ('10000 2\n', '1 2\n1 2\n', '1 3\n', ''):
+                with self.subTest(data=data):
+                    path.write_text(data)
+                    env = dict(run.clean_env(), TEST_SHARD='1/2', TEST_SHARD_MAP=str(path), TEST_JOBS='bad')
+                    result = subprocess.run(['sh', 'skills/launch-fleet/scripts/test.sh'], cwd=HERE.parent,
+                                            env=env, capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn('FAIL TEST_SHARD_MAP', result.stdout)
+
     def test_an_extra_dotted_shard_fails_the_exactly_once_guard(self):
         shards = run.shards(run.ROOT)
         versions = next(c for s in shards if s['name'] == 'check' for c in s['commands']

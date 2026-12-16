@@ -8,6 +8,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from threading import Barrier, BrokenBarrierError
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 
@@ -87,6 +89,32 @@ class Golden(unittest.TestCase):
             self.assertEqual((record['kind'], record['status']), (request['kind'], request['state']))
             kinds.add(record['kind'])
         self.assertEqual(kinds, {'grill_round', 'grill_confirmation', 'spec_confirmation', 'plan_approval'})
+
+    def test_check_overlaps_writers_and_reports_first_failure_in_record_order(self):
+        """catches: serial generation or a faster later failure hiding the first writer error."""
+        gen = load('golden_parallel', GENERATE)
+        target = self.copy()
+        before = on_disk(target)
+        ready = Barrier(2, timeout=5)
+
+        def first():
+            try:
+                ready.wait()
+            except BrokenBarrierError:
+                self.fail('writers did not overlap')
+            raise gen.Refused('first writer')
+
+        def second(work):
+            ready.wait()
+            raise gen.Refused('second writer')
+
+        with patch.object(gen.os, 'cpu_count', return_value=2), patch.object(gen, 'status_notes', first), \
+                patch.object(gen, 'grill_requests', second):
+            with self.assertRaisesRegex(gen.Refused, 'first writer'):
+                gen.check(target)
+        self.assertEqual(on_disk(target), before)
+        self.assertEqual(gen.check(target), 0)
+        self.assertEqual(on_disk(target), before)
 
     def test_committed_fixtures_are_fresh(self):
         result = generate('check')

@@ -537,6 +537,117 @@ class Admit(unittest.TestCase):
         self.assertTrue(out.startswith('stop: '), out)
 
 
+class LatestSources(unittest.TestCase):
+    wait = 'wait: not every required check is green on it: check'
+    base = 'base rule: no merge queue; mergeable: MERGEABLE'
+    queue = 'admit: the merge queue re-tests it on the latest main'
+
+    def job(self, number, result, workflow='CI', app='actions', second=None):
+        return {'__typename': 'CheckRun', 'name': 'check', 'databaseId': number,
+                'status': 'COMPLETED' if result else 'IN_PROGRESS', 'conclusion': result,
+                'startedAt': f'2026-01-01T00:00:{second if second is not None else number:02d}Z',
+                'checkSuite': {'app': {'id': app}, 'workflowRun': {'workflow': {'id': workflow}}}}
+
+    def admit(self, w):
+        return w.run('merge.py', 'admit', REPO, 7, HEAD, 'check')
+
+    def test_each_source_must_pass_on_both_merge_paths(self):
+        old, fail, passed = self.job(1, 'SUCCESS'), self.job(2, 'FAILURE'), self.job(3, 'SUCCESS')
+        for queued in (False, True):
+            ok = self.queue if queued else self.base
+            for runs, want in [
+                ([fail, old], self.wait), ([fail, passed], ok),
+                ([old, fail, self.job(3, 'SUCCESS', workflow='Other')], self.wait),
+                ([fail, self.job(3, 'SUCCESS', app='other')], self.wait),
+                ([fail, passed, self.job(4, 'SUCCESS', workflow='Other')], ok),
+                ([fail, self.job(3, 'SUCCESS', second=1)], self.wait),
+                ([dict(old, startedAt=None), fail, self.job(3, 'SUCCESS', second=1)], self.wait),
+                ([dict(fail, checkSuite=None), dict(passed, checkSuite=None)], self.wait),
+                ([fail, self.job(3, 'SUCCESS', second=2)], ok),
+            ]:
+                with self.subTest(queued=queued, runs=runs, catches='another source or earlier start hides failure'):
+                    w = World(self, pr=pr(isMergeQueueEnabled=queued, checks=runs))
+                    self.assertEqual(self.admit(w), (0, want))
+                    self.assertEqual(w.writes(), [])
+
+    def test_running_source_prevents_enqueue_even_with_a_newer_green_peer(self):
+        for start in (None, '0001-01-01T00:00:00Z', '2026-01-01T00:00:02Z'):
+            with self.subTest(start=start, catches='a busy workflow is hidden by a different workflow'):
+                runs = [self.job(1, 'SUCCESS'), dict(self.job(2, None), startedAt=start),
+                        self.job(3, 'SUCCESS', workflow='Other')]
+                w = World(self, pr=pr(isMergeQueueEnabled=True, checks=runs))
+                project(w, PRINTS)
+                self.assertEqual(self.admit(w), (0, self.wait))
+                self.assertEqual(Merge.merge(self, w, '--ticket', 12),
+                                 (1, 'refused: its required checks are running: check; nothing was enqueued '
+                                     'or recorded, so run it again once they finish'))
+                self.assertEqual(w.writes(), [])
+
+    def test_status_creators_and_check_runs_have_independent_latest_results(self):
+        failed = {'__typename': 'StatusContext', 'context': 'check', 'creator': {'login': 'ci'},
+                  'createdAt': '2026-01-01T00:00:01Z', 'id': 'SC_1', 'state': 'FAILURE'}
+        passed = dict(failed, id='SC_2', state='SUCCESS')
+        for runs, want in [
+            ([passed, failed], self.wait), ([passed, dict(failed, id='SC_3')], self.wait),
+            ([passed, dict(passed, id='SC_3')], self.base),
+            ([failed, dict(passed, createdAt='2026-01-01T00:00:02Z')], self.base),
+            ([passed, dict(failed, creator={'login': 'other'})], self.wait),
+            ([passed, self.job(1, 'SUCCESS')], self.base), ([failed, self.job(1, 'SUCCESS')], self.wait),
+            ([passed, dict(failed, id='SC_2')], self.wait),
+        ]:
+            with self.subTest(runs=runs, catches='mixed kinds, sources or tied statuses misjudge a required name'):
+                self.assertEqual(self.admit(World(self, pr=pr(checks=runs))), (0, want))
+
+    def test_opaque_status_ids_cannot_settle_a_same_second_tie(self):
+        passed = {'__typename': 'StatusContext', 'context': 'check', 'creator': {'login': 'ci'},
+                  'createdAt': '2026-01-01T00:00:01Z', 'id': 'SC_z', 'state': 'SUCCESS'}
+        for state in ('FAILURE', 'ERROR', 'PENDING', 'EXPECTED'):
+            for queued in (False, True):
+                runs = [passed, dict(passed, id='SC_0', state=state)]
+                w = World(self, pr=pr(isMergeQueueEnabled=queued, checks=runs))
+                with self.subTest(state=state, queued=queued, catches='an opaque ID hides a conflicting status'):
+                    self.assertEqual(self.admit(w), (0, self.wait))
+                with self.subTest(state=state, queued=queued, catches='a status tie permits a merge or enqueue'):
+                    project(w, PRINTS)
+                    code, out = Merge.merge(self, w, '--ticket', 12, '--base-rule-checked')
+                    busy = queued and state in ('PENDING', 'EXPECTED')
+                    want = ('refused: its required checks are running: check; nothing was enqueued '
+                            'or recorded, so run it again once they finish' if busy
+                            else 'blocked: ' + self.wait.removeprefix('wait: ') + '; recorded 5001')
+                    self.assertEqual((code, out), (1, want))
+                    self.assertEqual(w.load()['pr']['state'], 'OPEN')
+                    self.assertFalse(w.load()['pr']['isInMergeQueue'])
+                    if busy:
+                        self.assertEqual(w.writes(), [])
+
+    def test_sixty_contexts_and_failed_second_page_retry(self):
+        filler = [dict(self.job(1, 'SUCCESS'), name=f'shard-{i}') for i in range(58)]
+        first = {'nodes': filler[:49] + [self.job(1, 'SUCCESS')], 'hasNextPage': True, 'endCursor': "a ' cursor"}
+        w = World(self, pr=pr(check_pages=[first]))
+        project(w, PRINTS)
+        for pages in ([first], [first, first], [first, {'nodes': None}], [first, {'nodes': [None]}],
+                      [first, {'nodes': []}], [first, {'nodes': [dict(self.job(2, 'SUCCESS'), checkSuite='bad')]}]):
+            with self.subTest(pages=len(pages), catches='a partial rollup permits a merge or records a decision'):
+                w.update(pr=pr(check_pages=pages))
+                code, out = self.admit(w)
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith('wait: '), out)
+                code, out = Merge.merge(self, w, '--ticket', 12, '--base-rule-checked')
+                self.assertEqual(code, 1, out)
+                self.assertEqual(w.writes(), [])
+                self.assertEqual(w.load()['pr']['check_pages'], pages)
+        split = dict(first, nodes=filler[:49] + [self.job(1, 'FAILURE')])
+        w.update(pr=pr(check_pages=[split, {'nodes': filler[49:] + [self.job(2, 'SUCCESS', workflow='Peer')]}]))
+        self.assertEqual(self.admit(w), (0, self.wait))
+        for outcome, want in [('FAILURE', self.wait), ('SUCCESS', self.base)]:
+            second = {'nodes': filler[49:] + [self.job(2, outcome)]}
+            w.update(pr=pr(check_pages=[first, second]))
+            self.assertEqual(self.admit(w), (0, want))
+        self.assertEqual(Merge.merge(self, w, '--ticket', 12, '--base-rule-checked'),
+                         (0, 'merged %s; cost posted 5001' % ('f' * 40)))
+        self.assertEqual(w.load()['pr']['headRefOid'], HEAD)
+
+
 class Merge(unittest.TestCase):
     def merge(self, w, *extra):
         return w.run('merge.py', 'merge', REPO, 7, HEAD, 'check', 'APPROVE 1 and plan approval 2', *extra,

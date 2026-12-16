@@ -95,6 +95,7 @@ check_completed = checks.check_completed
 iso_stamp = checks.iso_stamp
 action_job_id = checks.action_job_id
 group_checks = checks.group_checks
+required_sources = checks.required_sources
 latest_check = checks.latest_check
 
 QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
@@ -107,15 +108,17 @@ QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
     enqueued: timelineItems(itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT], last: 1) {
       nodes { ... on AddedToMergeQueueEvent { id createdAt enqueuer { login } actor { __typename login } } } }
     commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage endCursor }
-      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { status conclusion } }
-        ... on StatusContext { context state createdAt } } } } } } } } } }'''
+      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { status conclusion }
+          checkSuite { app { id slug } workflowRun { workflow { id name } } } }
+        ... on StatusContext { id context state createdAt creator { login } } } } } } } } } } }'''
 CHECKS_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     headRefOid repository { nameWithOwner }
     commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $cursor) {
       pageInfo { hasNextPage endCursor }
-      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { status conclusion } }
-        ... on StatusContext { context state createdAt } } } } } } } } } }'''
+      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { status conclusion }
+          checkSuite { app { id slug } workflowRun { workflow { id name } } } }
+        ... on StatusContext { id context state createdAt creator { login } } } } } } } } } } }'''
 MAX_CHECK_PAGES = 20
 ENQUEUE = '''mutation($id: ID!, $head: GitObjectID!) {
   enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { headCommit { oid } } } }'''
@@ -212,10 +215,34 @@ def check_running(n):
     return n.get('__typename') == 'StatusContext' and n.get('state') in ('PENDING', 'EXPECTED')
 
 
+class IncompleteChecks(Stop):
+    def __init__(self, reason='the pull request checks could not be read'):
+        super().__init__('wait: ' + reason)
+
+
+def check_page(contexts):
+    try:
+        info, nodes = contexts['pageInfo'], contexts['nodes']
+        if type(info['hasNextPage']) is not bool or not isinstance(nodes, list):
+            raise IncompleteChecks()
+        for item in nodes:
+            name = item['name' if check_kind(item) == 'CheckRun' else 'context']
+            if not check_kind(item) or not isinstance(name, str) or not name:
+                raise IncompleteChecks()
+            source = checks.check_source(item)
+            if source and any(part is not None and not isinstance(part, str) for part in source):
+                raise IncompleteChecks()
+        return info, list(nodes)
+    except (KeyError, AttributeError, TypeError):
+        raise IncompleteChecks()
+
+
 def snapshot(repo, number):
     owner, name = repo.split('/')
     value = post.read_json('api', 'graphql', '-f', f'owner={owner}', '-f', f'name={name}', '-F', f'number={number}',
                            '-f', f'query={QUERY}')
+    if isinstance(value, dict) and value.get('errors'):
+        raise IncompleteChecks()
     try:
         r = value['data']['repository']
         main, p = r['defaultBranchRef']['name'], r['pullRequest']
@@ -230,34 +257,30 @@ def snapshot(repo, number):
         if isinstance(contexts, dict):
             head = p.get('headRefOid')
             commit_oid = commit.get('oid')
-            info = contexts.get('pageInfo') or {}
-            nodes = list(contexts.get('nodes') or [])
+            info, nodes = check_page(contexts)
             seen_cursors = set()
             pages = 1
             while info.get('hasNextPage') is True:
                 cursor = info.get('endCursor')
                 if not isinstance(cursor, str) or not cursor or cursor in seen_cursors or pages >= MAX_CHECK_PAGES:
-                    break
+                    raise IncompleteChecks('its head has more checks than one read shows')
                 seen_cursors.add(cursor)
                 nxt = post.read_json('api', 'graphql', '-f', f'owner={owner}', '-f', f'name={name}',
                                      '-F', f'number={number}', '-f', f'cursor={cursor}', '-f', f'query={CHECKS_QUERY}')
                 try:
                     np = nxt['data']['repository']['pullRequest']
-                except (TypeError, KeyError):
-                    raise Stop('stop: the pull request checks could not be read')
-                if not isinstance(np, dict):
-                    raise Stop('stop: the pull request disappeared while reading its checks')
-                nfound = (np.get('repository') or {}).get('nameWithOwner')
+                    nfound = np['repository']['nameWithOwner']
+                    ncommit = np['commits']['nodes'][0]['commit']
+                    info, more = check_page(ncommit['statusCheckRollup']['contexts'])
+                except (AttributeError, TypeError, KeyError, IndexError):
+                    raise IncompleteChecks()
                 if not isinstance(nfound, str) or nfound.casefold() != repo.casefold():
                     raise Stop(f'stop: the pull request read as {nfound}#{number}, not {repo}#{number}; nothing was written')
-                ncommit = ((np.get('commits') or {}).get('nodes') or [{}])[0].get('commit') or {}
                 if np.get('headRefOid') != head or ncommit.get('oid') != commit_oid:
                     raise Stop('stop: the pull request head changed while reading its checks')
-                nctx = (ncommit.get('statusCheckRollup') or {}).get('contexts')
-                if not isinstance(nctx, dict):
-                    raise Stop('stop: the pull request checks could not be read')
-                nodes.extend(nctx.get('nodes') or [])
-                info = nctx.get('pageInfo') or {}
+                if nxt.get('errors') or not more:
+                    raise IncompleteChecks()
+                nodes.extend(more)
                 pages += 1
             contexts['nodes'] = nodes
             contexts['pageInfo'] = info
@@ -330,8 +353,8 @@ def admission(main, p, head, checks):
         return 'wait: its head has more checks than one read shows'
     groups = group_checks(contexts.get('nodes') or [])
     missing = []
-    for c in checks:
-        latest = latest_check(groups.get(c, []))
+    for c, group in required_sources(groups, checks):
+        latest = latest_check(group)
         if latest is None:
             missing.append(c)
         elif check_kind(latest) == 'CheckRun':
@@ -340,7 +363,7 @@ def admission(main, p, head, checks):
         elif latest.get('state') != 'SUCCESS':
             missing.append(c)
     if missing:
-        return 'wait: not every required check is green on it: ' + ', '.join(missing)
+        return 'wait: not every required check is green on it: ' + ', '.join(dict.fromkeys(missing))
     if p['isMergeQueueEnabled'] is True:
         return f'admit: the merge queue re-tests it on the latest {main}'
     if p['isMergeQueueEnabled'] is False:
@@ -353,12 +376,11 @@ def running(p, checks):
     nodes = ((commit.get('statusCheckRollup') or {}).get('contexts') or {}).get('nodes') or []
     groups = group_checks(nodes)
     busy = []
-    for c in checks:
-        group = groups.get(c, [])
+    for c, group in required_sources(groups, checks):
         latest = latest_check(group)
         if check_running(latest) if latest is not None else any(check_running(n) for n in group):
             busy.append(c)
-    return busy
+    return list(dict.fromkeys(busy))
 
 
 def enqueue(p, head):
@@ -1495,7 +1517,10 @@ def main(argv):
         if verb == 'read' and not rest:
             print(where(*snapshot(repo, number), head))
         elif verb == 'admit' and not rest:
-            print(admission(*snapshot(repo, number), head, checks))
+            try:
+                print(admission(*snapshot(repo, number), head, checks))
+            except IncompleteChecks as outcome:
+                print(outcome)
         elif verb == 'cost' and len(rest) == 1 and TICKET.fullmatch(rest[0]):
             print(cost(repo, number, head, rest[0], extra))
         elif verb == 'settle' and len(rest) == 1 and TICKET.fullmatch(rest[0]):

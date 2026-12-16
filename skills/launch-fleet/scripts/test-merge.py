@@ -599,14 +599,20 @@ class LatestSources(unittest.TestCase):
         first = {'nodes': filler[:49] + [self.job(1, 'SUCCESS')], 'hasNextPage': True, 'endCursor': "a ' cursor"}
         w = World(self, pr=pr(check_pages=[first]))
         project(w, PRINTS)
-        for pages in ([first], [first, {'nodes': None}], [first, {'nodes': [None]}]):
+        for pages in ([first], [first, first], [first, {'nodes': None}], [first, {'nodes': [None]}],
+                      [first, {'nodes': []}], [first, {'nodes': [dict(self.job(2, 'SUCCESS'), checkSuite='bad')]}]):
             with self.subTest(pages=len(pages), catches='a partial rollup permits a merge or records a decision'):
                 w.update(pr=pr(check_pages=pages))
-                self.assertTrue(self.admit(w)[1].startswith('wait: '))
+                code, out = self.admit(w)
+                self.assertEqual(code, 0, out)
+                self.assertTrue(out.startswith('wait: '), out)
                 code, out = Merge.merge(self, w, '--ticket', 12, '--base-rule-checked')
                 self.assertEqual(code, 1, out)
                 self.assertEqual(w.writes(), [])
                 self.assertEqual(w.load()['pr']['check_pages'], pages)
+        split = dict(first, nodes=filler[:49] + [self.job(1, 'FAILURE')])
+        w.update(pr=pr(check_pages=[split, {'nodes': filler[49:] + [self.job(2, 'SUCCESS', workflow='Peer')]}]))
+        self.assertEqual(self.admit(w), (0, self.wait))
         for outcome, want in [('FAILURE', self.wait), ('SUCCESS', self.base)]:
             second = {'nodes': filler[49:] + [self.job(2, outcome)]}
             w.update(pr=pr(check_pages=[first, second]))

@@ -212,6 +212,18 @@ class QuotaRetirementTest(unittest.TestCase):
                 self.assertEqual(result.stderr, '')
                 self.assertEqual(calls, [])
 
+    def test_request_size_and_resource_limit_errors_are_not_archived_or_recorded(self):
+        for text in (
+            'Provider error: input token limit exceeded.',
+            "You've hit your daily limit for file uploads. Try again in 24h.",
+        ):
+            with self.subTest(text=text):
+                result, calls = self.retire(text, 'archived', '--now', str(NOW))
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stdout.strip(), 'ok')
+                self.assertEqual(result.stderr, '')
+                self.assertEqual(calls, [])
+
 
 SYNTHETIC_ROOM_CLI = """#!{python}
 import json

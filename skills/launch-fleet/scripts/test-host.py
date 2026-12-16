@@ -568,6 +568,37 @@ def answers(p, **modes):
             HERE / 'fixtures/driver.py'))
 
 
+def sequence_driver(p, host, steps, script=None, effort=False):
+    state = p.dir / ('seq-%s.txt' % host)
+    state.write_text('0')
+    runner = p.dir / ('seq-%s.py' % host)
+    target = script or (HERE / 'fixtures/driver.py')
+    runner.write_text(
+        'import json, os, runpy, sys\n'
+        'steps = %r\n'
+        'if len(sys.argv) > 1 and sys.argv[1] == "start":\n'
+        '    n = int(open(%r).read())\n'
+        '    open(%r, "w").write(str(n + 1))\n'
+        '    step = steps[min(n, len(steps) - 1)]\n'
+        '    if step == "full":\n'
+        '        os.environ["FAKE_DRIVER_MODE"] = "refuse"\n'
+        '        os.environ["FAKE_DRIVER_NEXT"] = %r\n'
+        '    elif step:\n'
+        '        os.environ["FAKE_DRIVER_MODE"] = step\n'
+        '        os.environ.pop("FAKE_DRIVER_NEXT", None)\n'
+        '    else:\n'
+        '        os.environ.pop("FAKE_DRIVER_MODE", None)\n'
+        '        os.environ.pop("FAKE_DRIVER_NEXT", None)\n'
+        'runpy.run_path(%r, run_name="__main__")\n'
+        % (list(steps), str(state), str(state), FULL, str(target))
+    )
+    prefix = 'FAKE_DRIVER_HOST=%s' % host + (' FAKE_EFFORT_MODE=takes' if effort else '')
+    driver = p.dir / 'adapters' / host / 'driver'
+    driver.parent.mkdir(parents=True, exist_ok=True)
+    driver.write_text('#!/bin/sh\n%s exec "%s" -I "%s" "$@"\n' % (prefix, sys.executable, runner))
+    driver.chmod(0o755)
+
+
 class Overflow(unittest.TestCase):
 
     def test_a_full_first_host_passes_the_start_to_the_next_and_the_run_is_saved_there(self):
@@ -766,6 +797,20 @@ class Overflow(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('unknown: #7 started on boat but its run was not saved', out)
         self.assertEqual(p.runs.read_bytes(), before)
+
+    def test_a_full_answer_on_retry_after_an_ordinary_refusal_never_spills(self):
+        for name, steps in (('second try full', ('refuse', 'full', 'full')),
+                            ('third try full', ('refuse', 'refuse', 'full'))):
+            with self.subTest(name):
+                p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
+                sequence_driver(p, 'local', steps)
+                code, out, _ = p.host('start', REPO, 7, 'claude', 'm')
+                self.assertEqual((code, out), (1, "%s: the local driver refused #7's start 3 times; next: %s"
+                                               % (STOPPED, FULL)))
+                self.assertEqual([(c['host'], c['command']) for c in p.calls()], [('local', 'start')] * 3)
+                self.assertIsNone(p.saved())
+                self.assertEqual(p.fleet_notes(), [STOPPED])
+                self.assertEqual([first for first, _ in p.failures()], [MARK])
 
 
 class Version(unittest.TestCase):
@@ -1256,6 +1301,32 @@ class Roster(unittest.TestCase):
         self.assertEqual([(c['host'], c['command']) for c in p.calls()],
                          [('local', 'version'), ('local', 'start'), ('boat', 'version')])
         self.assertEqual(p.saved(), None)
+
+    def test_roster_full_on_retry_after_an_ordinary_refusal_never_spills(self):
+        with self.subTest('first candidate retry full'):
+            p, repo = self.project('full', ('local', 'boat', 'cloudroom'))
+            sequence_driver(p, 'local', ('refuse', 'full', 'full'), script=EFFORT / 'driver.py', effort=True)
+            code, out, _ = p.host('start', repo, 3102, 'claude', 'claude-opus-5-5', '--row', 'Builder')
+            self.assertEqual((code, out), (1, "%s: the local driver refused #3102's start 3 times; next: %s"
+                                           % (STOPPED, FULL)))
+            self.assertEqual([(c['host'], c['command']) for c in p.calls() if c['command'] == 'start'],
+                             [('local', 'start')] * 3)
+            self.assertIsNone(p.saved())
+            self.assertEqual(p.fleet_notes(3102), [STOPPED])
+            self.assertEqual([first for first, _ in p.failures(3102)], [MARK])
+
+        with self.subTest('second candidate after full retry full'):
+            p2, repo2 = self.project('full-then-failed', ('local', 'boat', 'boat-spare', 'cloudroom'))
+            roster_answers(p2, local='full')
+            sequence_driver(p2, 'boat', ('refuse', 'refuse', 'full'), script=EFFORT / 'driver.py', effort=True)
+            code2, out2, _ = p2.host('start', repo2, 3302, 'claude', 'claude-opus-5-5', '--row', 'Builder')
+            self.assertEqual((code2, out2), (1, "%s: the boat driver refused #3302's start 3 times; next: %s"
+                                             % (STOPPED, FULL)))
+            self.assertEqual([(c['host'], c['command']) for c in p2.calls() if c['command'] == 'start'],
+                             [('local', 'start'), ('boat', 'start'), ('boat', 'start'), ('boat', 'start')])
+            self.assertIsNone(p2.saved())
+            self.assertEqual(p2.fleet_notes(3302), [STOPPED])
+            self.assertEqual([first for first, _ in p2.failures(3302)], [MARK])
 
 
 class Effort(unittest.TestCase):

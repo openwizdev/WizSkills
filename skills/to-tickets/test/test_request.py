@@ -361,6 +361,8 @@ class DecisionRequest(unittest.TestCase):
             {**internal_closed_rows[1], 'blocked_by': [{'number': 902, 'state': 'OPEN'}]},
         ])
         wrong_spec = make_graph(901, rows, source={'kind': 'spec', 'spec': 999})
+        bool_spec = make_graph(901, rows, source={'kind': 'spec', 'spec': True})
+        wrong_parent = make_graph(901, [{**rows[0], 'parent': 999}, rows[1]])
         board_graph = make_graph(901, rows, source={'kind': 'board'})
         bad_date = make_graph(901, rows, read_at='2026-02-30T00:00:00Z')
         bad_state = make_graph(901, [
@@ -372,6 +374,8 @@ class DecisionRequest(unittest.TestCase):
             ('inconsistent_external', dict(META, tickets=meta_tickets), rev, inconsistent_external),
             ('inconsistent_internal', internal_meta, internal_rev, inconsistent_internal),
             ('wrong_spec', dict(META, tickets=meta_tickets), rev, wrong_spec),
+            ('bool_spec', dict(META, tickets=meta_tickets), rev, bool_spec),
+            ('wrong_parent', dict(META, tickets=meta_tickets), rev, wrong_parent),
             ('board_graph', dict(META, tickets=meta_tickets), rev, board_graph),
             ('bad_date', dict(META, tickets=meta_tickets), rev, bad_date),
             ('bad_state', dict(META, tickets=meta_tickets), rev, bad_state),

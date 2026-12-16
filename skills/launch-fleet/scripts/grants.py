@@ -240,10 +240,13 @@ COMMENT_URL = re.compile(
     r'^https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)#issuecomment-([1-9][0-9]*)$',
     re.I)
 COMMENT_REF_ID = re.compile(r'^(?:issue)?comment:([A-Za-z0-9_=-]+)$', re.I)
-TICKET_LINK = re.compile(
-    r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part of)\b:?\s+'
-    r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b'
-    r'|([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#(\d+)\b)', re.I)
+STANDALONE_PART_OF = re.compile(
+    r'^[ ]{0,3}(?:\*\*Part of:?\*\*|Part of:?)\s+'
+    r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)'
+    r'|([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#([1-9][0-9]*))\.?[ \t]*$', re.I)
+TICKET_REF = re.compile(
+    r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)\b'
+    r'|(?<![A-Za-z0-9_.-])([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#([1-9][0-9]*)\b)', re.I)
 
 POLICY_QUERY = '''query($owner: String!, $name: String!, $expression: String!) {
   repository(owner: $owner, name: $name) {
@@ -741,14 +744,39 @@ def extract_grant_comment_ref(grant, comment_ref=None):
 def _linked_tickets_from_pr(repo, body, closing_nodes):
     refs = []
     for node in closing_nodes or ():
-        if type(node) is dict and type(node.get('number')) is int:
+        if type(node) is dict and type(node.get('number')) is int and node['number'] > 0:
             nwo = ((node.get('repository') or {}).get('nameWithOwner') or '')
             if type(nwo) is str and REPO_NAME.fullmatch(nwo):
                 refs.append({'repository': nwo.lower(), 'number': node['number']})
-    for m in TICKET_LINK.finditer(body or ''):
-        r = (m.group(1) or m.group(3) or repo).lower()
-        n = int(m.group(2) or m.group(4))
-        refs.append({'repository': r, 'number': n})
+    lines = (body or '').splitlines()
+    part_of_refs, part_of_lines = [], set()
+    in_fence = False
+    for idx, line in enumerate(lines):
+        if re.match(r'^\s*(```|~~~)', line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if line.startswith('## '):
+            break
+        m = STANDALONE_PART_OF.match(line)
+        if m:
+            r = (m.group(1) or m.group(3) or repo).lower()
+            n = int(m.group(2) or m.group(4))
+            part_of_refs.append((r, n))
+            part_of_lines.add(idx)
+    if part_of_refs:
+        negated = set()
+        for idx, line in enumerate(lines):
+            if idx in part_of_lines or not PROTECTED_F4_NEGATION.search(line):
+                continue
+            for rm in TICKET_REF.finditer(line):
+                r = (rm.group(1) or rm.group(3) or repo).lower()
+                n = int(rm.group(2) or rm.group(4))
+                negated.add((r, n))
+        for r, n in part_of_refs:
+            if (r, n) not in negated:
+                refs.append({'repository': r, 'number': n})
     seen, out = set(), []
     for item in refs:
         key = (item['repository'], item['number'])

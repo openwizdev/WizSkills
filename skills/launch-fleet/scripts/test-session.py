@@ -38,6 +38,25 @@ MODELS = ('## Models\n\n| Role | Harness | Model | Effort | `room-cli thread spa
 FLEET_MD = ('# Fleet settings\n\n' + MODELS % ('Codex', 'codex') + '## CI checks\n\n| Check | Runs |\n| --- | --- |\n'
             '| `check` | everything |\n\n'
             '## GitHub identity\n\n| Setting | Value |\n| --- | --- |\n| Record authors | `synthetic-owner` |\n')
+SPEC_GOAL = 'Synthetic fleets keep every review on the approved goal.'
+SPEC_BODY = '## Goal\n\n' + SPEC_GOAL + '\n\n## Tickets\n\n- [ ] #5 synthetic 5\n'
+SPEC_SHA = '736e85d3b0b8b92e3abf1062b3f2bc121429d101b3a4b4421d2bbab434bf4d1a'  # unticked sha256 of SPEC_BODY + newline
+STALE_SHA = 'f' * 64
+GOAL_OPENING = 'Spec goal (verbatim from the approved spec, sha256 %s):\n%s\n\n' % (SPEC_SHA, SPEC_GOAL)
+
+
+def plan_approval(*digests, spec=SPEC):
+    """A machine plan approval of spec #7 whose revision text names the given spec digests (#6001)."""
+    return ('**Machine plan approval, 2026-01-01, revision 1:** links, relies, sizes, width and owned paths passed.\n'
+            'Grill confirmed: https://github.com/%s/issues/1#issuecomment-1\n\n'
+            'Checks: 1 tickets; links 0; relies 0; sizes S 1, M 0, L 0; width: chain 1, widest 1; owned paths 1.\n\n'
+            '| Ticket | Title | Blocked by | Label |\n| --- | --- | --- | --- |\n'
+            '| #5 | synthetic 5 | none | ready-for-agent |\n\nFingerprint: `%s`\n\n'
+            '<details><summary>Revision text</summary>\n\n```text\nplan-graph revision v2\n%s'
+            'ticket #5 blocked-by none body sha256 %s title synthetic 5\n```\n\n</details>'
+            % (REPO, 'e' * 64, ''.join('spec #%s body sha256 %s\n' % (spec, d) for d in digests), 'd' * 64))
+
+
 _spec = importlib.util.spec_from_file_location('session_test_status', HERE / 'status.py')
 status = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(status)
@@ -125,6 +144,8 @@ with world() as w:
         if rest[1] in w.get('incomplete_threads', []):
             out([page, None])
         out([page] if '--slurp' in args else page)
+    if rest[0] == 'issues' and len(rest) == 2 and method == 'GET' and rest[1] in w.get('issues', {}):
+        out(w['issues'][rest[1]])
     if rest[:2] == ['issues', 'comments']:
         n, c = next((n, c) for n, items in w['comments'].items() for c in items if c['id'] == int(rest[2]))
         if method == 'PATCH':
@@ -307,8 +328,11 @@ class Session(unittest.TestCase):
             self.program(self.home / 'bin' / name, 'import sys\nsys.exit(0)\n')
         driver.chmod(0o755)
         self.world = self.home / 'world.json'
+        approval = {'id': 50, 'body': plan_approval(SPEC_SHA), 'user': {'login': 'synthetic-owner'},
+                    'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-01T00:00:00Z'}
         self.world.write_text(json.dumps({'repo': REPO, 'me': 'synthetic-owner', 'fleet_md': FLEET_MD,
-                                          'next_id': 100, 'comments': {}, 'tickets': {}, 'prs': {},
+                                          'issues': {SPEC: {'number': int(SPEC), 'body': SPEC_BODY}},
+                                          'next_id': 100, 'comments': {SPEC: [approval]}, 'tickets': {}, 'prs': {},
                                           'branches': {}, 'questions': [], 'spec': SPEC, 'spec_open': True,
                                           'queue': False, 'every_hide': [], 'blocked': {}, 'budget': 5000,
                                           'jobs': [], 'backoff': {}, 'bare': False, 'failing': [],
@@ -480,6 +504,65 @@ class Session(unittest.TestCase):
                                                          '--base-rule-checked'])
         self.assertIn('#12 merged', out)
         self.assertIn('session: done: spec done #7: every planned ticket is done; no follow-ups\n', out)
+
+    def finished_build(self):
+        self.tickets(5)
+        self.comment(5, 'launch-fleet: start checked, branch room/5-synthetic')
+        self.note(5, 'builder', pr=12)
+        self.green(12, 5)
+
+    def test_a_normal_launch_opens_the_reviewer_brief_with_the_verified_goal(self):
+        """catches: session.py asking brief.py for a reviewer brief without the approved spec and its digest, so the
+        review is refused or starts without the goal; or taking the digest from an older or foreign approval."""
+        self.comment(SPEC, plan_approval(SPEC_SHA, spec='8'))
+        self.comment(SPEC, 'synthetic discussion naming spec #7 body sha256 %s' % STALE_SHA)
+        self.change(lambda w: w['comments'][SPEC].insert(0, {
+            'id': 40, 'body': plan_approval(STALE_SHA), 'user': {'login': 'synthetic-owner'},
+            'created_at': '2025-12-31T00:00:00Z', 'updated_at': '2025-12-31T00:00:00Z'}))
+        self.change(lambda w: w['comments'][SPEC].append({
+            'id': 999, 'body': plan_approval(STALE_SHA), 'user': {'login': 'synthetic-stranger'},
+            'created_at': stamp(), 'updated_at': stamp()}))
+        self.change(lambda w: w['comments'][SPEC].sort(key=lambda c: c['id']))
+        self.comment(SPEC, plan_approval(SPEC_SHA))
+        self.finished_build()
+        process = self.session()
+        self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith('launch-fleet: review started'),
+                   'the reviewer', process)
+        record = self.records(12)[0]
+        self.assertEqual(record.split('\n')[1], 'Driver review: other-family')
+        self.assertTrue(record.split('\n\n', 1)[1].startswith(GOAL_OPENING), record)
+        self.assertIn('You are the reviewer for pull request %s#12 at %s.' % (REPO, HEAD), record)
+        process.send_signal(signal.SIGINT)
+        self.ended(process, 130)
+
+    def test_without_one_verified_approved_spec_no_review_is_claimed(self):
+        """catches: a review claimed or started when the spec thread read is incomplete, the latest approval records
+        no spec digest or two, or the spec changed after approval; and a refusal that loses the spec's records."""
+        cases = (
+            ('incomplete', lambda w: w.update(incomplete_threads=[SPEC]), 'could not be read', None),
+            ('no digest', lambda w: w['comments'][SPEC].append({
+                'id': 60, 'body': '**Plan graph approved by synthetic-owner, 2026-01-02, revision 2:**\n\n'
+                'Fingerprint: `%s`' % ('e' * 64), 'user': {'login': 'synthetic-owner'},
+                'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
+             'records no spec #7 digest', None),
+            ('two digests', lambda w: w['comments'][SPEC].append({
+                'id': 60, 'body': plan_approval(SPEC_SHA, STALE_SHA), 'user': {'login': 'synthetic-owner'},
+                'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
+             'records 2 spec #7 digests', None),
+            ('edited', lambda w: w['issues'][SPEC].update(body=SPEC_BODY + 'Edited after approval.\n'),
+             'edited after approval', None),
+        )
+        for name, edit, said, _ in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                self.finished_build()
+                self.change(edit)
+                before = json.loads(self.world.read_text())['comments'][SPEC]
+                out = self.ended(self.session('--idle', '5'), 3 if name != 'incomplete' else 4)
+                self.assertIn(said, out)
+                self.assertEqual(self.starts(), [])
+                self.assertEqual(self.records(12), [])
+                self.assertEqual(json.loads(self.world.read_text())['comments'][SPEC], before)
 
     def test_an_inherited_gh_repo_never_names_another_repository_in_the_review_claim(self):
         self.tickets(5)

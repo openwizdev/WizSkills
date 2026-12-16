@@ -392,6 +392,125 @@ class Scope(Case):
         self.assertEqual(code, 2)
         self.assertIn('cannot read', err)
 
+    def base_fleet(self, text):
+        self.write('docs/agents/fleet.md', text)
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'base fleet')
+        self.git('push', '-q', 'origin', 'HEAD:main')
+        self.git('fetch', '-q', 'origin')
+
+    def grant(self, *lines):
+        return [('example[bot]', START)] + list(lines)
+
+    def comment_reads(self):
+        return [c[-1] for c in self.load()['calls'] if c[:1] == ['api'] and c[-1].endswith('/comments')]
+
+    def test_scope_counts_a_record_author_f4_grant_on_the_ticket_only(self):
+        # catches: scope ignoring a ticket grant check.py honours, or honouring one check.py's
+        # trust rules (record author, this ticket, this repository) would not.
+        self.write('notes/granted.md', 'x\n')
+        self.commit()
+        grant = '**F4 supporting edit granted:** `notes/granted.md`'
+        self.comments(41, *self.grant(('owner-1', grant)))
+        code, out, err = self.run_ticket('scope', REPO, '41')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+        self.assertIn('supporting: notes/granted.md (F4 grant)', out.splitlines())
+        self.assertEqual(self.comment_reads(), [f'repos/{REPO}/issues/41/comments'])
+        self.comments(41, *self.grant(('owner-1', f'{grant} in `{REPO}`')))
+        code, out, err = self.run_ticket('scope', REPO, '41')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+        refused = {
+            'a pull request comment': (self.grant(), {'7': [('owner-1', grant)]}),
+            'another issue': (self.grant(), {'42': [('owner-1', grant)]}),
+            'an author outside Record authors': (self.grant(('stranger', grant)), {}),
+            'another repository': (self.grant(('owner-1', f'{grant} in `example/elsewhere`')), {}),
+            'another repository unquoted': (self.grant(('owner-1', f'{grant} in example/elsewhere')), {}),
+            'the marker quoted inside a line': (self.grant(('owner-1', f'Body: {grant}')), {}),
+            'two paths on the line': (self.grant(('owner-1', f'{grant} and `src/other.py`')), {}),
+            'a deleted author': (self.grant((None, grant)), {}),
+        }
+        for name, (ticket_comments, elsewhere) in refused.items():
+            with self.subTest(name):
+                self.comments(41, *ticket_comments)
+                for number, items in elsewhere.items():
+                    self.comments(int(number), *items)
+                code, out, err = self.run_ticket('scope', REPO, '41')
+                self.assertEqual(code, 1, out + err)
+                self.assertIn('OUT: notes/granted.md', out.splitlines())
+                self.assertEqual(last(out), 'scope: 1 path(s) outside the owned paths: ask first')
+                self.assertTrue(all(p.endswith('/issues/41/comments') for p in self.comment_reads()))
+                for number in elsewhere:
+                    self.comments(int(number))
+
+    def test_scope_counts_fleet_md_supporting_edits_at_the_base_only(self):
+        # catches: scope ignoring fleet.md's standing supporting edits, widening a folder rule to
+        # other tickets' files, counting a bullet that is not a numbered item, or reading the head's
+        # fleet.md, which the pull request itself can change.
+        self.base_fleet(FLEET + '\n## Supporting edits\n\n'
+                        '1. **Its changelog line** as `changes/<ticket>.md`.\n'
+                        '2. **Its own changeset** under `.changeset/`, naming only its skills.\n'
+                        '- `docs/bullet.md` is not a numbered item.\n')
+        value = issue()
+        value['milestone'] = {'title': '0.2.0'}
+        self.set_issue(41, value)
+        self.write('changes/41.md', 'x\n')
+        self.write('.changeset/41-scope.md', 'x\n')
+        self.commit()
+        code, out, err = self.run_ticket('scope', REPO, '41')
+        self.assertEqual((code, last(out)), (0, 'scope: ok'), out + err)
+        self.assertIn('supporting: changes/41.md (fleet.md)', out.splitlines())
+        self.assertIn('supporting: .changeset/41-scope.md (fleet.md)', out.splitlines())
+        self.assertEqual(self.comment_reads(), [])
+        self.write('.changeset/410-other.md', 'x\n')
+        self.write('.changeset/42-other.md', 'x\n')
+        self.write('.changeset/sub/41-deep.md', 'x\n')
+        self.write('docs/bullet.md', 'x\n')
+        self.write('docs/head-only.md', 'x\n')
+        self.write('docs/agents/fleet.md', FLEET + '\n## Supporting edits\n\n'
+                   '1. **Anything** in `docs/head-only.md`, `.changeset/` and `docs/bullet.md`.\n')
+        self.commit()
+        code, out, err = self.run_ticket('scope', REPO, '41')
+        self.assertEqual(code, 1, out + err)
+        for path in ('.changeset/410-other.md', '.changeset/42-other.md', '.changeset/sub/41-deep.md',
+                     'docs/bullet.md', 'docs/head-only.md', 'docs/agents/fleet.md'):
+            self.assertIn(f'OUT: {path}', out.splitlines())
+        self.assertIn('supporting: changes/41.md (fleet.md)', out.splitlines())
+        self.assertEqual(last(out), 'scope: 6 path(s) outside the owned paths: ask first')
+
+    def test_scope_grants_fail_closed_on_untrusted_or_unreadable_sources(self):
+        # catches: a missing or malformed Record authors row, or a failed comment read, still
+        # admitting a granted path or printing scope: ok.
+        self.write('notes/granted.md', 'x\n')
+        self.commit()
+        self.comments(41, *self.grant(('owner-1', '**F4 supporting edit granted:** `notes/granted.md`')))
+        with self.subTest('a failed comment read stops the scope'):
+            self.update(rest_rate_limit=True)
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 3, out + err)
+            self.assertNotIn('scope: ok', out.splitlines())
+            self.assertNotIn('supporting: notes/granted.md (F4 grant)', out.splitlines())
+            self.update(rest_rate_limit=False)
+        with self.subTest('a malformed Record authors row trusts no grant'):
+            self.base_fleet('# Fleet\n\n## GitHub identity\n\n| Record authors | owner-1 |\n')
+            self.write('notes/granted.md', 'y\n')
+            self.commit()
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('OUT: notes/granted.md', out.splitlines())
+            self.assertIn('scope: note: malformed Record authors row: no F4 grant is trusted', out.splitlines())
+        with self.subTest('no fleet.md at the base trusts no grant'):
+            self.git('rm', '-q', 'docs/agents/fleet.md')
+            self.git('commit', '-q', '-m', 'drop fleet')
+            self.git('push', '-q', 'origin', 'HEAD:main')
+            self.git('fetch', '-q', 'origin')
+            self.write('notes/granted.md', 'z\n')
+            self.commit()
+            code, out, err = self.run_ticket('scope', REPO, '41')
+            self.assertEqual(code, 1, out + err)
+            self.assertIn('OUT: notes/granted.md', out.splitlines())
+            self.assertIn('scope: note: no docs/agents/fleet.md at origin/main: no F4 grant is trusted',
+                          out.splitlines())
+
 
 SIZED = BODY.replace('Ticket X1 of spec #40.', 'Ticket X1 of spec #40. Size: S.')
 S_PLAN = 'S: about 200 lines and 10 files'

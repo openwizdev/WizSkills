@@ -44,7 +44,6 @@ GOAL_PREFIX = 'Spec goal (verbatim from the approved spec, sha256 %s):\nSyntheti
 
 
 def with_spec(args):
-    """A goal kind's arguments with the approved synthetic spec right after the kind (#6001)."""
     args = [str(a) for a in args]
     if args and args[0] in GOAL_KINDS and '--spec' not in args and '--spec-hash' not in args:
         return [args[0], '--spec', str(APPROVED_SPEC), '--spec-hash', APPROVED_HASH, *args[1:]]

@@ -40,13 +40,19 @@ FLEET_MD = ('# Fleet settings\n\n' + MODELS % ('Codex', 'codex') + '## CI checks
             '## GitHub identity\n\n| Setting | Value |\n| --- | --- |\n| Record authors | `synthetic-owner` |\n')
 SPEC_GOAL = 'Synthetic fleets keep every review on the approved goal.'
 SPEC_BODY = '## Goal\n\n' + SPEC_GOAL + '\n\n## Tickets\n\n- [ ] #5 synthetic 5\n'
-SPEC_SHA = '736e85d3b0b8b92e3abf1062b3f2bc121429d101b3a4b4421d2bbab434bf4d1a'  # unticked sha256 of SPEC_BODY + newline
+SPEC_SHA = '736e85d3b0b8b92e3abf1062b3f2bc121429d101b3a4b4421d2bbab434bf4d1a'
 STALE_SHA = 'f' * 64
 GOAL_OPENING = 'Spec goal (verbatim from the approved spec, sha256 %s):\n%s\n\n' % (SPEC_SHA, SPEC_GOAL)
 
 
+def catches(reason):
+    def mark(fn):
+        fn.catches = reason
+        return fn
+    return mark
+
+
 def plan_approval(*digests, spec=SPEC):
-    """A machine plan approval of spec #7 whose revision text names the given spec digests (#6001)."""
     return ('**Machine plan approval, 2026-01-01, revision 1:** links, relies, sizes, width and owned paths passed.\n'
             'Grill confirmed: https://github.com/%s/issues/1#issuecomment-1\n\n'
             'Checks: 1 tickets; links 0; relies 0; sizes S 1, M 0, L 0; width: chain 1, widest 1; owned paths 1.\n\n'
@@ -512,9 +518,9 @@ class Session(unittest.TestCase):
         self.note(5, 'builder', pr=12)
         self.green(12, 5)
 
+    @catches('catches: session.py asking brief.py for a reviewer brief without the approved spec and its digest, '
+             'so the review is refused or starts without the goal; or taking the digest from an older or foreign approval.')
     def test_a_normal_launch_opens_the_reviewer_brief_with_the_verified_goal(self):
-        """catches: session.py asking brief.py for a reviewer brief without the approved spec and its digest, so the
-        review is refused or starts without the goal; or taking the digest from an older or foreign approval."""
         self.comment(SPEC, plan_approval(SPEC_SHA, spec='8'))
         self.comment(SPEC, 'synthetic discussion naming spec #7 body sha256 %s' % STALE_SHA)
         self.change(lambda w: w['spec_records'][SPEC].insert(0, {
@@ -535,24 +541,26 @@ class Session(unittest.TestCase):
         process.send_signal(signal.SIGINT)
         self.ended(process, 130)
 
+    @catches('catches: a review claimed or started when the spec thread or body read is incomplete, the latest '
+             'approval records no spec digest or two, or the spec changed after approval; or a refusal that loses '
+             'existing spec records or prevents a safe retry.')
     def test_without_one_verified_approved_spec_no_review_is_claimed(self):
-        """catches: a review claimed or started when the spec thread read is incomplete, the latest approval records
-        no spec digest or two, or the spec changed after approval; and a refusal that loses the spec's records."""
         cases = (
-            ('incomplete', lambda w: w.update(incomplete_threads=[SPEC]), 'could not be read', None),
+            ('incomplete', lambda w: w.update(incomplete_threads=[SPEC]), 'could not be read', 2),
+            ('unreadable body', lambda w: w['issues'][SPEC].update(body=None), "spec #7's body could not be read", 2),
             ('no digest', lambda w: w['spec_records'][SPEC].append({
                 'id': 60, 'body': '**Plan graph approved by synthetic-owner, 2026-01-02, revision 2:**\n\n'
                 'Fingerprint: `%s`' % ('e' * 64), 'user': {'login': 'synthetic-owner'},
                 'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
-             'records no spec #7 digest', None),
+             'records no spec #7 digest', 3),
             ('two digests', lambda w: w['spec_records'][SPEC].append({
                 'id': 60, 'body': plan_approval(SPEC_SHA, STALE_SHA), 'user': {'login': 'synthetic-owner'},
                 'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
-             'records 2 spec #7 digests', None),
+             'records 2 spec #7 digests', 3),
             ('edited', lambda w: w['issues'][SPEC].update(body=SPEC_BODY + 'Edited after approval.\n'),
-             'edited after approval', None),
+             'edited after approval', 3),
         )
-        for name, edit, said, _ in cases:
+        for name, edit, said, expected_code in cases:
             with self.subTest(case=name):
                 self.setUp()
                 self.finished_build()
@@ -560,11 +568,19 @@ class Session(unittest.TestCase):
                 before = json.loads(self.world.read_text())['spec_records'], self.records(SPEC)
                 process = self.session('--idle', '5')
                 out, err = process.communicate(timeout=30)
-                self.assertEqual(process.returncode, 2 if name == 'incomplete' else 3, out + err)
+                self.assertEqual(process.returncode, expected_code, out + err)
                 self.assertIn(said, out + err)
                 self.assertEqual(self.starts(), [])
                 self.assertEqual(self.records(12), [])
                 self.assertEqual((json.loads(self.world.read_text())['spec_records'], self.records(SPEC)), before)
+                if name == 'unreadable body':
+                    self.change(lambda w: w['issues'][SPEC].update(body=SPEC_BODY))
+                    retry = self.session()
+                    self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+                        'launch-fleet: review started'), 'retry reviewer', retry)
+                    self.assertTrue(self.records(12)[0].split('\n\n', 1)[1].startswith(GOAL_OPENING))
+                    retry.send_signal(signal.SIGINT)
+                    self.ended(retry, 130)
 
     def test_an_inherited_gh_repo_never_names_another_repository_in_the_review_claim(self):
         self.tickets(5)

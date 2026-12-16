@@ -834,7 +834,6 @@ class Session:
         return found
 
     def approved_spec(self):
-        """The spec's body and the digest its latest record-author plan approval records, for brief.py (#6001)."""
         approvals = [c for c in self.thread(self.spec) if c['body'].lstrip().startswith(PLAN_APPROVAL)]
         if not approvals or not all(type(c.get('id')) is int for c in approvals):
             raise NeedsYou('spec #%s has no readable plan approval to take the approved spec from' % self.spec)

@@ -102,6 +102,7 @@
   {"path": "skills/launch-fleet/scripts/ping.py", "call": "gh api", "site": "e08b8bf850da7fbd-1", "reason": "owner-started: read the GitHub records for a requested fleet ping"},
   {"path": "skills/launch-fleet/scripts/post.py", "call": "gh (delegated arguments)", "site": "3b988a17db7747db-1", "reason": "owner-started: write and verify approved fleet records through GitHub"},
   {"path": "skills/launch-fleet/scripts/post.py", "call": "gh api", "site": "9cded494b7ac55dc-1", "reason": "owner-started: write and verify approved fleet records through GitHub"},
+  {"path": "skills/launch-fleet/scripts/quota.py", "call": "room-cli", "site": "16388d6e72998704-1", "reason": "owner-started: retire a quota-failed builder of the approved fleet"},
   {"path": "skills/launch-fleet/scripts/records.py", "call": "room-cli", "site": "15f69ab800ab2ca6-1", "reason": "owner-started: resolve agents for the approved fleet operation"},
   {"path": "skills/launch-fleet/scripts/records.py", "call": "room-cli", "site": "a9c14fd8e589386c-1", "reason": "owner-started: resolve the current fleet agents on a cloud host"},
   {"path": "skills/launch-fleet/scripts/route.py", "call": "gh api", "site": "ea5731ecd880c90d-1", "reason": "owner-started: route GitHub events for the fleet the owner enabled"},

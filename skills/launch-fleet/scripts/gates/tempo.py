@@ -22,6 +22,7 @@ UNKNOWN_COST_RE = re.compile(r'^launch-fleet: cost unknown ' + PR_RE + r'(?::|$)
 SEP_CELL_RE = re.compile(r'^:?-{3,}:?$')
 CENT = Decimal('0.01')
 HOUR_SECONDS = 3600
+DEFAULT_MAX_AGE = 900
 
 _WAKE_KEY = None
 _WAKE_ADMITTED = {}
@@ -309,6 +310,15 @@ def _decimal_amount(value):
     return d
 
 
+def _max_cost_age():
+    raw = os.environ.get('LAUNCH_FLEET_TEMPO_MAX_AGE', '')
+    if not INT_RE.fullmatch(raw) or raw == '0':
+        return DEFAULT_MAX_AGE
+    if len(raw) > len(str(HOUR_SECONDS)):
+        return HOUR_SECONDS
+    return min(int(raw), HOUR_SECONDS)
+
+
 def _cost_records_path(sdir):
     explicit = os.environ.get('LAUNCH_FLEET_COSTS', '')
     if explicit:
@@ -357,6 +367,7 @@ def _read_hourly_spend(sdir, now):
         raise UnknownReading('cost records unreadable')
     total = Decimal(0)
     window_start = now - HOUR_SECONDS
+    freshness_start = now - _max_cost_age()
     covers_start = covers_end = False
     for line in lines:
         if not line.strip():
@@ -383,7 +394,7 @@ def _read_hourly_spend(sdir, now):
                 continue
             raise
         covers_start |= ts <= window_start
-        covers_end |= ts == now
+        covers_end |= ts >= freshness_start
         if ts >= window_start:
             total += credits
     if not (covers_start and covers_end):

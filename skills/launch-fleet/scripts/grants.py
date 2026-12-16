@@ -169,6 +169,8 @@ def check_grant(grant, envelope, intent, snapshot, sources, assessment, changes,
             protected = protected_paths(fleet_md)
             authors = record_authors(fleet_md)
             owner = owner_login(fleet_md) if protected else None
+        elif protected is None:
+            protected = DEFAULT_PROTECTED_PATHS
         if protected:
             touched = [p['path'] for p in grant['paths']]
             if type(changes) is list:
@@ -178,10 +180,14 @@ def check_grant(grant, envelope, intent, snapshot, sources, assessment, changes,
                             touched.append(change['path'])
                         if type(change.get('previous_path')) is str:
                             touched.append(change['previous_path'])
-            if any(is_protected(p, protected) for p in touched):
-                trusted = {a.lower() for a in (authors or ())}
-                require(grant_comment is not None and bool(comment_author_logins(grant_comment) & trusted)
+            touched_protected = [p for p in touched if is_protected(p, protected)]
+            if touched_protected:
+                bots = {a.lower() for a in (authors or ()) if type(a) is str and a.lower().endswith('[bot]')}
+                require(grant_comment is not None and is_trusted_bot(grant_comment, bots)
                         and has_owner_thumbs_up(grant_comment, owner), 'protected grant requires owner thumbs-up')
+                f4 = _f4_grant_paths(grant_comment.get('body') or '', grant['repository'].lower())
+                require(all(any(exact_path(r, p) for r in f4) for p in touched_protected),
+                        'protected grant comment must explicitly name each protected path')
         result['purpose_current'] = True
         result['diff_current'] = current_diff(envelope['paths'] + envelope['supporting'] + grant['paths'],
                                                snapshot, assessment, changes)
@@ -217,6 +223,7 @@ GRANT = re.compile(r'F4 supporting edits? granted', re.I)
 STANDALONE_APPROVAL = re.compile(r'^\s*\*\*Approved on its own by\b', re.I)
 OWNED_PATHS_LINE = re.compile(r'^\s*Owned paths:\s*(.+)$', re.I)
 REPO_IN = re.compile(r'\bin\s+(`?)([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)\1(?=$|[\s,;.)])')
+DEFAULT_PROTECTED_PATHS = ('tools/egress-audit/allowed.json',)
 ISO_TIMESTAMP = re.compile(
     r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6})\d*)?(Z|[+-]\d{2}:\d{2})$')
 
@@ -241,6 +248,28 @@ def owner_login(fleet_md):
     humans = sorted(x for x in record_authors(fleet_md) if not x.endswith('[bot]'))
     require(len(humans) == 1, 'docs/agents/fleet.md names no single owner login')
     return humans[0]
+
+
+def bot_authors(fleet_md):
+    return frozenset(x for x in record_authors(fleet_md) if x.endswith('[bot]'))
+
+
+def exact_path(rule, path):
+    rule = rule[2:] if rule.startswith('./') else rule
+    return not any(c in rule for c in '*?[') and not rule.endswith('/') and rule == path
+
+
+def is_trusted_bot(comment, bots):
+    if type(comment) is not dict:
+        return False
+    a = comment.get('author')
+    if type(a) is str:
+        login = a.lower()
+        return login.endswith('[bot]') and login in bots
+    if type(a) is dict:
+        login = str(a.get('login') or '').lower()
+        return a.get('__typename') == 'Bot' and bool(login) and (login + '[bot]') in bots
+    return False
 
 
 def protected_paths(fleet_md):
@@ -339,24 +368,25 @@ def _standalone_owned_paths(body, repo):
     return found
 
 
-def grant_paths(body, repo):
-    granted = []
+def _f4_grant_paths(body, repo):
     m = GRANT.search(body)
-    if m:
-        text = body[m.end():]
-        owner = repo.split('/')[0]
-        repos, paths = set(), []
-        for t in re.finditer(r'`([^`]*)`', text):
-            token = t.group(1)
-            if (REPO_NAME.fullmatch(token) and text[:t.start()].endswith('in ')
-                    and (token.split('/')[0].lower() == owner or '.' not in token.split('/')[1])):
-                repos.add(token.lower())
-            elif _is_path(token):
-                paths.append(token)
-        if not repos or repo in repos:
-            granted += paths
-    granted += _standalone_owned_paths(body, repo)
-    return granted
+    if not m:
+        return []
+    text = body[m.end():]
+    owner = repo.split('/')[0]
+    repos, paths = set(), []
+    for t in re.finditer(r'`([^`]*)`', text):
+        token = t.group(1)
+        if (REPO_NAME.fullmatch(token) and text[:t.start()].endswith('in ')
+                and (token.split('/')[0].lower() == owner or '.' not in token.split('/')[1])):
+            repos.add(token.lower())
+        elif _is_path(token):
+            paths.append(token)
+    return paths if (not repos or repo in repos) else []
+
+
+def grant_paths(body, repo):
+    return _f4_grant_paths(body, repo) + _standalone_owned_paths(body, repo)
 
 
 def has_owner_thumbs_up(comment, owner):
@@ -406,6 +436,7 @@ def check_comment_grants(comments, repo, fleet_md, files):
             'invalid comment grant inputs')
     repo = repo.lower()
     trusted = record_authors(fleet_md)
+    bots = bot_authors(fleet_md)
     protected = protected_paths(fleet_md)
     try:
         owner = owner_login(fleet_md)
@@ -413,18 +444,20 @@ def check_comment_grants(comments, repo, fleet_md, files):
         owner = None
     granted, protected_granted = [], []
     for c in comments:
-        if not (comment_author_logins(c) & trusted):
-            continue
-        paths = grant_paths(c.get('body') or '', repo)
-        if not paths:
-            continue
-        granted += paths
-        if has_owner_thumbs_up(c, owner):
-            protected_granted += paths
+        body = c.get('body') or ''
+        if comment_author_logins(c) & trusted:
+            granted += grant_paths(body, repo)
+        if is_trusted_bot(c, bots):
+            f4 = _f4_grant_paths(body, repo)
+            if f4 and has_owner_thumbs_up(c, owner):
+                protected_granted += f4
     admitted, refused = [], []
     for path in files:
-        rules = protected_granted if is_protected(path, protected) else granted
-        if any(covers(r, path) for r in rules):
+        if is_protected(path, protected):
+            ok = any(exact_path(r, path) for r in protected_granted)
+        else:
+            ok = any(covers(r, path) for r in granted)
+        if ok:
             admitted.append(path)
         else:
             refused.append(path)

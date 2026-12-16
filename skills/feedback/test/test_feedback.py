@@ -66,7 +66,6 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 
 class Versions(unittest.TestCase):
     def test_version_comes_from_one_declaration_in_the_first_header(self):
-        """catches: losing feedback attribution or trusting a body example."""
         import runpy
         with tempfile.TemporaryDirectory() as folder:
             helper = Path(folder) / 'scripts/feedback.py'

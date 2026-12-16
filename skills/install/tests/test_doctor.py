@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import re
 import shlex
 import subprocess
 import sys
@@ -704,7 +705,7 @@ class SkillCommandsMatchPackage(unittest.TestCase):
     def test_step_4_overwrites_the_installed_copy_and_checks_it_by_content(self):
         import re
         text = SKILL.read_text()
-        mine = re.search(r'^version: (\S+)$', text, re.M)[1]
+        mine = re.search(r'^(?:  )?version: (\S+)$', text, re.M)[1]
         self.assertNotEqual(mine, json.loads(PACKAGE.read_text())['installed_install_skill_version'])
         step4 = text[text.index('## 4. '):text.index('## 5. ')]
         self.assertIn('git clone --depth 1 --branch %s https://github.com/openwizdev/WizSkills' % LINE, step4)
@@ -1022,7 +1023,7 @@ class RestartReadsTheSkillsOwnVersion(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp)
         copy = tmp / 'release/skills/install'
         shutil.copytree(SKILL.parent, copy, ignore=shutil.ignore_patterns('tests', '__pycache__'))
-        text = re.sub(r'^version: \S+$', 'version: ' + version, SKILL.read_text(), count=1, flags=re.M)
+        text = re.sub(r'^(  )?version: \S+$', r'\1version: ' + version, SKILL.read_text(), count=1, flags=re.M)
         (copy / 'SKILL.md').write_text(text)
         return tmp, copy, text
 
@@ -1041,7 +1042,7 @@ class RestartReadsTheSkillsOwnVersion(unittest.TestCase):
               % shlex.quote(str(tmp / 'release')), 0o755)
         step4 = text[text.index('## 4. '):text.index('## 5. ')]
         block = re.findall(r'```sh\n(.*?)```', step4, re.S)[1]
-        mine = re.search(r'^version: (\S+)$', text, re.M)[1]
+        mine = re.search(r'^(?:  )?version: (\S+)$', text, re.M)[1]
         every = ('"$HOME/.claude/skills" "${CODEX_HOME:-$HOME/.codex}/skills" "$HOME/.cursor/skills" '
                  '"$HOME/.config/opencode/skills" "$HOME/.grok/skills"')
         block = (block.replace('<private temporary folder>', str(tmp / 'work'))
@@ -1105,7 +1106,7 @@ class StepFourTakesTheReleaseTag(unittest.TestCase):
             copy = tmp / 'refs' / ref / 'skills/install'
             shutil.copytree(SKILL.parent, copy, ignore=shutil.ignore_patterns('tests', '__pycache__'))
             (copy / 'SKILL.md').write_text(
-                re.sub(r'^version: \S+$', 'version: ' + version, SKILL.read_text(), count=1, flags=re.M))
+                re.sub(r'^(  )?version: \S+$', r'\1version: ' + version, SKILL.read_text(), count=1, flags=re.M))
         bin_dir = tmp / 'bin'
         bin_dir.mkdir()
         write(bin_dir / 'git', '#!/bin/sh\n[ -d %s/"$5" ] || exit 128\nmkdir -p "$7" && cp -R %s/"$5"/. "$7/"\n'
@@ -1124,7 +1125,7 @@ class StepFourTakesTheReleaseTag(unittest.TestCase):
 
     def test_the_fallback_clone_takes_this_skills_release_tag_never_main(self):
         import re
-        mine = re.search(r'^version: (\S+)$', SKILL.read_text(), re.M)[1]
+        mine = re.search(r'^(?:  )?version: (\S+)$', SKILL.read_text(), re.M)[1]
         agent, out = self.run_block(mine)
         self.assertEqual(out.split('\n'), ['source ok', 'ok: %s' % agent, ''])
         self.assertIn('version: %s\n' % mine, (agent / 'SKILL.md').read_text())
@@ -1149,12 +1150,12 @@ class StepFourNeverDowngrades(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         text = SKILL.read_text()
-        mine = re.search(r'^version: (\S+)$', text, re.M)[1]
+        mine = re.search(r'^(?:  )?version: (\S+)$', text, re.M)[1]
         old_connect = text.replace(text[text.index('3. **The App, or an explicit skip:**'):text.index('4. **The brain:**')],
                                    '3. **The App, or an explicit skip:** recommend the App.\n')
         sources = {tmp / 'refs' / ('v' + mine): old_connect}
         if bundled:
-            sources[tmp / 'build/runtime'] = re.sub(r'^version: \S+$', 'version: ' + bundled, text, count=1, flags=re.M)
+            sources[tmp / 'build/runtime'] = re.sub(r'^(  )?version: \S+$', r'\1version: ' + bundled, text, count=1, flags=re.M)
         for root, body in sources.items():
             copy = root / 'skills/install'
             shutil.copytree(SKILL.parent, copy, ignore=shutil.ignore_patterns('tests', '__pycache__'))
@@ -1180,11 +1181,11 @@ class StepFourNeverDowngrades(unittest.TestCase):
         return '%d.%d.%d' % (major, minor, patch + 1)
 
     def test_a_newer_bundled_copy_is_kept_over_this_versions_older_tag(self):
-        mine = SKILL.read_text().split('\nversion: ', 1)[1].split('\n', 1)[0]
+        mine = re.search(r'^(?:  )?version: (\S+)$', SKILL.read_text(), re.M)[1]
         _, agent, out = self.run_block(self.newer(mine))
         self.assertEqual(out.split('\n'), ['source ok', 'ok: %s' % agent, ''])
         installed = (agent / 'SKILL.md').read_text()
-        self.assertEqual(installed.split('\nversion: ', 1)[1].split('\n', 1)[0], self.newer(mine), 'never downgraded')
+        self.assertEqual(re.search(r'^(?:  )?version: (\S+)$', installed, re.M)[1], self.newer(mine), 'never downgraded')
         self.assertIn('**On every host, for the first fleet:** recommend the personal GitHub login', installed)
 
     def test_an_older_or_missing_bundled_copy_falls_back_to_this_skills_tag(self):

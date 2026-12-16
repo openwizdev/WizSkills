@@ -34,7 +34,7 @@ VERSION = json.loads((ROOT / '.claude-plugin/plugin.json').read_text())['version
 
 
 def at(name):
-    return name + '@' + re.search(r'(?m)^version: (.+)$', (ROOT / 'skills' / name / 'SKILL.md').read_text()).group(1)
+    return name + '@' + re.search(r'(?m)^(?:metadata:\n  )?version: (.+)$', (ROOT / 'skills' / name / 'SKILL.md').read_text()).group(1)
 
 
 SKILLS = at('build-ticket')
@@ -1181,6 +1181,9 @@ class Refuse(Tracker):
 
     def test_a_skill_version_is_read_only_from_one_declaration_in_its_first_front_matter(self):
         cases = [
+            ('nested', '---\nmetadata:\n  version: "0.2.0"\n---\n', '0.2.0'),
+            ('mixed', '---\nversion: 0.2.0\nmetadata:\n  version: 0.2.0\n---\n', None),
+            ('wrong parent', '---\nother:\n  version: 0.2.0\n---\n', None),
             ('double-quoted', '---\nname: build-ticket\nversion: "0.2.0"\n---\n', '0.2.0'),
             ('single-quoted', "---\nname: build-ticket\nversion: '0.2.0'\n---\n", '0.2.0'),
             ('empty front matter, version in the body', '---\n---\nversion: 0.2.0\n---\n', None),

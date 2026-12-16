@@ -197,7 +197,7 @@ MATT_COPYRIGHT = 'Copyright (c) 2026 Matt Pocock'
 
 ASK_WIZ = 'ask-wiz'
 ASK_WIZ_POLICY = 'policy:\n  allow_implicit_invocation: false'
-FRONTMATTER_KEYS = ('name', 'description', 'version')
+FRONTMATTER_KEYS = ('name', 'description', 'license', 'compatibility', 'metadata', 'allowed-tools')
 DESCRIPTION_MAX = 180
 OPENAI_KEYS = ('display_name', 'short_description')
 
@@ -322,20 +322,26 @@ def split_frontmatter(text):
 
 
 def frontmatter(at, name, front, out):
-    values, flags = {}, 0
+    values = {}
+    metadata = False
     for n, line in enumerate(front, 2):
-        key, sep, rest = line.partition(':')
+        nested = metadata and line.startswith('  ')
+        if not nested:
+            metadata = line == 'metadata:'
+        key, sep, rest = (line[2:] if nested else line).partition(':')
         if not sep or not re.fullmatch(r'[a-z][a-z0-9_-]*', key):
-            out.add('frontmatter', at, 'each frontmatter line is a one-line `key: value`', n)
+            out.add('frontmatter', at, 'expected a one-line key and value or a metadata mapping', n)
             continue
-        if name == ASK_WIZ and key == 'disable-model-invocation':
-            flags += 1
-            if rest != ' true' or flags != 1:
-                out.add('frontmatter', at, 'ask-wiz has exactly one `disable-model-invocation: true`', n)
+        if metadata and not nested:
+            if 'metadata' in values:
+                out.add('frontmatter', at, '`metadata` appears twice', n)
+            values['metadata'] = True
             continue
-        if key not in FRONTMATTER_KEYS:
-            out.add('frontmatter', at, f'`{key}` is not allowed: only `name`, `description` and `version`', n)
+        if not nested and (key not in FRONTMATTER_KEYS or key == 'metadata'):
+            out.add('frontmatter', at, f'unexpected `{key}`: use `metadata.version` for skill versions', n)
             continue
+        if nested and key != 'version':
+            key = 'metadata.' + key
         value, why = scalar(rest)
         if why and key == 'version' and key not in values:
             values[key] = None
@@ -349,8 +355,6 @@ def frontmatter(at, name, front, out):
             out.add('frontmatter', at, '`version` is not a semver version such as `0.2.0`', n)
         else:
             values[key] = value
-    if name == ASK_WIZ and flags == 0:
-        out.add('frontmatter', at, 'ask-wiz requires `disable-model-invocation: true`')
     if 'name' not in values:
         out.add('frontmatter', at, 'the frontmatter has no valid `name`')
     elif values['name'] != name:

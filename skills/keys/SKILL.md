@@ -1,7 +1,8 @@
 ---
 name: keys
 description: Set, remove or check OpenWiz keys through T3's secret card into the home machine's secret store without showing values. Use for key requests in Wiz chat.
-version: 0.1.0
+metadata:
+  version: 0.1.0
 ---
 
 # Keys

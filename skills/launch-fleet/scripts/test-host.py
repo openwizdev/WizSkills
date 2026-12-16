@@ -29,7 +29,7 @@ REPO = 'synthetic-owner/synthetic-repo'
 
 
 def front_version(text):
-    found = re.search(r'''(?m)^version: (["']?)([0-9]+\.[0-9]+\.[0-9]+)\1$''', text)
+    found = re.search(r'''(?m)^(?:metadata:\n  )?version: (["']?)([0-9]+\.[0-9]+\.[0-9]+)\1$''', text)
     return found and found.group(2)
 
 
@@ -553,7 +553,7 @@ class Token(unittest.TestCase):
 
 class Version(unittest.TestCase):
     def test_the_installed_version_reads_plain_or_quoted(self):
-        for line in ('version: 0.2.0', 'version: "0.2.0"', "version: '0.2.0'"):
+        for line in ('metadata:\n  version: 0.2.0', 'version: 0.2.0', 'version: "0.2.0"', "version: '0.2.0'"):
             with self.subTest(line):
                 self.assertEqual(front_version('---\nname: launch-fleet\n%s\n---\n' % line), '0.2.0')
         for line in ('version: "0.2.0\'', 'version: 0.2', 'name: launch-fleet'):

@@ -71,8 +71,27 @@ if [ "${1:-}" = --bundle ]; then
   source=$(cd -P "$(dirname "$0")/../.." && pwd) || die "can't find the installed skills"
   files='launch-fleet/scripts/loop.sh launch-fleet/scripts/fleet.sh launch-fleet/scripts/records.py launch-fleet/scripts/budget.py to-tickets/revision.sh to-tickets/check-links.sh launch-fleet/scripts/carried/alarm.py launch-fleet/scripts/github-app/agent-token.py setup/scripts/settings.py'
   [ -r "$source/launch-fleet/scripts/overload-supply.py" ] && files="$files launch-fleet/scripts/overload-supply.py"
+  gate_files=
+  if [ -e "$source/launch-fleet/scripts/gates" ] || [ -L "$source/launch-fleet/scripts/gates" ]; then
+    [ -d "$source/launch-fleet/scripts/gates" ] && [ -r "$source/launch-fleet/scripts/gates" ] && [ -x "$source/launch-fleet/scripts/gates" ] \
+      || die "can't read installed launch-fleet/scripts/gates"
+    for gate in "$source/launch-fleet/scripts/gates"/*.py; do
+      [ -e "$gate" ] || [ -L "$gate" ] || continue
+      gate_name=${gate##*/}
+      case $gate_name in
+        __init__.py | .*) continue ;;
+        -* | *[!A-Za-z0-9_.-]*) die "unsafe gate filename: $gate_name" ;;
+      esac
+      gate_files="$gate_files launch-fleet/scripts/gates/$gate_name"
+    done
+  fi
+  if [ -n "$gate_files" ]; then
+    gate_files=$(printf '%s\n' $gate_files | LC_ALL=C sort) || die "can't sort installed gates"
+    files="$files launch-fleet/scripts/gates/__init__.py"
+    files="$files $gate_files"
+  fi
   for file in $files; do
-    [ -r "$source/$file" ] || die "can't read installed $file"
+    [ -f "$source/$file" ] && [ -r "$source/$file" ] || die "can't read installed $file"
     # The quoted heredoc must preserve every byte, without interpreting shell
     # substitutions in a helper. Refuse a delimiter collision before emitting.
     if grep -qx 'OPENWIZ_BUNDLED_HELPER_EOF' "$source/$file"; then die "heredoc delimiter in $file"; fi
@@ -92,6 +111,7 @@ trap 'exit 2' HUP INT TERM
 mkdir -p "$runtime/skills/launch-fleet/scripts/carried" "$runtime/skills/launch-fleet/scripts/github-app" \
   "$runtime/skills/to-tickets" "$runtime/skills/setup/scripts" || exit 2
 OPENWIZ_BUNDLE_BOOTSTRAP
+    [ -z "$gate_files" ] || printf 'mkdir -p "$runtime/skills/launch-fleet/scripts/gates" || exit 2\n'
     for file in $files; do
       printf 'cat > "$runtime/skills/%s" <<%s || exit 2\n' "$file" "'OPENWIZ_BUNDLED_HELPER_EOF'"
       cat "$source/$file" || exit 2

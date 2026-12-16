@@ -243,10 +243,20 @@ def _runs_files(sdir):
     return found
 
 
+def _norm_repo(value):
+    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+
+def _current_repo(start, seen_repos):
+    repo = _norm_repo(start.get('repo')) if isinstance(start, dict) else None
+    return repo or _norm_repo(os.environ.get('GH_REPO', '')) or (next(iter(seen_repos)) if len(seen_repos) == 1 else None)
+
+
 def _read_running_agents(sdir):
     files = _runs_files(sdir)
     live_tickets = set()
     ticket_entries = {}
+    seen_repos = set()
     live_count = 0
     for path in files:
         if not path.exists():
@@ -257,6 +267,11 @@ def _read_running_agents(sdir):
             raise UnknownReading('runs file unreadable')
         if not isinstance(data, dict) or not isinstance(data.get('runs'), dict):
             raise UnknownReading('runs file malformed')
+        raw_repo = data.get('repo')
+        file_repo = None if raw_repo is None else _norm_repo(raw_repo)
+        if raw_repo is not None and file_repo is None:
+            raise UnknownReading('runs file repo invalid')
+        seen_repos.add(file_repo)
         for ticket, entry in data['runs'].items():
             if not isinstance(ticket, str) or not isinstance(entry, dict):
                 raise UnknownReading('runs entry malformed')
@@ -268,14 +283,15 @@ def _read_running_agents(sdir):
             if type(stopped) is not bool:
                 raise UnknownReading('runs entry stopped flag invalid')
             if ticket.isdigit():
-                ticket_entries.setdefault(int(ticket), set()).add((str(path), entry['host'], entry['run'], stopped))
+                key = (file_repo, int(ticket))
+                ticket_entries.setdefault(key, set()).add((str(path), entry['host'], entry['run'], stopped))
             if not stopped:
                 live_count += 1
                 if ticket.isdigit():
-                    live_tickets.add(int(ticket))
-    snapshots = {num: frozenset(entries) for num, entries in ticket_entries.items()}
+                    live_tickets.add((file_repo, int(ticket)))
+    snapshots = {key: frozenset(entries) for key, entries in ticket_entries.items()}
     wake_key = (str(sdir), os.environ.get('LAUNCH_FLEET_RUNS', ''))
-    return live_count, live_tickets, snapshots, wake_key
+    return live_count, live_tickets, snapshots, seen_repos, wake_key
 
 
 def _decimal_amount(value):
@@ -594,11 +610,12 @@ def check(start):
     ticket_num = start.get('number') if isinstance(start, dict) else None
     live_tickets = set()
     ticket_entries = {}
+    target_repo = None
 
     if policy['max_agents'] is not None:
         cap = policy['max_agents']
         try:
-            live_count, live_tickets, ticket_entries, wake_key = _read_running_agents(sdir)
+            live_count, live_tickets, ticket_entries, seen_repos, wake_key = _read_running_agents(sdir)
         except UnknownReading:
             reason = 'agent count unknown (limit: %d agents)' % cap
             _append_event(sdir, {'time': now_iso, 'reading': {'agents': 'unknown'}, 'limit': {'max_agents': cap},
@@ -607,10 +624,21 @@ def check(start):
         if _WAKE_KEY != wake_key:
             _WAKE_KEY = wake_key
             _WAKE_ADMITTED = {}
-        for pending_ticket, admitted_entries in list(_WAKE_ADMITTED.items()):
-            current_entries = ticket_entries.get(pending_ticket, frozenset())
-            if pending_ticket in live_tickets or (current_entries - admitted_entries):
-                del _WAKE_ADMITTED[pending_ticket]
+        target_repo = _current_repo(start, seen_repos)
+        for pending_key, admitted_entries in list(_WAKE_ADMITTED.items()):
+            pending_repo, pending_ticket = pending_key
+            if pending_repo is None:
+                if len(seen_repos) > 1:
+                    continue
+                lookup_key = (next(iter(seen_repos)) if seen_repos else None, pending_ticket)
+            else:
+                lookup_key = pending_key
+            current_entries = ticket_entries.get(lookup_key, frozenset())
+            if lookup_key in live_tickets or (current_entries - admitted_entries):
+                del _WAKE_ADMITTED[pending_key]
+            elif lookup_key != pending_key:
+                del _WAKE_ADMITTED[pending_key]
+                _WAKE_ADMITTED.setdefault(lookup_key, admitted_entries)
         effective = live_count + len(_WAKE_ADMITTED)
         reading['agents'] = effective
         if effective >= cap:
@@ -640,6 +668,8 @@ def check(start):
             return hold(reason)
 
     _append_event(sdir, {'time': now_iso, 'reading': reading, 'limit': limit_all, 'action': 'lower'})
-    if policy['max_agents'] is not None and type(ticket_num) is int and ticket_num not in live_tickets:
-        _WAKE_ADMITTED.setdefault(ticket_num, ticket_entries.get(ticket_num, frozenset()))
+    if policy['max_agents'] is not None and type(ticket_num) is int:
+        admit_key = (target_repo, ticket_num)
+        if admit_key not in live_tickets:
+            _WAKE_ADMITTED.setdefault(admit_key, ticket_entries.get(admit_key, frozenset()))
     return ok()

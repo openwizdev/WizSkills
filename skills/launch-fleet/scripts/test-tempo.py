@@ -778,14 +778,17 @@ class TempoGateTests(unittest.TestCase):
 
     @catches('catches: another repository sharing a ticket number in a shared state dir releasing or skipping a pending retry admission, collapsing cross-repo admissions, or losing aggregate live count (R1)')
     def test_retry_reconciliation_isolates_repositories_sharing_ticket_number(self):
+        def seed_pair(tmp, cap, beta_stopped=True):
+            t = TempoEnv(tmp)
+            t.write_fleet(f'# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | {cap} |\n')
+            (t.state / 'runs-alpha.json').write_text(json.dumps({'repo': 'example/alpha', 'runs': {'13': {'host': 'local', 'run': 'a-old', 'stopped': True}}}), encoding='utf-8')
+            (t.state / 'runs-beta.json').write_text(json.dumps({'repo': 'example/beta', 'runs': {'13': {'host': 'local', 'run': 'b-old' if beta_stopped else 'b-live', 'stopped': beta_stopped}}}), encoding='utf-8')
+            return t
+
         held = 'look #14: start held by gate tempo: agent cap reached: 1 of 1 agents running; tried again on the next wake'
         for mode, expect_second in (('unchanged', held), ('other-repo-changed', held), ('own-repo-changed', 'start #14: next')):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
-                t = TempoEnv(tmp)
-                t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 1 |\n')
-                (t.state / 'runs-alpha.json').write_text(json.dumps({'repo': 'example/alpha', 'runs': {'13': {'host': 'local', 'run': 'a-old', 'stopped': True}}}), encoding='utf-8')
-                (t.state / 'runs-beta.json').write_text(json.dumps({'repo': 'example/beta', 'runs': {'13': {'host': 'local', 'run': 'b-old', 'stopped': True}}}), encoding='utf-8')
-                out = self._run_tempo_probe(t, (
+                out = self._run_tempo_probe(seed_pair(tmp, 1), (
                     'def stream():\n'
                     '    yield "start #13: retry\\n"\n'
                     f'    if {mode!r} == "other-repo-changed": wr(sdir / "runs-beta.json", "example/beta", {{"13": e("local", "b-new")}})\n'
@@ -795,11 +798,7 @@ class TempoGateTests(unittest.TestCase):
                 ), include_runs=False, extra={'GH_REPO': 'Example/Alpha'})
                 self.assertEqual(out, ['start #13: retry', expect_second], (mode, out))
         with self.subTest(case='live-cross-repo'), tempfile.TemporaryDirectory() as tmp:
-            t = TempoEnv(tmp)
-            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n')
-            (t.state / 'runs-alpha.json').write_text(json.dumps({'repo': 'example/alpha', 'runs': {'13': {'host': 'local', 'run': 'a-old', 'stopped': True}}}), encoding='utf-8')
-            (t.state / 'runs-beta.json').write_text(json.dumps({'repo': 'example/beta', 'runs': {'13': {'host': 'local', 'run': 'b-live', 'stopped': False}}}), encoding='utf-8')
-            out = self._run_tempo_probe(t, (
+            out = self._run_tempo_probe(seed_pair(tmp, 2, beta_stopped=False), (
                 'out = [repr(tempo.check({"number": 13})), repr(tempo.check({"number": 14}))]\n'
                 'wr(sdir / "runs-beta.json", "example/beta", {"13": e("local", "b-old")}); out.append(repr(tempo.check({"number": 15})))\n'
                 'wr(sdir / "runs-beta.json", "example/beta", {"13": e("local", "b-live-2", False)}); out.append(repr(tempo.check({"number": 16})))\n'
@@ -817,11 +816,7 @@ class TempoGateTests(unittest.TestCase):
              ('ok()', 'agent cap reached: 1 of 1 agents running')),
         ):
             with self.subTest(cap=cap), tempfile.TemporaryDirectory() as tmp:
-                t = TempoEnv(tmp)
-                t.write_fleet(f'# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | {cap} |\n')
-                (t.state / 'runs-alpha.json').write_text(json.dumps({'repo': 'example/alpha', 'runs': {'13': {'host': 'local', 'run': 'a-old', 'stopped': True}}}), encoding='utf-8')
-                (t.state / 'runs-beta.json').write_text(json.dumps({'repo': 'example/beta', 'runs': {'13': {'host': 'local', 'run': 'b-old', 'stopped': True}}}), encoding='utf-8')
-                out = self._run_tempo_probe(t, body, include_runs=False)
+                out = self._run_tempo_probe(seed_pair(tmp, cap), body, include_runs=False)
                 for got, want in zip(out, expect):
                     self.assertIn(want, got, out)
 

@@ -126,6 +126,7 @@ ROLES = {'review-ticket': ('reviewer', 'pull request', "pull request's reviewer"
 FULL = 'this host is full: start on the next host, or wait for a free place'
 HOSTS = 8
 WAITS = 'waits: every host is full (%s); the start is tried again on the next wake'
+ROSTER_FULL = 'roster: every entry for the %s role is full; the start waits'
 LATE = ("refused: %s answered full and the start's %d seconds ran out before %s was tried; nothing was started, and "
         "it is tried again on the next wake")
 
@@ -305,7 +306,7 @@ def note_model(name):
     return '%s default effort' % (name[:42].rstrip() + '...' if len(name) > 45 else name)
 
 
-def pick(entries, repo, ticket, role, choice):
+def pick(entries, repo, ticket, role, choice, full=()):
     if choice is None:
         return {'pick': None, 'waits': 'models', 'look': None}
     provider, model = choice['provider'], choice['model']
@@ -315,10 +316,13 @@ def pick(entries, repo, ticket, role, choice):
                                                          "in the Models table" % (harness, model)}
     named = HARNESS_NAMES.get(provider, provider)
     matches = (named, provider) if provider == 'antigravity' else (named,)
-    entry = next((e for e in entries if role in e['roles'] and (e['kind'] != 'harness' or e['name'] in matches)), None)
-    if entry is None:
+    allowed = [e for e in entries if role in e['roles'] and (e['kind'] != 'harness' or e['name'] in matches)]
+    if not allowed:
         return {'pick': None, 'waits': 'roster',
                 'look': 'roster: no entry may take the %s role with %s' % (role, named)}
+    entry = next((e for e in allowed if e['name'] not in full), None)
+    if entry is None:
+        return {'pick': None, 'waits': 'roster', 'look': ROSTER_FULL % role}
     person = entry['writes_as'][:-len("'s App")]
     return {'pick': {'name': entry['name'], 'kind': entry['kind'], 'driver': entry['driver'],
                      'start': {'harness': harness, 'model': model},
@@ -326,6 +330,18 @@ def pick(entries, repo, ticket, role, choice):
                      'writes_as': entry['writes_as'],
                      'token': {'service': person, 'requester': '%s-%s' % (role, ticket), 'repositories': [repo]}},
             'waits': None, 'look': None}
+
+
+def roster_picks(entries, repo, ticket, role, choice):
+    found, skipped = [], []
+    while True:
+        matched = pick(entries, repo, ticket, role, choice, skipped)
+        if matched['pick'] is None:
+            if not found and matched['look']:
+                raise Outcome(matched['look'])
+            return found
+        found.append(matched['pick'])
+        skipped.append(matched['pick']['name'])
 
 
 def valid_row(row):
@@ -857,7 +873,7 @@ def main(argv):
                          'wake OWNER/NAME N | stop OWNER/NAME N')
     repo, n = argv[1], argv[2]
     run = load(repo)['runs'].get(n)
-    taking = picked = effort = chosen_settings = profile = settings_version = None
+    taking = picked = picks = effort = chosen_settings = profile = settings_version = None
     start_harness, start_model = (argv[3], argv[4]) if kind == 'start' else (None, None)
     if kind == 'start':
         chosen_settings = settings_start(skill, row)
@@ -876,13 +892,15 @@ def main(argv):
                 taking = SKILL_ROLES.get(skill)
                 if taking is None:
                     raise Outcome('refused: the Roster gives no role to the %s skill' % skill)
-                matched = pick(entries, repo, int(n), taking, {'provider': chosen_settings['harness'],
-                                                               'model': start_model, 'model_name': start_model})
-                if matched['look']:
-                    raise Outcome(matched['look'])
-                picked = matched['pick']
+                picks = roster_picks(entries, repo, int(n), taking, {'provider': chosen_settings['harness'],
+                                                                     'model': start_model, 'model_name': start_model})
+                picked = picks[0]
             else:
                 taking, picked, effort = roster_start(text, entries, repo, n, argv[3], argv[4], skill, row)
+                provider = 'claude-code' if argv[3] == 'claude' else argv[3]
+                row_info = models_row(text, provider, argv[4], taking, row)
+                picks = roster_picks(entries, repo, int(n), taking, {'provider': provider, 'model': argv[4],
+                                                                     'model_name': row_info[0]})
     elif run:
         taking = run.get('role')
     if kind == 'start':
@@ -895,7 +913,7 @@ def main(argv):
         DRIVER_ENV = builder_env(repo, n, requester)
     live = 'refused: #%s already has a run on %s; wake or stop it instead'
     if kind == 'start':
-        hosts = [picked['driver']] if picked else chosen()
+        hosts = [entry['driver'] for entry in picks] if picks else chosen()
         if hosts is None:
             raise Outcome('refused: no host is chosen in %s' % SETTING)
         for host in hosts:
@@ -906,26 +924,30 @@ def main(argv):
         given = dict({'repository': repo, 'ticket': int(n), 'skill': skill, 'harness': start_harness,
                       'model': start_model}, **({'effort': effort} if effort else {}))
         given.update(quota_start(repo, n, skill, row, given))
-        if configured():
-            DRIVER_ENV = builder_env(repo, n, requester)
-        if profile is not None:
-            DRIVER_ENV = profile_env(profile, DRIVER_ENV)
-        token_step(repo, n, requester)
-        started, deadline = time.monotonic(), None
+        started, deadline, prepared = time.monotonic(), None, False
         for i, host in enumerate(hosts):
             if deadline is not None and time.monotonic() >= deadline:
                 raise Outcome(LATE % (', '.join(hosts[:i]), BUDGET, host))
             sent = dict(given, harness='agy') if host == 'local' and given['harness'] == 'antigravity' else given
             if effort and 'effort' not in can(host):
                 told(repo, n, host, sent, False)
+            if not prepared:
+                if configured():
+                    DRIVER_ENV = builder_env(repo, n, requester)
+                if profile is not None:
+                    DRIVER_ENV = profile_env(profile, DRIVER_ENV)
+                token_step(repo, n, requester)
+                prepared = True
             try:
-                new = attempt(repo, n, host, 'start', sent, not picked, deadline)
+                new = attempt(repo, n, host, 'start', sent, True, deadline)
+                if picks:
+                    picked = picks[i]
                 break
             except Full:
                 deadline = started + BUDGET
                 continue
         else:
-            raise Outcome(WAITS % ', '.join(hosts))
+            raise Outcome((ROSTER_FULL % taking) if picks else (WAITS % ', '.join(hosts)))
 
         def add(runs):
             if runs.get(n) != run:  # another start saved a run for #N meanwhile

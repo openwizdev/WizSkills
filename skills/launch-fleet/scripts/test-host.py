@@ -742,7 +742,6 @@ class Overflow(unittest.TestCase):
         self.assertEqual(p.runs.read_bytes(), before)
 
     def test_overflow_rewrites_antigravity_only_for_local_and_wake_never_spills(self):
-        """catches: spilling from local to boat keeping agy instead of antigravity, or wake spilling on full."""
         p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
         answers(p, local='full')
         self.assertEqual(p.host('start', REPO, 7, 'antigravity', 'gemini-4-neon'), (0, 'started #7 on boat', ''))
@@ -755,7 +754,6 @@ class Overflow(unittest.TestCase):
         self.assertEqual(p.fleet_notes(7), [STOPPED])
 
     def test_failed_runs_save_after_overflow_keeps_existing_runs_and_reports_unknown(self):
-        """catches: a failed runs.json save after overflow clobbering existing saved runs or reporting exit 0."""
         p = Project(self, setting='Host: local, boat\n', hosts=('local', 'boat'))
         self.assertEqual(p.host('start', REPO, 6, 'claude', 'm'), (0, 'started #6 on local', ''))
         before = p.runs.read_bytes()
@@ -1205,7 +1203,6 @@ class Roster(unittest.TestCase):
         self.assertEqual(sorted(set(sum((v for k, v in after.items() if k not in running), []))), ['builder-9'])
 
     def test_roster_full_moves_to_next_candidate_and_saves_its_driver(self):
-        """catches: Roster failing or retrying instead of passing a full start to the next candidate and saving it."""
         p, repo = self.project('full', ('local', 'boat', 'cloudroom'))
         roster_answers(p, local='full')
         self.assertEqual(p.host('start', repo, 3101, 'claude', 'claude-opus-5-5', '--row', 'Builder'),
@@ -1227,7 +1224,6 @@ class Roster(unittest.TestCase):
                          {'host': 'boat', 'role': 'builder', 'run': 'boat-run-3101', 'stopped': True})
 
     def test_roster_all_full_waits_with_exact_line_and_saves_nothing(self):
-        """catches: Roster reporting failed, retrying, or printing the wrong wait line when every candidate is full."""
         p, repo = self.project('all-full', ('local', 'boat', 'cloudroom'))
         roster_answers(p, local='full', boat='full')
         self.assertEqual(p.host('start', repo, 3201, 'claude', 'claude-opus-5-5', '--row', 'Builder'),
@@ -1240,7 +1236,6 @@ class Roster(unittest.TestCase):
                          (0, 'started #3202 on cloudroom as Codex via syn-owner, Sol 6.2 medium effort', ''))
 
     def test_roster_full_then_failed_retries_and_reports_without_trying_later_candidate(self):
-        """catches: Roster skipping past a failing candidate after a full answer to try a third entry."""
         p, repo = self.project('full-then-failed', ('local', 'boat', 'boat-spare', 'cloudroom'))
         roster_answers(p, local='full', boat='refuse')
         code, out, _ = p.host('start', repo, 3301, 'claude', 'claude-opus-5-5', '--row', 'Builder')
@@ -1253,7 +1248,6 @@ class Roster(unittest.TestCase):
         self.assertEqual([(e['host'], e['next']) for e in p.driver_log()], [('local', FULL), ('boat', NEXT)])
 
     def test_roster_overflow_checks_second_candidates_effort_capability(self):
-        """catches: Roster sending effort to a second candidate whose version omits effort."""
         p, repo = self.project('full', ('local', 'boat', 'cloudroom'))
         roster_answers(p, local='full', boat='cant')
         code, out, _ = p.host('start', repo, 3105, 'claude', 'claude-opus-5-5', '--row', 'Builder')

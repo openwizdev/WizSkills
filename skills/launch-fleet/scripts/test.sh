@@ -35,6 +35,7 @@ cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
 RUN_FLEET=''   # another fleet.sh for the next `again` case only
 SAME=''
+HEAVY=''
 chain=0 support=0 forced=''
 # The one line a check that exits 0 may print on stderr: what it asked GitHub.
 POINTS='fleet\.sh: used [0-9]+ GitHub points in [0-9]+ questions, [0-9]+ unchanged; ([0-9]+ of [0-9]+ left|no GraphQL read)'
@@ -300,9 +301,9 @@ loop_points() {
 expect() {
   name=$1 want_status=$2 fixture=$3 filter=$4
   shift 4
-  want_err=$ERR ERR=''
+  want_err=$ERR ERR='' want_heavy=$HEAVY HEAVY=''
   if ! selected "$name"; then chain=0; keep expect "$name" "$want_status" "$fixture" "$filter" "$@"; last=''; return; fi
-  take || { cat > /dev/null; last=''; return; }
+  take ${want_heavy:+"$want_heavy"} || { cat > /dev/null; last=''; return; }
   cases=$((cases + 1)) chain=0
   last=$tmp/case-$cases run=1
   mkdir "$last" || { bad "$name" "no case folder"; cat > /dev/null; return; }
@@ -2098,7 +2099,7 @@ fi
 
 ### Claims: two ticks never start two agents for one ticket or one head
 
-if { [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = loop ]; } && take; then
+if { [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = loop ]; } && take heavy; then
   cases=$((cases + 1))
   if sh "$HERE/test-loop.sh" > "$tmp/bundled-loop.log" 2>&1; then
     echo 'ok   the bundled loop works without a consumer skills/ or plugin cache'
@@ -2108,7 +2109,7 @@ if { [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = loop ]; } && take; then
 fi
 
 A=$tmp/app-identity
-if { [ -n "${TEST_ONLY:-}" ] && [ "$TEST_ONLY" != 'app identity' ]; } || ! take; then
+if { [ -n "${TEST_ONLY:-}" ] && [ "$TEST_ONLY" != 'app identity' ]; } || ! take heavy; then
   :
 elif mkdir -p "$A/remote" "$A/bin" "$A/shim" "$A/install/github-app" "$A/fixtures" \
   && printf 'one\n' > "$A/remote/version" && git -C "$A/remote" init -q && git -C "$A/remote" add -A \
@@ -3542,7 +3543,7 @@ C3="$C2 | issue(14; .blockedBy = [12])"
 C4="$C3 | issue(10; .body = \"The spec, edited.\")"
 C5="$C4 | issue(14; .parent = null)"
 C6="$C5 | ticket(15; \"W5: a low finding\"; [\"needs-triage\"]; [])"
-expect 'budget: the first check reads the plan once' 0 check.json 'merge12' -- check <<EOF
+HEAVY=heavy expect 'budget: the first check reads the plan once' 0 check.json 'merge12' -- check <<EOF
 start #13: W3: widget page (spec #10)
 EOF
 log_has 'budget: the first check reads the plan once' 1 '^issue view 10 subIssues$'
@@ -4884,7 +4885,7 @@ fi
 
 # #1273: public templates, title/branch recovery and review-span retirement.
 if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = public-records ]; then
-  if take; then
+  if take heavy; then
     cases=$((cases + 1))
     if python3 "$HERE/test-records.py" > "$tmp/public-records.log" 2>&1; then
       echo 'ok   public-records'
@@ -4938,7 +4939,7 @@ if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = o10-release ]; then
 fi
 
 if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = focused-again ]; then
-  if take; then
+  if take heavy; then
     cases=$((cases + 1))
     only='long form: prose after a wait naming another repository refuses nothing (#2096)'
     env -u TEST_WORKER -u TEST_SHARED -u TEST_PASS -u TEST_EXPECTED \
@@ -4991,8 +4992,11 @@ gi1_run() { # N DIR CACHE SECONDS: run N of spec 10 on DIR/world.json, SECONDS a
 # gi1_pair N SECONDS: run N on the shared cache and its full-read reference;
 # the same exit 0 and the same lines.
 gi1_pair() {
+  cold=no
+  [ "$1" = 1 ] && [ ! -e "$d/cache" ] && [ -z "${3:-}" ] && cold=yes
   : > "$d/gh-$1.log" && : > "$d/http-$1.log" || return 1
   gi1_run "$1" "$d" "$d/cache" "$2" "${3:-}" || { gi1_why="run $1 failed: $(head -c 300 "$d/err-$1")"; return 1; }
+  [ "$cold" = yes ] && return 0
   rm -rf "$d/ref" && mkdir "$d/ref" && cp "$d/world.json" "$d/ref/world.json" || return 1
   gi1_run "$1" "$d/ref" "$d/ref/cache" "$2" || { gi1_why="reference $1 failed"; return 1; }
   cmp -s "$d/out-$1" "$d/ref/out-$1" || { gi1_why="run $1 printed $(diff "$d/ref/out-$1" "$d/out-$1" | head -c 400)"; return 1; }

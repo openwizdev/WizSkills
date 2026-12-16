@@ -853,8 +853,6 @@ class Session:
         return issue['body'], digests[0]
 
     def fingerprinted_digest(self, approval):
-        # A human approval may carry only its table and fingerprint (fleet.sh accepts it): take the spec digest
-        # from revision.sh's plan now, only when that text is exactly what the fingerprint names.
         prints = {m[1] for m in map(HUMAN_FINGERPRINT.fullmatch, approval['body'].splitlines()) if m}
         if len(prints) != 1:
             return []

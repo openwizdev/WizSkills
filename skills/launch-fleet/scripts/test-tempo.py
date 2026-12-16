@@ -690,6 +690,165 @@ class TempoGateTests(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual([e['action'] for e in t.read_events()], ['raise', 'lower'])
 
+    @catches('catches: retrying a stopped ticket with an unchanged stopped runs entry at cap 1 releasing its pending admission and admitting a second start in the same wake')
+    def test_retry_with_unchanged_stopped_entry_at_cap_one_admits_only_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 1 |\n')
+            t.write_runs({'13': {'host': 'local', 'run': 'run-13-old', 'stopped': True}})
+            r = t.run_gate(TWO_STARTS)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines = r.stdout.splitlines()
+            self.assertEqual(len(lines), 3, r.stdout)
+            self.assertEqual(lines[0], 'start #13: W3: widget page (spec #10)')
+            self.assertEqual(
+                lines[1],
+                'look #14: start held by gate tempo: agent cap reached: 1 of 1 agents running; tried again on the next wake',
+            )
+            self.assertEqual(
+                lines[2],
+                'look #15: start held by gate tempo: agent cap reached: 1 of 1 agents running; tried again on the next wake',
+            )
+            self.assertEqual(
+                [e['action'] for e in t.read_events()],
+                ['raise'],
+            )
+            self.assertEqual(t.read_events()[0]['reading'], {'agents': 1})
+            self.assertEqual(t.read_events()[0]['limit'], {'max_agents': 1})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n')
+            t.write_runs({'13': {'host': 'local', 'run': 'run-13-old', 'stopped': True}})
+            dup_starts = (
+                'start #13: W3: widget page (spec #10)\n'
+                'start #13: W3: widget page (spec #10)\n'
+                'start #14: W4: billing page (spec #10)\n'
+                'start #15: W5: admin page (spec #10)\n'
+            )
+            r = t.run_gate(dup_starts)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines = r.stdout.splitlines()
+            self.assertEqual(lines[0], 'start #13: W3: widget page (spec #10)')
+            self.assertEqual(lines[1], 'start #13: W3: widget page (spec #10)')
+            self.assertEqual(lines[2], 'start #14: W4: billing page (spec #10)')
+            self.assertIn('look #15: start held by gate tempo: agent cap reached: 2 of 2 agents running', lines[3])
+
+    @catches('catches: pending retry admission failing to reconcile on a new live or stopped run or state transition, double-counting the new live run, dropping on pruned stopped entry or new runs file, or losing state after an unreadable runs file')
+    def test_retry_pending_admission_reconciles_on_new_run_or_state_change_and_survives_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 2 |\n')
+            t.write_runs({'13': {'host': 'local', 'run': 'run-13-old', 'stopped': True}})
+            probe = (
+                'import importlib.util, json, os, pathlib, sys\n'
+                'init = importlib.util.spec_from_file_location("gates", sys.argv[1])\n'
+                'g = importlib.util.module_from_spec(init); init.loader.exec_module(g)\n'
+                'sys.modules["gates"] = g\n'
+                'spec = importlib.util.spec_from_file_location("gates.tempo", sys.argv[2])\n'
+                'tempo = importlib.util.module_from_spec(spec); spec.loader.exec_module(tempo)\n'
+                'runs = pathlib.Path(os.environ["LAUNCH_FLEET_RUNS"])\n'
+                'r1 = repr(tempo.check({"number": 13}))\n'
+                'runs.write_text(json.dumps({"repo": "example/project", "runs": {"13": {"host": "local", "run": "run-13-old", "stopped": True}, "99": {"host": "vps", "run": "r99", "stopped": True}}}))\n'
+                'r2 = repr(tempo.check({"number": 14}))\n'
+                'r3 = repr(tempo.check({"number": 15}))\n'
+                'runs.write_text(json.dumps({"repo": "example/project", "runs": {"13": {"host": "local", "run": "run-13-new", "stopped": False}}}))\n'
+                'r4 = repr(tempo.check({"number": 16}))\n'
+                'runs.write_text(json.dumps({"repo": "example/project", "runs": {"13": {"host": "local", "run": "run-13-new", "stopped": True}, "14": {"host": "vps", "run": "run-14-new", "stopped": True}}}))\n'
+                'r5 = repr(tempo.check({"number": 17}))\n'
+                'print(json.dumps([r1, r2, r3, r4, r5]))\n'
+            )
+            p = subprocess.run(
+                [sys.executable, '-I', '-c', probe, str(INIT), str(TEMPO)],
+                cwd=str(t.cwd),
+                env=t.env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out[0], 'ok()', out)
+            self.assertEqual(out[1], 'ok()', out)
+            self.assertIn('agent cap reached: 2 of 2 agents running', out[2], out)
+            self.assertIn('agent cap reached: 2 of 2 agents running', out[3], out)
+            self.assertEqual(out[4], 'ok()', out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 1 |\n')
+            t.write_runs({'13': {'host': 'local', 'run': 'run-13-old', 'stopped': True}})
+            probe = (
+                'import importlib.util, json, os, pathlib, sys\n'
+                'init = importlib.util.spec_from_file_location("gates", sys.argv[1])\n'
+                'g = importlib.util.module_from_spec(init); init.loader.exec_module(g)\n'
+                'sys.modules["gates"] = g\n'
+                'spec = importlib.util.spec_from_file_location("gates.tempo", sys.argv[2])\n'
+                'tempo = importlib.util.module_from_spec(spec); spec.loader.exec_module(tempo)\n'
+                'runs = pathlib.Path(os.environ["LAUNCH_FLEET_RUNS"])\n'
+                'r1 = repr(tempo.check({"number": 13}))\n'
+                'runs.write_text(json.dumps({"repo": "example/project", "runs": {}}))\n'
+                'r2 = repr(tempo.check({"number": 14}))\n'
+                'runs.write_text("{corrupt")\n'
+                'r3 = repr(tempo.check({"number": 14}))\n'
+                'runs.write_text(json.dumps({"repo": "example/project", "runs": {"13": {"host": "local", "run": "run-13-old", "stopped": True}}}))\n'
+                'r4 = repr(tempo.check({"number": 14}))\n'
+                'runs.write_text(json.dumps({"repo": "example/project", "runs": {"13": {"host": "local", "run": "run-13-old", "stopped": False}}}))\n'
+                'r5 = repr(tempo.check({"number": 14}))\n'
+                'runs.write_text(json.dumps({"repo": "example/project", "runs": {"13": {"host": "local", "run": "run-13-old", "stopped": True}, "20": {"host": "local", "run": "run-20-old", "stopped": True}}}))\n'
+                'r6 = repr(tempo.check({"number": 20}))\n'
+                'runs.write_text(json.dumps({"repo": "example/project", "runs": {"13": {"host": "local", "run": "run-13-old", "stopped": True}, "20": {"host": "local", "run": "run-20-new", "stopped": True}}}))\n'
+                'r7 = repr(tempo.check({"number": 21}))\n'
+                'print(json.dumps([r1, r2, r3, r4, r5, r6, r7]))\n'
+            )
+            p = subprocess.run(
+                [sys.executable, '-I', '-c', probe, str(INIT), str(TEMPO)],
+                cwd=str(t.cwd),
+                env=t.env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out[0], 'ok()', out)
+            self.assertIn('agent cap reached: 1 of 1 agents running', out[1], out)
+            self.assertIn('agent count unknown (limit: 1 agents)', out[2], out)
+            self.assertIn('agent cap reached: 1 of 1 agents running', out[3], out)
+            self.assertIn('agent cap reached: 1 of 1 agents running', out[4], out)
+            self.assertEqual(out[5], 'ok()', out)
+            self.assertEqual(out[6], 'ok()', out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = TempoEnv(tmp)
+            t.write_fleet('# Fleet\n\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 1 |\n')
+            t.write_runs({'13': {'host': 'local', 'run': 'run-13-old', 'stopped': True}})
+            probe = (
+                'import importlib.util, json, os, pathlib, sys\n'
+                'init = importlib.util.spec_from_file_location("gates", sys.argv[1])\n'
+                'g = importlib.util.module_from_spec(init); init.loader.exec_module(g)\n'
+                'sys.modules["gates"] = g\n'
+                'spec = importlib.util.spec_from_file_location("gates.tempo", sys.argv[2])\n'
+                'tempo = importlib.util.module_from_spec(spec); spec.loader.exec_module(tempo)\n'
+                'sdir = pathlib.Path(os.environ["LAUNCH_FLEET_STATE_DIR"])\n'
+                'r1 = repr(tempo.check({"number": 13}))\n'
+                '(sdir / "runs-vps.json").write_text(json.dumps({"repo": "example/project", "runs": {"99": {"host": "vps", "run": "r99", "stopped": True}}}))\n'
+                'r2 = repr(tempo.check({"number": 14}))\n'
+                'print(json.dumps([r1, r2]))\n'
+            )
+            p = subprocess.run(
+                [sys.executable, '-I', '-c', probe, str(INIT), str(TEMPO)],
+                cwd=str(t.cwd),
+                env=t.env(include_runs=False),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out[0], 'ok()', out)
+            self.assertIn('agent cap reached: 1 of 1 agents running', out[1], out)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

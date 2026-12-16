@@ -1900,6 +1900,12 @@ def release_due($s): release_candidate($s)
 def private_bullet: test("^private ownership: \\[private record\\]\\(https://github\\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]{0,9}#issuecomment-[1-9][0-9]{0,19}\\)$");
 def owned_read:
   def drop_notes: gsub("(?<code>`[^`]*`)|\\((?:`[^`]*`|[^()`])*\\)"; .code // "");
+  def normalize_owned($r; $num):
+    if ($num | type) == "number" then
+      if $r == $W.repo and (. == "changes/" or . == "changes") then "changes/\($num).md"
+      elif . == ".changeset/" or . == ".changeset" then (".changeset/\($num)-*", ".changeset/\($num).*")
+      else . end
+    else . end;
   .number as $num
   | (($W.ownership // {})["\(item_repo)#\(.number)"] // {why: "unread"}) as $private
   | ((.body // "") | split("\n")) as $l
@@ -1910,7 +1916,8 @@ def owned_read:
       | if ($bullets | length) == 0 then [{bad: true}] else
           [$bullets[] | . as $b
            | if ($b | private_bullet) then
-               (if ($private.entries | type) == "array" and ($private.entries | length) > 0 then $private.entries[]
+               (if ($private.entries | type) == "array" and ($private.entries | length) > 0 then
+                  $private.entries[] | . as $e | (.path | normalize_owned($e.repo; $num)) | {repo: $e.repo, path: ., shared: $e.shared}
                 else {bad: $b, why: ($private.why // "unread")} end)
              else [scan("\\bin `([^`]+)`") | .[0]] as $ins
            | ([$ins[] | select(test("^[A-Za-z0-9-]+/(?:\\.[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)$"))] | unique_by(ascii_downcase)) as $named
@@ -1923,11 +1930,7 @@ def owned_read:
                  else $ps[] | (rtrimstr("/") | split("/")) as $parts
                    | if startswith("/") or any($parts[]; . == "" or . == "." or . == "..") or contains(" ") then {bad: $b}
                      else (if $repo != null then $repo | ascii_downcase else $W.repo end) as $r
-                       | (if ($ps | length) == 1 and ($num | type) == "number" then
-                            if $r == $W.repo and (. == "changes/" or . == "changes") then "changes/\($num).md"
-                            elif . == ".changeset/" or . == ".changeset" then (".changeset/\($num)-*", ".changeset/\($num).*")
-                            else . end
-                          else . end)
+                       | (if ($ps | length) == 1 then normalize_owned($r; $num) else . end)
                        | {repo: $r, path: ., shared: ($b | contains("(shared"))} end end end end] end end;
 def owned_paths: owned_read | if any(.[]; has("bad")) then null else . end;
 def owned_unread: [owned_read[] | .bad // empty] | first;

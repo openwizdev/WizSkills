@@ -2,7 +2,7 @@
 name: persona
 description: Draft, preview and save an original custom Wiz persona and matching theme when the owner asks.
 metadata:
-  version: 0.2.0
+  version: 0.2.1
 ---
 
 # Create a local persona

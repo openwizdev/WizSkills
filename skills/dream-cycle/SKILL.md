@@ -2,7 +2,7 @@
 name: dream-cycle
 description: Run a dream-cycle wake or org-wide review into a private report and proven tickets. Use triage for one issue.
 metadata:
-  version: 0.2.0
+  version: 0.2.1
 ---
 
 # Dream cycle

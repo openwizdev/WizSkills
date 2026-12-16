@@ -2,7 +2,7 @@
 name: write-driver
 description: Build and verify an OpenWiz driver for a host. Use when the user asks to write a driver for their host or pastes the write-driver prompt.
 metadata:
-  version: 0.4.1
+  version: 0.4.2
 ---
 
 # Write a driver

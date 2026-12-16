@@ -1350,6 +1350,18 @@ class Review(unittest.TestCase):
                 self.assertEqual((self.state()["writes"], self.state()["issues"]), (0, {}))
                 self.assertEqual(self.state()["calls"], [])
 
+    def test_a_refused_guard_follow_up_keeps_existing_issues_and_a_corrected_retry_files_once(self):
+        kept = {"number": 69, "title": "Another finding (polish for #41, R1)", "body": "kept", "labels": []}
+        self.world({"issues": {PRODUCT: [dict(kept)]}})
+        logged = ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost")
+        out = self.follow_up(*logged, "--class", "guard")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertEqual((self.state()["writes"], self.state()["issues"][PRODUCT]), (0, [kept]))
+        self.assertEqual(self.follow_up(*logged, "--class", "files").stdout.strip(), "filed #71")
+        self.assertEqual(self.follow_up(*logged, "--class", "files").stdout.strip(), "already filed #71")
+        issues = self.state()["issues"][PRODUCT]
+        self.assertEqual(([i["number"] for i in issues], issues[0], self.state()["writes"]), ([69, 71], kept, 1))
+
     def test_a_logged_blocker_of_any_other_class_is_still_filed(self):
         logged = ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost")
         for word in ("input", "error-path", "output", "state", "files", "process", "credential", "other: timing"):

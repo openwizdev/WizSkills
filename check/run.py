@@ -150,10 +150,26 @@ SUITES = {
 PARTS = {'launch-fleet': (['sh', 'skills/launch-fleet/scripts/test.sh'], 10, 'check/launch-fleet-shards.map')}
 
 
+COMMAND_GROUPS = {
+    'launch-fleet': (
+        ('test-merge.py', 'test-gates.py', 'test-tempo.py', 'test-cross-repo-facts.py'),
+        ('test-session.py', 'test-session-2.py', 'test-brief.py'),
+        ('test-status.py', 'test-host.py', 'test-post.py'),
+    ),
+    'install': (('test_first_fleet.py',),),
+}
+
+
 def rows():
     for name, commands in SUITES.items():
         split, count, group_map = PARTS.get(name, (None, 0, None))
-        yield name, name, [c for c in commands if c != split], {}
+        remaining = [c for c in commands if c != split]
+        groups = COMMAND_GROUPS.get(name, ())
+        for index, files in enumerate(groups, 1):
+            selected = [c for c in remaining if Path(c[-1]).name in files]
+            remaining = [c for c in remaining if c not in selected]
+            yield name if index == 1 else f'{name}-{index}', name, selected, {}
+        yield f'{name}-{len(groups) + 1}' if groups else name, name, remaining, {}
         for n in range(1, count + 1):
             yield f'{name}.{n}', name, [split], {'TEST_SHARD': f'{n}/{count}', 'TEST_SHARD_MAP': group_map}
 

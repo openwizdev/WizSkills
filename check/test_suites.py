@@ -116,13 +116,16 @@ class CheckShards(unittest.TestCase):
         self.assertEqual([shard['skill'] for shard in shards[:2]], [None, None])
         standalone = ['python3', '-I', 'check/standalone.py', '--tree', '.']
         self.assertEqual(shards[1]['commands'], [{'suite': standalone, 'argv': standalone, 'cwd': '.'}])
-        whole = [s for s in shards[2:] if '.' not in s['name']]
+        partitions = [s for s in shards[2:] if '.' not in s['name']]
         listed_commands = sorted((shard['skill'], tuple(command['suite']))
-                                 for shard in whole for command in shard['commands'])
+                                 for shard in partitions for command in shard['commands'])
         split = {(row, tuple(suite)) for row, (suite, _, _) in run.PARTS.items()}
         expected = sorted((name, tuple(command)) for name, commands in run.SUITES.items()
                           for command in commands if (name, tuple(command)) not in split)
         self.assertEqual(listed_commands, expected)
+        self.assertEqual(len(listed_commands), len(set(listed_commands)))
+        for row, (suite, _, _) in run.PARTS.items():
+            self.assertEqual(run.SUITES[row].count(suite), 1)
         self.assertEqual([(s['name'], s['skill'], [c['suite'] for c in s['commands']])
                           for s in shards if '.' in s['name']],
                          [(f'{row}.{n}', row, [suite]) for row, (suite, count, _) in run.PARTS.items()
@@ -133,6 +136,22 @@ class CheckShards(unittest.TestCase):
                 self.assertEqual(shard['env'], {})
             for command in shard['commands']:
                 self.assertEqual(set(command), {'suite', 'argv', 'cwd'})
+
+    def test_slow_commands_run_on_separate_shards(self):
+        shards = run.shards(run.ROOT)
+        for skill, count in [('launch-fleet', 4), ('install', 2)]:
+            with self.subTest(skill=skill):
+                groups = [s for s in shards if s['skill'] == skill and '.' not in s['name']]
+                self.assertEqual(len(groups), count)
+                owners = {Path(c['suite'][-1]).name: s['name'] for s in groups for c in s['commands']}
+                if skill == 'install':
+                    self.assertEqual(owners['test_first_fleet.py'], 'install')
+                    self.assertEqual({owner for file, owner in owners.items() if file != 'test_first_fleet.py'},
+                                     {'install-2'})
+                    self.assertEqual(owners['test_onboarding.py'], 'install-2')
+                else:
+                    self.assertEqual(len({owners[file] for file in (
+                        'test-merge.py', 'test-session.py', 'test-status.py', 'test-records.py')}), 4)
 
     def test_every_listed_command_runs_as_listed(self):
         special = {

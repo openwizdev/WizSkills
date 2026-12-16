@@ -3275,8 +3275,6 @@ awk '/^base red / {
   "$TMP/out.txt" > "$TMP/out.next" && mv "$TMP/out.next" "$TMP/out.txt" || die "can't write"
 [ -z "$REPLAY" ] || [ ! -e "$TMP/changed" ] || die "an answer changed since the saved full read"
 [ -z "$REPLAY" ] || ! grep -q '^spec done ' "$TMP/out.txt" || die "a spec done line names the follow-ups open now, so it is read in full"
-# Start gates (#6011): a gates/<name>.py may hold a start line until the next
-# wake. With no gate file, nothing here runs and the output is unchanged.
 for gate in "$(dirname "$0")"/gates/*.py; do
   case ${gate##*/} in __init__.py | '*.py') continue ;; esac
   if grep -q '^start #' "$TMP/out.txt"; then

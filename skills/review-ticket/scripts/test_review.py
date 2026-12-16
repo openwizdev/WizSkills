@@ -1367,9 +1367,9 @@ class Review(unittest.TestCase):
         # catches: an unknown --class word, or --class on a polish follow-up, being filed without a check.
         for name, (extra, refused) in {
                 "unknown word": (("--logged", "re-check", "--user-path", "a cook loses work", "--class", "guards"),
-                                 "refused: --class guards is not a word from references/verdict.md"),
+                                 "refused: --class 'guards' is not a word from references/verdict.md"),
                 "empty word": (("--logged", "re-check", "--user-path", "a cook loses work", "--class", ""),
-                               "refused: --class  is not a word from references/verdict.md"),
+                               "refused: --class '' is not a word from references/verdict.md"),
                 "polish with a class": (("--class", "files"), "refused: --class is only for a --logged blocker")}.items():
             with self.subTest(name):
                 self.world({})

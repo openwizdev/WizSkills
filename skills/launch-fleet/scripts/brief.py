@@ -338,6 +338,10 @@ def main(argv):
     if form is None or len(argv) - 1 != len(form[0]) \
             or not all(re.fullmatch(p, a) for p, a in zip(form[0], argv[1:])):
         return 2
+    if spec_path is None and argv[0] in GOAL_KINDS:
+        print(f'brief: refused: a {argv[0]} brief needs the approved spec: pass --spec <file> and '
+              '--spec-hash <its approved sha256>', file=sys.stderr)
+        return 2
     goal_prefix = ''
     if spec_path is not None:
         try:

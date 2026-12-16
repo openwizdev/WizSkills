@@ -11,6 +11,7 @@ from pathlib import Path
 import os
 import re
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,11 +36,30 @@ OWNER_LOGIN = ("Approvals, repository settings and pushes that change `.github/w
                "login: run those without the helper.")
 
 
+GOAL_KINDS = ('builder', 'fresh', 'reviewer', 're-check')
+SPEC_DIR = tempfile.TemporaryDirectory(prefix='brief-spec-')
+APPROVED_SPEC = Path(SPEC_DIR.name) / 'spec.json'
+APPROVED_SPEC.write_text(json.dumps({'body': '## Goal\n\nSynthetic approved goal.\n'}), encoding='utf-8')
+APPROVED_HASH = hashlib.sha256(b'## Goal\n\nSynthetic approved goal.\n\n').hexdigest()
+GOAL_PREFIX = 'Spec goal (verbatim from the approved spec, sha256 %s):\nSynthetic approved goal.\n\n' % APPROVED_HASH
+
+
+def with_spec(args):
+    args = [str(a) for a in args]
+    if args and args[0] in GOAL_KINDS and '--spec' not in args and '--spec-hash' not in args:
+        return [args[0], '--spec', str(APPROVED_SPEC), '--spec-hash', APPROVED_HASH, *args[1:]]
+    return args
+
+
 def brief(*args, **env):
     base = {k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_') and k != 'GH_REPO'}
-    r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), *map(str, args)],
+    r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), *with_spec(args)],
                        capture_output=True, text=True, timeout=30, env={**base, **env})
-    return r.returncode, r.stdout.rstrip('\n')
+    out = r.stdout.rstrip('\n')
+    if r.returncode == 0 and with_spec(args) != [str(a) for a in args]:
+        assert out.startswith(GOAL_PREFIX), out
+        out = out[len(GOAL_PREFIX):]
+    return r.returncode, out
 
 
 def lookup(skill):
@@ -103,7 +123,7 @@ class Brief(unittest.TestCase):
               '| Reviewer | Codex | Reviewer | Medium | `--provider codex --model reviewer-model --reasoning-level '
               'medium` |\n')
 
-    def review_start(self, fixture, fleet, hosts, builder, installed, builder_model, builder_row):
+    def review_start(self, fixture, fleet, hosts, builder, installed, builder_model, builder_row, spec=APPROVED_SPEC):
         project = fixture['Project'](self, hosts=hosts)
         if hosts == ():
             fixture['effort_drivers'](project, **{'takes-effort': 'takes'})
@@ -128,7 +148,7 @@ class Brief(unittest.TestCase):
         script = section.partition('```sh\n')[2].partition('\n```')[0]
         self.assertTrue(script, 'the non-CloudRoom review has no runnable driver start')
         start = subprocess.run(['/bin/sh', '-c', script, 'review-start', str(HERE), repo, '31', HEAD,
-                                claim_id, builder, builder_model, builder_row],
+                                claim_id, builder, builder_model, builder_row, str(spec), APPROVED_HASH],
                                cwd=project.dir / 'repo', env=env, capture_output=True, text=True, timeout=30)
         return project, claim_id, start
 
@@ -380,10 +400,10 @@ class Snapshot(unittest.TestCase):
     def test_without_the_option_the_brief_is_byte_for_byte_today(self):
         expected = ('You are the builder for %s. Use the build-ticket skill. ' % TICKET + lookup_build() + '. '
                     + PASS_REPO + ' ' + REPORT_TARGET + '\n')
-        r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), 'builder', TICKET],
+        r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), *with_spec(['builder', TICKET])],
                            capture_output=True, timeout=30,
                            env={k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_')})
-        self.assertEqual((r.returncode, r.stdout), (0, expected.encode()))
+        self.assertEqual((r.returncode, r.stdout), (0, (GOAL_PREFIX + expected).encode()))
 
     def test_a_stale_incomplete_or_foreign_snapshot_gives_today_s_brief(self):
         repo = 'synthetic-owner/synthetic-tracker'
@@ -512,7 +532,7 @@ class HarnessSkillPaths(unittest.TestCase):
                     plugin_dir.mkdir()
                     (plugin_dir / 'plugin.json').write_text(manifest)
                 base = {k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_') and k != 'GH_REPO'}
-                ran = subprocess.run([sys.executable, '-I', str(scripts / 'brief.py'), 'builder', TICKET],
+                ran = subprocess.run([sys.executable, '-I', str(scripts / 'brief.py'), *with_spec(['builder', TICKET])],
                                      capture_output=True, text=True, timeout=30, env=base)
                 self.assertEqual(ran.returncode, 0, ran.stderr)
                 self.assertIn(tagged, ran.stdout)
@@ -588,7 +608,7 @@ class QuietChat(unittest.TestCase):
             partial = Path(tmp) / 'partial-snapshot.json'
             raw = '{"repo": "synthetic-owner/synthetic-tracker", "read_at": "2026-01-02T03:04:05Z", "items": ['
             partial.write_text(raw)
-            r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), 'builder', TICKET,
+            r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), *with_spec(['builder', TICKET]),
                                 '--snapshot', str(partial)],
                                capture_output=True, text=True, timeout=30, env=base)
             self.assertEqual((r.returncode, r.stderr), (0, ''))
@@ -615,9 +635,20 @@ class QuietChat(unittest.TestCase):
 
 def brief_raw(*args, **env):
     base = {k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_') and k != 'GH_REPO'}
-    r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), *map(str, args)],
+    r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), *with_spec(args)],
                        capture_output=True, timeout=30, env={**base, **env})
-    return r.returncode, r.stdout, r.stderr
+    out = r.stdout
+    if r.returncode == 0 and with_spec(args) != [str(a) for a in args]:
+        assert out.startswith(GOAL_PREFIX.encode('utf-8')), out
+        out = out[len(GOAL_PREFIX.encode('utf-8')):]
+    return r.returncode, out, r.stderr
+
+
+def bare_brief(*args):
+    base = {k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_') and k != 'GH_REPO'}
+    r = subprocess.run([sys.executable, '-I', str(HERE / 'brief.py'), *map(str, args)],
+                       capture_output=True, text=True, timeout=30, env=base)
+    return r.returncode, r.stdout, r.stderr.strip()
 
 
 def brief_full(*args, **env):
@@ -908,6 +939,79 @@ class SpecGoal(unittest.TestCase):
         self.assertIn('[polish]', text)
         self.assertIn('not a block', text.lower())
 
+
+class SpecRequired(unittest.TestCase):
+    @catches('catches: a builder, fresh, reviewer or re-check brief that skips the goal check and prints a brief '
+             'when the launch passed no approved spec, or a refusal that leaks a brief or gives no reason.')
+    def test_a_goal_brief_without_spec_evidence_is_refused_with_a_clear_reason(self):
+        for args in (('builder', TICKET), ('fresh', TICKET, PR, 'room/12-synthetic', HEAD), ('reviewer', PR, HEAD),
+                     ('reviewer', PR, HEAD, 'same-family'), ('re-check', PR, HEAD, OLD, 'R1,R2', 'none')):
+            with self.subTest(args=args):
+                code, out, err = bare_brief(*args)
+                self.assertEqual((code, out), (2, ''), err)
+                self.assertEqual(err, 'brief: refused: a %s brief needs the approved spec: pass --spec <file> and '
+                                      '--spec-hash <its approved sha256>' % args[0])
+        for args in (('diagnose',), ('fleet', 7, 'synthetic-owner/synthetic-repo'),
+                     ('tick', 'synthetic-owner/synthetic-repo')):
+            with self.subTest(args=args):
+                code, out, err = bare_brief(*args)
+                self.assertEqual((code, err), (0, ''), err)
+                self.assertTrue(out)
+
+    @catches('catches: the documented CloudRoom builder start substituting a refused brief straight into '
+             'room-cli\'s --prompt, so an edited spec still spawns a builder with an empty prompt.')
+    def test_the_documented_builder_start_spawns_nothing_when_the_brief_is_refused(self):
+        text = (HERE.parent / 'references' / 'builders.md').read_text(encoding='utf-8')
+        [block] = [b for b in re.findall(r'```sh\n(.*?)```', text, re.S) if 'room-cli thread spawn' in b]
+        with tempfile.TemporaryDirectory(prefix='builder-start-') as folder:
+            folder = Path(folder)
+            calls = folder / 'calls.jsonl'
+            (folder / 'bin').mkdir()
+            stub = folder / 'bin' / 'room-cli'
+            stub.write_text('#!%s\nimport json, os, sys\nwith open(os.environ["ROOM_CALLS"], "a") as f:\n'
+                            '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n' % sys.executable)
+            stub.chmod(0o755)
+            edited = folder / 'edited.json'
+            edited.write_text(json.dumps({'body': '## Goal\n\nSynthetic goal edited after approval.\n'}))
+            env = {k: v for k, v in os.environ.items() if not k.startswith('OPENWIZ_') and k != 'GH_REPO'}
+            env.update(PATH=os.pathsep.join([str(folder / 'bin'), os.environ['PATH']]), ROOM_CALLS=str(calls))
+            for name, spec, spawned in (('approved', APPROVED_SPEC, True), ('edited', edited, False)):
+                with self.subTest(spec=name):
+                    calls.write_text('')
+                    script = (block.replace("<this skill's folder>", str(HERE.parent))
+                              .replace('<ticket repo>#<N>', TICKET).replace('<spec file>', shlex.quote(str(spec)))
+                              .replace('<approved sha256>', APPROVED_HASH).replace('<ticket title>', 'synthetic')
+                              .replace('<harness>', 'synthetic').replace('<model>', 'synthetic')
+                              .replace('<effort>', 'high').replace('<N>', '12'))
+                    self.assertNotIn('<', script)
+                    r = subprocess.run(['sh', '-eu', '-c', script], capture_output=True, text=True, timeout=30,
+                                       env=env)
+                    made = [json.loads(line) for line in calls.read_text().splitlines()]
+                    if spawned:
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        self.assertEqual(len(made), 1)
+                        prompt = made[0][made[0].index('--prompt') + 1]
+                        self.assertEqual(prompt, GOAL_PREFIX + brief_full('builder', TICKET)[1])
+                    else:
+                        self.assertNotEqual(r.returncode, 0)
+                        self.assertEqual(made, [])
+                        self.assertIn('brief:', r.stderr)
+
+
+    @catches('catches: the documented driver review start editing the claim or starting a reviewer with an '
+             'empty brief when brief.py refuses an edited spec.')
+    def test_the_driver_review_start_starts_nothing_when_the_brief_is_refused(self):
+        fixture = runpy.run_path(str(HERE / 'test-host.py'))
+        with tempfile.TemporaryDirectory(prefix='review-start-') as folder:
+            edited = Path(folder) / 'edited.json'
+            edited.write_text(json.dumps({'body': '## Goal\n\nSynthetic goal edited after approval.\n'}))
+            project, claim_id, start = Brief.review_start(self, fixture, fixture['FLEET_MD'] + Brief.MODELS, ('local',),
+                                                          'claude', ('claude', 'codex'), 'builder-model', 'Builder',
+                                                          spec=edited)
+        self.assertNotEqual(start.returncode, 0, start.stdout)
+        self.assertNotIn('started', start.stdout)
+        self.assertEqual(project.calls(), [])
+        self.assertEqual(project.ticket(31), [('launch-fleet: review starting ' + HEAD, '')])
 
 if __name__ == '__main__':
     unittest.main()

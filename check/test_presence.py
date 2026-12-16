@@ -160,11 +160,17 @@ class Presence(unittest.TestCase):
         base_env = clean_brief_env()
         flagged_env = {**base_env, 'OPENWIZ_RUN_CARD': 'on', 'OPENWIZ_PRESENCE': '1'}
         resolved_entries = set()
+        spec_dir = tempfile.TemporaryDirectory(prefix='presence-spec-')
+        self.addCleanup(spec_dir.cleanup)
+        spec = Path(spec_dir.name) / 'spec.md'
+        spec.write_bytes(b'## Goal\n\nSynthetic approved goal.\n')
+        spec_args = ('--spec', str(spec), '--spec-hash', hashlib.sha256(spec.read_bytes()).hexdigest())
         for args in cases:
             with self.subTest(kind=args):
-                plain = subprocess.run([sys.executable, '-I', str(FLEET / 'brief.py'), *args],
+                given = (*args, *spec_args) if args[0] in ('builder', 'fresh', 'reviewer', 're-check') else args
+                plain = subprocess.run([sys.executable, '-I', str(FLEET / 'brief.py'), *given],
                                        capture_output=True, text=True, timeout=30, env=base_env)
-                flagged = subprocess.run([sys.executable, '-I', str(FLEET / 'brief.py'), *args],
+                flagged = subprocess.run([sys.executable, '-I', str(FLEET / 'brief.py'), *given],
                                          capture_output=True, text=True, timeout=30, env=flagged_env)
                 self.assertEqual((plain.returncode, plain.stderr), (0, ''), args)
                 self.assertEqual((flagged.returncode, flagged.stderr), (0, ''), args)

@@ -1224,7 +1224,7 @@ BUILD_REQUEST = ('{"repository": "synthetic-owner/synthetic-repo", "ticket": 5, 
                  '"harness": "claude", "model": "synthetic-builder"}')
 REVIEW_REQUEST = ('{"repository": "synthetic-owner/synthetic-repo", "ticket": 12, "skill": "review-ticket", '
                   '"harness": "codex", "model": "synthetic-table-reviewer"}')
-BRIEF_SHA256 = 'f2e043728af91cec59519bdf0b8ed7bfa224a919e26356440967a607fd201fe8'
+BRIEF_SHA256 = '33735af6601a53051d1b310b9d664ab76ea25bd7943b02ea748361cd30494f33'
 PRESENCE_WORDS = re.compile(r'orchestrated by|run card|run-card|openwiz:run|openwiz \d|presence', re.I)
 HARNESS_BINS = ('claude', 'codex', 'gemini', 'opencode', 'cursor', 'agy')
 HARNESS_RECORDER = (

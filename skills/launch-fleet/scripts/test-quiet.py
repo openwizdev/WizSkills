@@ -112,17 +112,22 @@ def check_generated_briefs(root):
     if not brief_py.is_file():
         return []
     findings, env = [], {k: v for k, v in os.environ.items() if k != 'OPENWIZ_TOKEN_SERVICE'}
-    for args in SYNTHETIC_BRIEFS:
-        try:
-            proc = subprocess.run([sys.executable, '-I', str(brief_py), *args], capture_output=True, text=True,
-                                  timeout=15, stdin=subprocess.DEVNULL, env=env)
-        except (OSError, subprocess.TimeoutExpired):
-            findings.append(f'scripts/brief.py ({args[0]}): unreadable: brief.py failed to run')
-            continue
-        if proc.returncode != 0:
-            findings.append(f'scripts/brief.py ({args[0]}): unreadable: brief.py exited {proc.returncode}')
-            continue
-        findings.extend(scan_content(f'brief:{args[0]}', proc.stdout, is_script=True))
+    with tempfile.TemporaryDirectory(prefix='quiet-spec-') as spec_dir:
+        spec = Path(spec_dir) / 'spec.md'
+        spec.write_bytes(b'## Goal\n\nSynthetic approved goal.\n')
+        spec_args = ['--spec', str(spec), '--spec-hash', '03546cfb70f0830883eb2c2d43d0a02610acf126b44de6a4e91a40425db0f332']
+        for args in SYNTHETIC_BRIEFS:
+            try:
+                given = [*args, *spec_args] if args[0] in ('builder', 'fresh', 'reviewer', 're-check') else list(args)
+                proc = subprocess.run([sys.executable, '-I', str(brief_py), *given], capture_output=True, text=True,
+                                      timeout=15, stdin=subprocess.DEVNULL, env=env)
+            except (OSError, subprocess.TimeoutExpired):
+                findings.append(f'scripts/brief.py ({args[0]}): unreadable: brief.py failed to run')
+                continue
+            if proc.returncode != 0:
+                findings.append(f'scripts/brief.py ({args[0]}): unreadable: brief.py exited {proc.returncode}')
+                continue
+            findings.extend(scan_content(f'brief:{args[0]}', proc.stdout, is_script=True))
     return findings
 
 

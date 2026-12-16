@@ -211,10 +211,16 @@ PATTERNS = (
                                r'|(?<![A-Za-z0-9])(?i:bearer)[ \t]+(?=[A-Za-z0-9._~+/-]*[0-9])[A-Za-z0-9._~+/-]{20,}')),
     ('private key', re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')),
     ('password', re.compile(
-        r'''(?i)(?<![A-Za-z0-9])(?:password|passwd|pwd)\b["'\x60]?[ \t]*[:=]'''
+        r'''(?i)(?:(?<![A-Za-z0-9])(?:password|passwd|pwd)\b["'\x60]?[ \t]*[:=]'''
         r'''(?:(?P<q>["'\x60])(?![<$%{*\s])(?:(?!(?P=q)).){8,}(?P=q)'''
         r'''|[ \t]+(?P<s>["'\x60])[ \t]*(?![<$%{*\s])(?:(?!(?P=s)).){8,}(?P=s)'''
-        r'''|[ \t]*["'\x60]?(?![<$%{*])[^\s"'\x60<>]{8,})''')),
+        r'''|[ \t]*["'\x60]?(?![<$%{*])[^\s"'\x60<>]{8,})'''
+        r'''|(?:(?<![A-Za-z0-9])(?:password|passwd|pwd)\b["'\x60][ \t]*[:=]'''
+        r'''|(?<![A-Za-z0-9"'\x60])(?:password|passwd|pwd)\b[ \t]*[:=]'''
+        r'''|(?<=["])(?:password|passwd|pwd)\b[ \t]*[:=](?=['\x60])'''
+        r'''|(?<=['])(?:password|passwd|pwd)\b[ \t]*[:=](?=["\x60])'''
+        r'''|(?<=[\x60])(?:password|passwd|pwd)\b[ \t]*[:=](?=["']))'''
+        r'''(?P<l>["'\x60])[ \t]+(?![<$%{*\s])(?:(?!(?P=l)).){8,}(?P=l))''')),
     ('quoted decision words', re.compile(r'(?<!\*)\*\*(?=\S)(?:(?!\*\*).)+?:\*\*[ \t]*\\?["“”]')),
     ('Cursor agent session URL', re.compile(
         r'(?<![A-Za-z0-9.-])(?:https?://)?(?:www\.)?cursor\.com/(?:agents/bc-|background-agent\?[^\s"\'`<>)\]]*?\bbcId=bc-)'

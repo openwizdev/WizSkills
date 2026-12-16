@@ -31,7 +31,7 @@ TYPES = {
 SOURCES = dict(producer=dict, consumers=list, cutoff=dict, hold=dict, revision=dict, rule=str, labels=dict,
                claims=list, evidence=list)
 OPTIONAL_SOURCES = dict(fleet_md=str)
-OPTIONAL_GRANT = dict(fleet_md=str, grant_comment=(dict, type(None)))
+OPTIONAL_GRANT = dict(fleet_md=str, grant_comment=(dict, type(None)), grant_comment_ref=(dict, type(None)))
 
 
 class Refusal(Exception):
@@ -114,7 +114,7 @@ def bound_intent(record, snapshot):
     return checked(intents[0], 'intent')
 
 
-def grant_valid(bundle, consumer, record, current, fleet_md=None):
+def grant_valid(bundle, consumer, record, current, fleet_md=None, *, live_comment=None):
     grant, snap = bundle['grant'], bundle['snapshot']
     if 'fleet_md' in bundle and fleet_md is not None and bundle['fleet_md'] != fleet_md:
         return False
@@ -126,16 +126,18 @@ def grant_valid(bundle, consumer, record, current, fleet_md=None):
         grants.record_authors(effective_fleet)
     except ValueError:
         return False
+    if live_comment is not None and bundle.get('grant_comment') is not None and bundle['grant_comment'] != live_comment:
+        return False
     call = {k: copy.deepcopy(bundle[k]) for k in TYPES['grant']}
     call['fleet_md'] = effective_fleet
-    call['grant_comment'] = copy.deepcopy(bundle.get('grant_comment'))
+    call['grant_comment'] = copy.deepcopy(live_comment if live_comment is not None else bundle.get('grant_comment'))
     return (type(grant) is dict and grant.get('ticket') == consumer['ticket'] == snap.get('ticket')
             and all(grant.get(k) == snap.get(k) == record[k] for k in ('repository', 'spec'))
             and grant.get('approval') == current
             and grants.check_grant(**call)['purpose_current'])
 
 
-def assess(record, snapshot, sources, intent):
+def assess(record, snapshot, sources, intent, *, live_fleet=None, live_comments=None):
     labels, hold, revision = sources['labels'], sources['hold'], sources['revision']
     current = snapshot['approval']
     covered = [h for h in hold['history'] if h['id'] == hold['comment']]
@@ -190,11 +192,16 @@ def assess(record, snapshot, sources, intent):
     tickets = [c['ticket'] for c in sources['consumers']]
     require(len(set(tickets)) == len(tickets) and tickets.count(snapshot['ticket']) == 1,
             'the released ticket is not exactly one evidenced consumer')
+    if live_fleet is not None and 'fleet_md' in sources:
+        require(sources['fleet_md'] == live_fleet, 'supplied fleet policy disagrees with live policy')
+    effective_sources_fleet = live_fleet if live_fleet is not None else sources.get('fleet_md')
+    live_comments = live_comments or {}
     for consumer in sources['consumers']:
         require(consumer['approval'] == current, f"consumer #{consumer['ticket']} is not on the current approval")
         ids = []
-        for bundle in consumer['grants']:
-            require(grant_valid(bundle, consumer, record, current, sources.get('fleet_md')),
+        for idx, bundle in enumerate(consumer['grants']):
+            live_comment = live_comments.get((consumer['ticket'], idx))
+            require(grant_valid(bundle, consumer, record, current, effective_sources_fleet, live_comment=live_comment),
                     f"a grant is not valid for consumer #{consumer['ticket']}")
             ids.append(bundle['grant']['grant_id'])
         expected.append(dict(ticket=consumer['ticket'], approval=consumer['approval'],
@@ -239,6 +246,59 @@ def check_on1(record, snapshot, sources, effect_boundary):
     intent = bound_intent(record, snapshot)
     try:
         assess(record, snapshot, sources, intent)
+        state, reason, detail, current = 'disabled', 'unfenced_effect', 'evidence current; release disabled (OB-A1)', True
+    except Refusal as refusal:
+        state, reason, detail, current = refusal.state, refusal.reason, refusal.detail, False
+    except (KeyError, TypeError) as error:
+        raise ValueError('incomplete ON1 source') from error
+    result = dict(schema='openwiz.ops-dispatch.v1', kind='result', operation_key=record['operation_key'],
+                  intent_id=intent['id'], state=state, reason=reason, next='end', effects=[])
+    return dict(result=checked(result, 'result'), evidence_current=current, detail=detail)
+
+
+def check_on1_live(record, snapshot, sources, effect_boundary, *, base_ref='HEAD', graphql=None):
+    record, snapshot = checked(record, 'on1'), checked(snapshot, 'snapshot')
+    work_sources = read_sources(copy.deepcopy(sources))
+    intent = bound_intent(record, snapshot)
+    try:
+        try:
+            live_fleet = grants.read_live_fleet_policy(record['repository'], base_ref=base_ref, graphql=graphql)
+            protected = grants.protected_paths(live_fleet)
+        except ValueError as error:
+            deny('refused', 'incomplete_read', f'live fleet policy unreadable: {error}')
+        live_comments = {}
+        if protected:
+            for consumer in work_sources['consumers']:
+                for idx, bundle in enumerate(consumer['grants']):
+                    grant = bundle['grant']
+                    touched = [p['path'] for p in (grant.get('paths') or ()) if type(p) is dict and type(p.get('path')) is str]
+                    for change in bundle.get('changes') or ():
+                        if type(change) is dict:
+                            if type(change.get('path')) is str:
+                                touched.append(change['path'])
+                            if type(change.get('previous_path')) is str:
+                                touched.append(change['previous_path'])
+                    if not any(grants.is_protected(p, protected) for p in touched):
+                        continue
+                    try:
+                        ref = grants.extract_grant_comment_ref(grant, bundle.get('grant_comment_ref'))
+                    except ValueError as error:
+                        deny('refused', 'stale_binding', str(error))
+                    require(ref is not None, f"protected grant for consumer #{consumer['ticket']} names no comment reference")
+                    try:
+                        live = grants.read_protected_grant_evidence(
+                            ref['repository'], ref['subject'], comment_id=ref['comment_id'],
+                            database_id=ref['database_id'], ticket=consumer['ticket'],
+                            base_ref=base_ref, graphql=graphql, fleet_md=live_fleet,
+                        )
+                    except ValueError as error:
+                        msg = str(error)
+                        reason = ('stale_binding' if any(w in msg for w in (
+                            'not found', 'mismatch', 'another ticket', 'not linked', 'does not match'))
+                            else 'incomplete_read')
+                        deny('refused', reason, msg)
+                    live_comments[(consumer['ticket'], idx)] = live['grant_comment']
+        assess(record, snapshot, work_sources, intent, live_fleet=live_fleet, live_comments=live_comments)
         state, reason, detail, current = 'disabled', 'unfenced_effect', 'evidence current; release disabled (OB-A1)', True
     except Refusal as refusal:
         state, reason, detail, current = refusal.state, refusal.reason, refusal.detail, False

@@ -2,6 +2,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import sys
@@ -831,7 +832,6 @@ class ProtectedGrantProof(unittest.TestCase):
             dict(purpose_current=True, diff_current=True, next='end', effects=[]),
         )
 
-        # Live GraphQL reader boundary (policy + exact comment + paginated reactions + safe retry)
         issue_url = 'https://github.com/synthetic/ops/issues/9001#issuecomment-9050'
         pr_url = 'https://github.com/synthetic/ops/pull/77#issuecomment-9055'
         state = {'fleet_md': PROTECTED_FLEET, 'fail_rx': False, 'issue_nodes': [
@@ -890,7 +890,6 @@ class ProtectedGrantProof(unittest.TestCase):
             g.check_grant_live(*protected_fixture(pr_url), graphql=fake_graphql),
             dict(purpose_current=True, diff_current=True, next='end', effects=[]),
         )
-        # Missing comment on intended ticket or unlinked PR refuses
         self.assertEqual(
             g.check_grant_live(*protected_fixture('https://github.com/synthetic/ops/issues/9001#issuecomment-9999'),
                                graphql=fake_graphql),
@@ -901,6 +900,44 @@ class ProtectedGrantProof(unittest.TestCase):
             g.check_grant_live(*protected_fixture(pr_url), graphql=fake_graphql),
             dict(purpose_current=False, diff_current=False, next='end', effects=[]),
         )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            payloads = {
+                'policy': {'data': {'repository': {'object': {'text': PROTECTED_FLEET}}}},
+                'issue': {'data': {'repository': {'issue': {'number': 9001, 'comments': {
+                    'pageInfo': {'hasNextPage': False, 'endCursor': None},
+                    'nodes': [{
+                        'id': 'IC_gh_9050', 'databaseId': 9050, 'url': issue_url,
+                        'createdAt': '2026-12-15T10:00:00Z', 'lastEditedAt': None,
+                        'author': {'__typename': 'Bot', 'login': 'fleet-app'}, 'body': body,
+                        'reactions': {'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': [rx()]},
+                    }],
+                }}}}},
+            }
+            (tmp / 'payloads.json').write_text(json.dumps(payloads))
+            fake_gh = tmp / 'gh'
+            fake_gh.write_text(
+                '#!/usr/bin/env python3\nimport json, os, sys\n'
+                'p = json.load(open(os.environ["FAKE_GRANTS_GH"]))\n'
+                'fields = dict(a.split("=", 1) for a in sys.argv[3:] if "=" in a)\n'
+                'q = fields["query"]\n'
+                'print(json.dumps(p["policy"] if "object(expression:" in q else p["issue"]))\n'
+            )
+            fake_gh.chmod(0o755)
+            old_path, old_env = os.environ['PATH'], os.environ.get('FAKE_GRANTS_GH')
+            os.environ['PATH'] = f'{tmp}{os.pathsep}{old_path}'
+            os.environ['FAKE_GRANTS_GH'] = str(tmp / 'payloads.json')
+            try:
+                self.assertEqual(
+                    g.check_grant_live(*protected_fixture(issue_url)),
+                    dict(purpose_current=True, diff_current=True, next='end', effects=[]),
+                )
+            finally:
+                os.environ['PATH'] = old_path
+                if old_env is None:
+                    os.environ.pop('FAKE_GRANTS_GH', None)
+                else:
+                    os.environ['FAKE_GRANTS_GH'] = old_env
 
     def test_check_grant_requires_policy_instead_of_single_default_path(self):
         self.assertEqual(

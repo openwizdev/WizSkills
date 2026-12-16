@@ -1,3 +1,4 @@
+import copy
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -182,7 +183,8 @@ def check_grant(grant, envelope, intent, snapshot, sources, assessment, changes,
             touched_protected = [p for p in touched if is_protected(p, protected)]
             if touched_protected:
                 bots = {a.lower() for a in (authors or ()) if type(a) is str and a.lower().endswith('[bot]')}
-                require(grant_comment is not None and is_trusted_bot(grant_comment, bots)
+                require(grant_comment is not None and _grant_comment_bound(grant_comment, grant)
+                        and is_trusted_bot(grant_comment, bots)
                         and has_owner_thumbs_up(grant_comment, owner), 'protected grant requires owner thumbs-up')
                 f4 = _protected_f4_grant_paths(grant_comment.get('body') or '', grant['repository'].lower())
                 require(all(any(exact_path(r, p) for r in f4) for p in touched_protected),
@@ -220,11 +222,13 @@ def authored(author, authors):
 REPO_NAME = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
 GRANT = re.compile(r'F4 supporting edits? granted', re.I)
 PROTECTED_F4_LINE = re.compile(
-    r'^\s*(?:\*\*)?F4 supporting edits? granted(?:\s*\([^)]*\))?(?:\*\*)?:(?:\*\*)?\s*(.*?)\s*$', re.I)
-PROTECTED_F4_BULLET = re.compile(r'^\s*[-*]\s+(.*?)\s*$')
+    r'^[ ]{0,3}(?:\*\*F4 supporting edits? granted:\*\*|\*\*F4 supporting edits? granted\*\*:|'
+    r'F4 supporting edits? granted:)\s*(.*?)\s*$', re.I)
+PROTECTED_F4_BULLET = re.compile(r'^[ ]{0,3}[-*]\s+(.*?)\s*$')
 PROTECTED_F4_NEGATION = re.compile(
-    r'\b(?:exclud(?:e[sd]?|ing)|not|except|without|never|no|none|deny|denied|'
-    r'refus(?:e[sd]?|ing)|revok(?:e[sd]?|ing)|outside|unrelated|instead|rather|'
+    r'\b(?:exclud(?:e[sd]?|ing)|not|cannot|except|without|never|no|none|deny|denied|'
+    r'refus(?:e[sd]?|ing)|revok(?:e[sd]?|ing)|withdraw(?:n|ing)?|rescind(?:ed|ing)?|'
+    r'unapproved|disapproved|outside|unrelated|instead|rather|'
     r'omit(?:ted|ting)?|reject(?:ed|ing)?|skip(?:ped|ping)?|other\s+than)\b', re.I)
 PROTECTED_F4_RESIDUAL = re.compile(r'[\s,;:.]*(?:and[\s,;:.]*)*', re.I)
 STANDALONE_APPROVAL = re.compile(r'^\s*\*\*Approved on its own by\b', re.I)
@@ -232,6 +236,37 @@ OWNED_PATHS_LINE = re.compile(r'^\s*Owned paths:\s*(.+)$', re.I)
 REPO_IN = re.compile(r'\bin\s+(`?)([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)\1(?=$|[\s,;.)])')
 ISO_TIMESTAMP = re.compile(
     r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6})\d*)?(Z|[+-]\d{2}:\d{2})$')
+COMMENT_URL = re.compile(
+    r'^https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)#issuecomment-([1-9][0-9]*)$',
+    re.I)
+COMMENT_REF_ID = re.compile(r'^(?:issue)?comment:([A-Za-z0-9_=-]+)$', re.I)
+TICKET_LINK = re.compile(
+    r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part of)\b:?\s+'
+    r'(?:https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/(\d+)\b'
+    r'|([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)?#(\d+)\b)', re.I)
+
+POLICY_QUERY = '''query($owner: String!, $name: String!, $expression: String!) {
+  repository(owner: $owner, name: $name) {
+    object(expression: $expression) { ... on Blob { text } } } }'''
+ISSUE_COMMENTS_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) { issue(number: $number) { number
+    comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
+      nodes { id databaseId url createdAt lastEditedAt author { __typename login } body
+        reactions(first: 100, content: THUMBS_UP) { pageInfo { hasNextPage endCursor }
+          nodes { content createdAt user { __typename login } } } } } } } }'''
+PR_COMMENTS_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    number body
+    closingIssuesReferences(first: 50) { nodes { number repository { nameWithOwner } } }
+    comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
+      nodes { id databaseId url createdAt lastEditedAt author { __typename login } body
+        reactions(first: 100, content: THUMBS_UP) { pageInfo { hasNextPage endCursor }
+          nodes { content createdAt user { __typename login } } } } } } } }'''
+REACTIONS_QUERY = '''query($id: ID!, $after: String) {
+  node(id: $id) { ... on IssueComment {
+    reactions(first: 100, content: THUMBS_UP, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes { content createdAt user { __typename login } } } } } }'''
 
 
 def _is_path(token):
@@ -279,6 +314,7 @@ def is_trusted_bot(comment, bots):
 
 
 PROTECTED_NONE_LINE = re.compile(r'^(?:-\s+)?`?none`?\.?$', re.I)
+PROTECTED_BULLET_ANY = re.compile(r'^\s*(?:[-*+]|\d+\.)\s+')
 
 
 def protected_paths(fleet_md):
@@ -287,16 +323,20 @@ def protected_paths(fleet_md):
                    if line.startswith('## ') and line[3:].strip().lower() == 'protected paths')
     require(headings >= 1, 'docs/agents/fleet.md is missing ## Protected paths section')
     require(headings == 1, 'docs/agents/fleet.md has duplicate ## Protected paths sections')
-    inside, paths, explicit_none = False, [], 0
+    inside, sec_lines = False, []
     for line in fleet_md.splitlines():
         if line.startswith('## '):
             inside = line[3:].strip().lower() == 'protected paths'
             continue
-        if not inside:
-            continue
-        if PROTECTED_NONE_LINE.fullmatch(line.strip()):
-            explicit_none += 1
-            continue
+        if inside:
+            sec_lines.append(line)
+    non_blank = [line for line in sec_lines if line.strip()]
+    if any(PROTECTED_NONE_LINE.fullmatch(line.strip()) for line in non_blank):
+        require(len(non_blank) == 1 and not non_blank[0].startswith(('    ', '\t')),
+                'malformed protected path entry in docs/agents/fleet.md')
+        return []
+    paths = []
+    for line in sec_lines:
         if line.startswith('- '):
             tokens = re.findall(r'`([^`]*)`', line[2:])
             valid = [t for t in tokens if _is_path(t)]
@@ -304,9 +344,8 @@ def protected_paths(fleet_md):
             for p in valid:
                 if p not in paths:
                     paths.append(p)
-    if explicit_none:
-        require(explicit_none == 1 and not paths, 'malformed protected path entry in docs/agents/fleet.md')
-        return []
+        elif PROTECTED_BULLET_ANY.match(line):
+            raise ValueError('malformed protected path entry in docs/agents/fleet.md')
     require(bool(paths), 'docs/agents/fleet.md has an empty ## Protected paths section')
     return paths
 
@@ -404,6 +443,7 @@ def _f4_grant_paths(body, repo):
 
 def _parse_protected_f4_entry(text, owner, repos, paths):
     pos = 0
+    before = len(paths)
     residual_parts = []
     for t in re.finditer(r'`([^`]*)`', text):
         prefix = text[pos:t.start()]
@@ -421,7 +461,7 @@ def _parse_protected_f4_entry(text, owner, repos, paths):
         pos = t.end()
     residual_parts.append(text[pos:])
     residual = ''.join(residual_parts)
-    if '`' in residual:
+    if len(paths) == before or '`' in residual or PROTECTED_F4_NEGATION.search(residual):
         return False
     return PROTECTED_F4_RESIDUAL.fullmatch(residual) is not None
 
@@ -463,7 +503,11 @@ def _protected_f4_grant_paths(body, repo):
     if not paths or len(repos) > 1 or (repos and repo not in repos):
         return []
     for idx, line in enumerate(lines):
-        if idx in decl_lines or not PROTECTED_F4_NEGATION.search(line):
+        if idx in decl_lines:
+            if PROTECTED_F4_NEGATION.search(re.sub(r'`[^`]*`', '', line)):
+                return []
+            continue
+        if not PROTECTED_F4_NEGATION.search(line):
             continue
         mentioned = [t.group(1) for t in re.finditer(r'`([^`]*)`', line) if _is_path(t.group(1))]
         if not mentioned or any(covers(m, p) or covers(p, m) for p in paths for m in mentioned):
@@ -515,6 +559,329 @@ def has_owner_thumbs_up(comment, owner):
             continue
         return True
     return False
+
+
+def _parse_comment_url(url):
+    if type(url) is not str:
+        return None
+    m = COMMENT_URL.fullmatch(url.strip())
+    if not m:
+        return None
+    repo, kind, number, dbid = m.groups()
+    return repo.lower(), {'kind': 'issue' if kind.lower() == 'issues' else 'pull_request', 'number': int(number)}, int(dbid)
+
+
+def _grant_comment_bound(comment, grant):
+    if type(comment) is not dict or type(grant) is not dict:
+        return False
+    cid = comment.get('id')
+    if type(cid) is not str or not cid.strip():
+        return False
+    repo = comment.get('repository')
+    grant_repo = grant.get('repository')
+    if (type(repo) is not str or not REPO_NAME.fullmatch(repo) or type(grant_repo) is not str
+            or repo.lower() != grant_repo.lower()):
+        return False
+    subject = comment.get('subject')
+    if (type(subject) is not dict or set(subject) != {'kind', 'number'}
+            or type(subject['number']) is not int or subject['number'] <= 0):
+        return False
+    if subject['kind'] == 'issue':
+        if subject != grant.get('subject') or subject['number'] != grant.get('ticket'):
+            return False
+    elif subject['kind'] == 'pull_request':
+        linked = comment.get('linked_tickets')
+        if type(linked) is not list or not linked:
+            return False
+        matched_ticket = False
+        for item in linked:
+            if (type(item) is not dict or set(item) != {'repository', 'number'}
+                    or type(item['repository']) is not str or not REPO_NAME.fullmatch(item['repository'])
+                    or type(item['number']) is not int or item['number'] <= 0):
+                return False
+            if item['repository'].lower() == grant_repo.lower() and item['number'] == grant.get('ticket'):
+                matched_ticket = True
+        if not matched_ticket:
+            return False
+    else:
+        return False
+    dbid = comment.get('databaseId')
+    if 'databaseId' in comment and dbid is not None and (type(dbid) is not int or dbid <= 0):
+        return False
+    if 'url' in comment:
+        parsed = _parse_comment_url(comment.get('url'))
+        if parsed is None or parsed[0] != grant_repo.lower() or parsed[1] != subject:
+            return False
+        if 'databaseId' in comment and dbid != parsed[2]:
+            return False
+    for entry in grant.get('evidence') or ():
+        if type(entry) is not dict or type(entry.get('source')) is not str:
+            continue
+        src = entry['source']
+        parsed_ev = _parse_comment_url(src)
+        if parsed_ev is not None:
+            if parsed_ev[0] != grant_repo.lower() or parsed_ev[1] != subject or dbid != parsed_ev[2]:
+                return False
+            if 'url' in comment and _parse_comment_url(comment.get('url')) != parsed_ev:
+                return False
+            continue
+        m_id = COMMENT_REF_ID.fullmatch(src)
+        if m_id is not None:
+            ref_id = m_id.group(1)
+            if cid != ref_id and not (type(dbid) is int and str(dbid) == ref_id):
+                return False
+    return True
+
+
+def _default_graphql(query, variables):
+    snap_path = Path(__file__).resolve().parent / 'snapshot.py'
+    snap_spec = importlib.util.spec_from_file_location('launch_fleet_snapshot_live', snap_path)
+    snap_mod = importlib.util.module_from_spec(snap_spec)
+    snap_spec.loader.exec_module(snap_mod)
+    argv = ['api', 'graphql', '-f', f'query={query}']
+    for k, v in variables.items():
+        if type(v) is bool:
+            argv += ['-F', f'{k}={str(v).lower()}']
+        elif v is not None:
+            argv += ['-F' if type(v) is int else '-f', f'{k}={v}']
+    try:
+        r = snap_mod.gh(*argv)
+    except Exception as exc:
+        raise ValueError(f'live GraphQL read failed: {exc}') from exc
+    if r.returncode != 0 or not r.stdout.strip():
+        raise ValueError('live GraphQL read failed')
+    try:
+        payload = json.loads(r.stdout)
+    except ValueError as exc:
+        raise ValueError('live GraphQL answer unreadable') from exc
+    if type(payload) is not dict or payload.get('errors') or type(payload.get('data')) is not dict:
+        raise ValueError('live GraphQL answer returned errors or bad shape')
+    return payload['data']
+
+
+def read_live_fleet_policy(repository, *, base_ref='HEAD', graphql=None):
+    require(type(repository) is str and REPO_NAME.fullmatch(repository) is not None, 'invalid repository')
+    require(type(base_ref) is str and bool(base_ref.strip()), 'invalid base ref')
+    owner, name = repository.split('/', 1)
+    call = _default_graphql if graphql is None else graphql
+    data = call(POLICY_QUERY, {'owner': owner, 'name': name, 'expression': f'{base_ref}:docs/agents/fleet.md'})
+    text = (((data or {}).get('repository') or {}).get('object') or {}).get('text')
+    require(type(text) is str, 'missing docs/agents/fleet.md at base')
+    protected_paths(text)
+    record_authors(text)
+    return text
+
+
+def extract_grant_comment_ref(grant, comment_ref=None):
+    require(type(grant) is dict and type(grant.get('repository')) is str
+            and REPO_NAME.fullmatch(grant['repository']) is not None, 'invalid grant')
+    grant_repo = grant['repository'].lower()
+    found = []
+    if comment_ref is not None:
+        require(type(comment_ref) is dict
+                and set(comment_ref) <= {'repository', 'subject', 'comment_id', 'database_id', 'url'},
+                'malformed grant comment reference')
+        ref_repo = comment_ref.get('repository', grant['repository'])
+        require(type(ref_repo) is str and REPO_NAME.fullmatch(ref_repo) is not None
+                and ref_repo.lower() == grant_repo, 'grant comment reference repository mismatch')
+        subj = comment_ref.get('subject')
+        cid = comment_ref.get('comment_id')
+        dbid = comment_ref.get('database_id')
+        if 'url' in comment_ref and comment_ref['url'] is not None:
+            parsed = _parse_comment_url(comment_ref['url'])
+            require(parsed is not None and parsed[0] == grant_repo, 'invalid grant comment url')
+            if subj is None:
+                subj = parsed[1]
+            else:
+                require(subj == parsed[1], 'grant comment reference subject mismatches url')
+            if dbid is None:
+                dbid = parsed[2]
+            else:
+                require(dbid == parsed[2], 'grant comment reference database_id mismatches url')
+        require(type(subj) is dict and set(subj) == {'kind', 'number'}
+                and subj['kind'] in ('issue', 'pull_request')
+                and type(subj['number']) is int and subj['number'] > 0, 'invalid grant comment subject')
+        if subj['kind'] == 'issue':
+            require(subj['number'] == grant.get('ticket'), 'grant comment reference targets another ticket')
+        require((type(cid) is str and bool(cid.strip())) or (type(dbid) is int and dbid > 0),
+                'grant comment reference names no comment id')
+        if cid is not None:
+            require(type(cid) is str and bool(cid.strip()), 'invalid comment_id')
+        if dbid is not None:
+            require(type(dbid) is int and dbid > 0, 'invalid database_id')
+        found.append({'repository': grant['repository'], 'subject': copy.deepcopy(subj),
+                      'comment_id': cid, 'database_id': dbid})
+    for entry in grant.get('evidence') or ():
+        if type(entry) is not dict or type(entry.get('source')) is not str:
+            continue
+        parsed = _parse_comment_url(entry['source'])
+        if parsed is None:
+            continue
+        require(parsed[0] == grant_repo, 'grant evidence comment repository mismatch')
+        if parsed[1]['kind'] == 'issue':
+            require(parsed[1]['number'] == grant.get('ticket'), 'grant evidence comment targets another ticket')
+        found.append({'repository': grant['repository'], 'subject': parsed[1],
+                      'comment_id': None, 'database_id': parsed[2]})
+    if not found:
+        return None
+    base = found[0]
+    for other in found[1:]:
+        require(other['subject'] == base['subject'], 'conflicting grant comment subjects')
+        if base['database_id'] is not None and other['database_id'] is not None:
+            require(other['database_id'] == base['database_id'], 'conflicting grant comment database_ids')
+        elif other['database_id'] is not None:
+            base['database_id'] = other['database_id']
+        if base['comment_id'] is not None and other['comment_id'] is not None:
+            require(other['comment_id'] == base['comment_id'], 'conflicting grant comment ids')
+        elif other['comment_id'] is not None:
+            base['comment_id'] = other['comment_id']
+    return base
+
+
+def _linked_tickets_from_pr(repo, body, closing_nodes):
+    refs = []
+    for node in closing_nodes or ():
+        if type(node) is dict and type(node.get('number')) is int:
+            nwo = ((node.get('repository') or {}).get('nameWithOwner') or '')
+            if type(nwo) is str and REPO_NAME.fullmatch(nwo):
+                refs.append({'repository': nwo.lower(), 'number': node['number']})
+    for m in TICKET_LINK.finditer(body or ''):
+        r = (m.group(1) or m.group(3) or repo).lower()
+        n = int(m.group(2) or m.group(4))
+        refs.append({'repository': r, 'number': n})
+    seen, out = set(), []
+    for item in refs:
+        key = (item['repository'], item['number'])
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def read_protected_grant_evidence(repository, subject, *, comment_id=None, database_id=None, ticket=None,
+                                  base_ref='HEAD', graphql=None, fleet_md=None, max_pages=50):
+    require(type(repository) is str and REPO_NAME.fullmatch(repository) is not None, 'invalid repository')
+    require(type(subject) is dict and set(subject) == {'kind', 'number'}
+            and subject['kind'] in ('issue', 'pull_request')
+            and type(subject['number']) is int and subject['number'] > 0, 'invalid comment container subject')
+    require((type(comment_id) is str and bool(comment_id.strip())) or (type(database_id) is int and database_id > 0),
+            'grant comment lookup requires comment_id or database_id')
+    if ticket is not None:
+        require(type(ticket) is int and ticket > 0, 'invalid ticket number')
+        if subject['kind'] == 'issue':
+            require(subject['number'] == ticket, 'grant comment container does not match grant ticket')
+    call = _default_graphql if graphql is None else graphql
+    if fleet_md is None:
+        fleet_md = read_live_fleet_policy(repository, base_ref=base_ref, graphql=call)
+    else:
+        protected_paths(fleet_md)
+        record_authors(fleet_md)
+    owner, name = repository.split('/', 1)
+    query = ISSUE_COMMENTS_QUERY if subject['kind'] == 'issue' else PR_COMMENTS_QUERY
+    field = 'issue' if subject['kind'] == 'issue' else 'pullRequest'
+    comments, after, linked_tickets = [], None, None
+    for _ in range(max_pages):
+        data = call(query, {'owner': owner, 'name': name, 'number': subject['number'], 'after': after})
+        container = ((data or {}).get('repository') or {}).get(field)
+        require(type(container) is dict and container.get('number') == subject['number'],
+                'grant comment container missing or mismatched')
+        if subject['kind'] == 'pull_request' and linked_tickets is None:
+            closing = ((container.get('closingIssuesReferences') or {}).get('nodes'))
+            require(type(closing) is list, 'pull request closing issues unreadable')
+            linked_tickets = _linked_tickets_from_pr(repository, container.get('body') or '', closing)
+            if ticket is not None:
+                require(any(lt['repository'] == repository.lower() and lt['number'] == ticket for lt in linked_tickets),
+                        'pull request is not linked to grant ticket')
+        conn = container.get('comments')
+        require(type(conn) is dict and type(conn.get('nodes')) is list and type(conn.get('pageInfo')) is dict,
+                'grant comments page unreadable')
+        comments.extend(conn['nodes'])
+        page_info = conn['pageInfo']
+        if not page_info.get('hasNextPage'):
+            break
+        after = page_info.get('endCursor')
+        require(type(after) is str and bool(after), 'missing comment pagination cursor')
+    else:
+        raise ValueError('comment pagination limit exceeded')
+    matches = []
+    for node in comments:
+        if type(node) is not dict:
+            continue
+        if comment_id is not None and node.get('id') != comment_id:
+            continue
+        if database_id is not None and node.get('databaseId') != database_id:
+            continue
+        matches.append(node)
+    require(len(matches) == 1, 'grant comment not found on intended ticket or pull request')
+    matched = copy.deepcopy(matches[0])
+    if 'url' in matched:
+        parsed = _parse_comment_url(matched.get('url'))
+        require(parsed is not None and parsed[0] == repository.lower() and parsed[1] == subject,
+                'grant comment url mismatches intended container')
+        if 'databaseId' in matched:
+            require(matched['databaseId'] == parsed[2], 'grant comment url mismatches databaseId')
+    rx_conn = matched.get('reactions')
+    require(type(rx_conn) is dict and type(rx_conn.get('nodes')) is list and type(rx_conn.get('pageInfo')) is dict,
+            'grant comment reactions unreadable')
+    if rx_conn['pageInfo'].get('hasNextPage'):
+        cid = matched.get('id')
+        require(type(cid) is str and bool(cid), 'missing comment id for reaction pagination')
+        rx_nodes = list(rx_conn['nodes'])
+        rx_after = rx_conn['pageInfo'].get('endCursor')
+        for _ in range(max_pages):
+            require(type(rx_after) is str and bool(rx_after), 'missing reaction pagination cursor')
+            rx_data = call(REACTIONS_QUERY, {'id': cid, 'after': rx_after})
+            page = ((rx_data or {}).get('node') or {}).get('reactions')
+            require(type(page) is dict and type(page.get('nodes')) is list and type(page.get('pageInfo')) is dict,
+                    'grant comment reactions page unreadable')
+            rx_nodes.extend(page['nodes'])
+            if not page['pageInfo'].get('hasNextPage'):
+                matched['reactions'] = {'pageInfo': {'hasNextPage': False, 'endCursor': page['pageInfo'].get('endCursor')},
+                                        'nodes': rx_nodes}
+                break
+            rx_after = page['pageInfo'].get('endCursor')
+        else:
+            raise ValueError('reaction pagination limit exceeded')
+    matched['repository'] = repository
+    matched['subject'] = copy.deepcopy(subject)
+    if subject['kind'] == 'pull_request':
+        matched['linked_tickets'] = linked_tickets
+    return {'fleet_md': fleet_md, 'grant_comment': matched}
+
+
+def check_grant_live(grant, envelope, intent, snapshot, sources, assessment, changes, history, *,
+                     comment_ref=None, base_ref='HEAD', graphql=None):
+    result = dict(purpose_current=False, diff_current=False, next='end', effects=[])
+    try:
+        checked(grant, 'grant')
+        fleet_md = read_live_fleet_policy(grant['repository'], base_ref=base_ref, graphql=graphql)
+        protected = protected_paths(fleet_md)
+        touched = [p['path'] for p in grant['paths']]
+        if type(changes) is list:
+            for change in changes:
+                if type(change) is dict:
+                    if type(change.get('path')) is str:
+                        touched.append(change['path'])
+                    if type(change.get('previous_path')) is str:
+                        touched.append(change['previous_path'])
+        grant_comment = None
+        if protected and any(is_protected(p, protected) for p in touched):
+            ref = extract_grant_comment_ref(grant, comment_ref)
+            require(ref is not None, 'protected grant names no comment reference')
+            live = read_protected_grant_evidence(
+                ref['repository'], ref['subject'], comment_id=ref['comment_id'],
+                database_id=ref['database_id'], ticket=grant['ticket'],
+                base_ref=base_ref, graphql=graphql, fleet_md=fleet_md,
+            )
+            grant_comment = live['grant_comment']
+        return check_grant(
+            copy.deepcopy(grant), copy.deepcopy(envelope), copy.deepcopy(intent),
+            copy.deepcopy(snapshot), copy.deepcopy(sources), copy.deepcopy(assessment),
+            copy.deepcopy(changes), copy.deepcopy(history),
+            fleet_md=fleet_md, grant_comment=grant_comment,
+        )
+    except (ValueError, KeyError, TypeError):
+        return result
 
 
 def check_comment_grants(comments, repo, fleet_md, files):

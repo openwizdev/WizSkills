@@ -727,7 +727,6 @@ class On1Proof(unittest.TestCase):
         passed_pr = on1.check_on1_live(*make_live(pr_url), never, graphql=fake_graphql)
         self.assertTrue(passed_pr['evidence_current'], passed_pr['detail'])
 
-        # Missing comment reference, missing comment on ticket, wrong ticket, and unlinked PR refuse
         for label, url, mut in (
             ('missing-comment-ref', None, None),
             ('missing-comment-id', 'https://github.com/synthetic/ops/issues/9001#issuecomment-9999', None),

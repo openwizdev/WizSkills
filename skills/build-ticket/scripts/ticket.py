@@ -52,6 +52,10 @@ class Unreadable(Exception):
         self.not_found = not_found
 
 
+class Untrusted(Unreadable):
+    pass
+
+
 class RateLimited(Exception):
     def __init__(self, pool, reset):
         super().__init__(f'rate limited: GitHub {pool} pool resets at {reset}')
@@ -321,14 +325,18 @@ def record_authors(ref, repo=None):
         if repo is None:
             raise Unreadable(f'cannot read docs/agents/fleet.md at {ref}')
         text = remote_fleet(repo)
+    return parse_record_authors(text)
+
+
+def parse_record_authors(text):
     rows = [l for l in section(text, 'github identity') if re.match(r'\|\s*Record authors\s*\|', l)]
     if len(rows) != 1:
-        raise Unreadable('no single Record authors row in the GitHub identity table: trust nobody')
+        raise Untrusted('no single Record authors row in the GitHub identity table: trust nobody')
     cell = rows[0].split('|')[2].strip()
     logins = [x.strip() for x in cell.split(',')] if cell else []
     names = [x[1:-1] if len(x) > 1 and x[0] == x[-1] == '`' else '' for x in logins]
     if not names or not all(LOGIN.fullmatch(x) for x in names):
-        raise Unreadable('malformed Record authors row: trust nobody')
+        raise Untrusted('malformed Record authors row: trust nobody')
     return [x.lower() for x in names]
 
 
@@ -426,6 +434,82 @@ def covers(rule, path):
     return path.startswith(rule) if rule.endswith('/') else path == rule
 
 
+GRANT_LINE = re.compile(r'\*\*F4 supporting edit granted:\*\* `([^`]*)`(.*)')
+GRANT_REPO = re.compile(r'\bin\s+(`?)(' + REPO_NAME.pattern + r')\1(?=$|[\s,;.)])')
+
+
+def scope_path(token):
+    return (bool(token) and token.strip() == token and ' ' not in token and not token.startswith('/')
+            and '..' not in token.split('/') and '<' not in token)
+
+
+def fleet_supporting(text, n):
+    # The backticked paths of fleet.md's numbered Supporting edits, `<ticket>` read as n, as
+    # OpenWiz's tools/owned-paths/check.py reads its standing rule. A folder named without the
+    # placeholder (`.changeset/`) covers only this ticket's own files directly in it.
+    rules = []
+    for line in section(text, 'supporting edits'):
+        if re.match(r'\d+\. ', line):
+            for token in re.findall(r'`([^`]*)`', line):
+                rule = (token.replace('<ticket>', str(n)), '<ticket>' in token)
+                if scope_path(rule[0]) and rule not in rules:
+                    rules.append(rule)
+    return rules
+
+
+def fleet_covers(rule, path, n):
+    path_rule, named = rule
+    if not path_rule.endswith('/') or named:
+        return covers(path_rule, path)
+    rest = path[len(path_rule):] if path.startswith(path_rule) else ''
+    return re.fullmatch(rf'{n}(?:[-.][^/]*)?', rest) is not None
+
+
+def granted(items, trusted, here):
+    # Paths a record author granted on the ticket itself: a line that is exactly
+    # **F4 supporting edit granted:** and one backticked path, for this repository or none named.
+    paths = []
+    for c in items:
+        if author_of(c) not in trusted:
+            continue
+        for line in str(c.get('body') or '').splitlines():
+            m = GRANT_LINE.fullmatch(line.strip())
+            if not m or '`' in GRANT_REPO.sub('', m.group(2)):
+                continue
+            repos = {r.group(2).lower() for r in GRANT_REPO.finditer(m.group(2))}
+            if (not repos or repos == {here}) and scope_path(m.group(1)):
+                paths.append(m.group(1))
+    return paths
+
+
+class ScopeSources:
+    # fleet.md at the base and the ticket's grant comments, read only when a path needs them.
+    def __init__(self, repo, n, base, here):
+        self.repo, self.n, self.base, self.here = repo, n, base, here
+        self.text = self.fleet = self.grants = None
+
+    def fleet_rules(self):
+        if self.fleet is None:
+            self.text = local_fleet(self.base)
+            self.fleet = fleet_supporting(self.text or '', self.n)
+        return self.fleet
+
+    def granted(self):
+        if self.grants is None:
+            self.fleet_rules()
+            self.grants = []
+            if self.text is None:
+                print(f'scope: note: no docs/agents/fleet.md at {self.base}: no F4 grant is trusted')
+                return self.grants
+            try:
+                trusted = parse_record_authors(self.text)
+            except Untrusted as e:
+                print(f'scope: note: {str(e).rpartition(": ")[0]}: no F4 grant is trusted')
+                return self.grants
+            self.grants = granted(comments(self.repo, self.n), trusted, self.here)
+        return self.grants
+
+
 def changed(base):
     run(['git', 'rev-parse', '--verify', '--quiet', base + '^{commit}'], f'base {base}')
     paths = set()
@@ -497,6 +581,7 @@ def cmd_scope(repo, n, base, supporting, by_hand):
     if by_hand and not any(b['annotated'] and any(r == here for _, r in b['paths']) for b in bullets):
         raise Unreadable('--owned: no annotated owned bullet for this repository: ask first')
     outside = 0
+    sources = ScopeSources(repo, n, base, here)
     for path in changed(base):
         if any(covers(rule, path) for rule in plain):
             print(f'owned: {path}')
@@ -506,6 +591,10 @@ def cmd_scope(repo, n, base, supporting, by_hand):
             print(f'owned, resolved by hand: {path}')
         elif any(covers(rule, path) for rule in supporting):
             print(f'supporting: {path}')
+        elif any(fleet_covers(rule, path, n) for rule in sources.fleet_rules()):
+            print(f'supporting: {path} (fleet.md)')
+        elif any(covers(rule, path) for rule in sources.granted()):
+            print(f'supporting: {path} (F4 grant)')
         else:
             print(f'OUT: {path}')
             outside += 1

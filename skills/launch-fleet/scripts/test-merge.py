@@ -588,13 +588,37 @@ class LatestSources(unittest.TestCase):
                   'createdAt': '2026-01-01T00:00:01Z', 'id': 'SC_1', 'state': 'FAILURE'}
         passed = dict(failed, id='SC_2', state='SUCCESS')
         for runs, want in [
-            ([passed, failed], self.base), ([passed, dict(failed, id='SC_3')], self.wait),
+            ([passed, failed], self.wait), ([passed, dict(failed, id='SC_3')], self.wait),
+            ([passed, dict(passed, id='SC_3')], self.base),
+            ([failed, dict(passed, createdAt='2026-01-01T00:00:02Z')], self.base),
             ([passed, dict(failed, creator={'login': 'other'})], self.wait),
             ([passed, self.job(1, 'SUCCESS')], self.base), ([failed, self.job(1, 'SUCCESS')], self.wait),
             ([passed, dict(failed, id='SC_2')], self.wait),
         ]:
             with self.subTest(runs=runs, catches='mixed kinds, sources or tied statuses misjudge a required name'):
                 self.assertEqual(self.admit(World(self, pr=pr(checks=runs))), (0, want))
+
+    def test_opaque_status_ids_cannot_settle_a_same_second_tie(self):
+        passed = {'__typename': 'StatusContext', 'context': 'check', 'creator': {'login': 'ci'},
+                  'createdAt': '2026-01-01T00:00:01Z', 'id': 'SC_z', 'state': 'SUCCESS'}
+        for state in ('FAILURE', 'ERROR', 'PENDING', 'EXPECTED'):
+            for queued in (False, True):
+                runs = [passed, dict(passed, id='SC_0', state=state)]
+                w = World(self, pr=pr(isMergeQueueEnabled=queued, checks=runs))
+                with self.subTest(state=state, queued=queued, catches='an opaque ID hides a conflicting status'):
+                    self.assertEqual(self.admit(w), (0, self.wait))
+                with self.subTest(state=state, queued=queued, catches='a status tie permits a merge or enqueue'):
+                    project(w, PRINTS)
+                    code, out = Merge.merge(self, w, '--ticket', 12, '--base-rule-checked')
+                    busy = queued and state in ('PENDING', 'EXPECTED')
+                    want = ('refused: its required checks are running: check; nothing was enqueued '
+                            'or recorded, so run it again once they finish' if busy
+                            else 'blocked: ' + self.wait.removeprefix('wait: ') + '; recorded 5001')
+                    self.assertEqual((code, out), (1, want))
+                    self.assertEqual(w.load()['pr']['state'], 'OPEN')
+                    self.assertFalse(w.load()['pr']['isInMergeQueue'])
+                    if busy:
+                        self.assertEqual(w.writes(), [])
 
     def test_sixty_contexts_and_failed_second_page_retry(self):
         filler = [dict(self.job(1, 'SUCCESS'), name=f'shard-{i}') for i in range(58)]

@@ -1,7 +1,8 @@
 ---
 name: huntr
 description: Hunt for unreported issues with small, proven fixes or run attack mode. Use when a huntr loop, son-of-anton, or the orchestrator starts a hunt or attack run.
-version: 0.2.2
+metadata:
+  version: 0.3.0
 ---
 
 # huntr

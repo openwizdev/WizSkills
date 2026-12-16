@@ -48,9 +48,9 @@ restore_today_account() {
     restore_list=$(set +x; unset OPENWIZ_GITHUB_APP_KEY GH_TOKEN GITHUB_TOKEN; restore_list=$(set)
       while [ -n "$restore_list" ]; do
         restore_line=${restore_list%%"$restore_nl"*}
-        case $restore_list in *"$restore_nl"*) restore_list=${restore_list#*"$restore_nl"} ;; *) restore_list= ;; esac
-        case $restore_line in GIT_CONFIG_KEY_[0-9]*=* | GIT_CONFIG_VALUE_[0-9]*=*) restore_name=${restore_line%%=*} ;; *) continue ;; esac
-        case ${restore_name#GIT_CONFIG_*_} in *[!0-9]*) ;; *) printf '%s\n' "$restore_name" ;; esac
+        case $restore_list in (*"$restore_nl"*) restore_list=${restore_list#*"$restore_nl"} ;; (*) restore_list= ;; esac
+        case $restore_line in (GIT_CONFIG_KEY_[0-9]*=* | GIT_CONFIG_VALUE_[0-9]*=*) restore_name=${restore_line%%=*} ;; (*) continue ;; esac
+        case ${restore_name#GIT_CONFIG_*_} in (*[!0-9]*) ;; (*) printf '%s\n' "$restore_name" ;; esac
       done)
     while [ -n "$restore_list" ]; do
       restore_name=${restore_list%%"$restore_nl"*}
@@ -71,8 +71,27 @@ if [ "${1:-}" = --bundle ]; then
   source=$(cd -P "$(dirname "$0")/../.." && pwd) || die "can't find the installed skills"
   files='launch-fleet/scripts/loop.sh launch-fleet/scripts/fleet.sh launch-fleet/scripts/records.py launch-fleet/scripts/budget.py to-tickets/revision.sh to-tickets/check-links.sh launch-fleet/scripts/carried/alarm.py launch-fleet/scripts/github-app/agent-token.py setup/scripts/settings.py'
   [ -r "$source/launch-fleet/scripts/overload-supply.py" ] && files="$files launch-fleet/scripts/overload-supply.py"
+  gate_files=
+  if [ -e "$source/launch-fleet/scripts/gates" ] || [ -L "$source/launch-fleet/scripts/gates" ]; then
+    [ -d "$source/launch-fleet/scripts/gates" ] && [ -r "$source/launch-fleet/scripts/gates" ] && [ -x "$source/launch-fleet/scripts/gates" ] \
+      || die "can't read installed launch-fleet/scripts/gates"
+    for gate in "$source/launch-fleet/scripts/gates"/*.py; do
+      [ -e "$gate" ] || [ -L "$gate" ] || continue
+      gate_name=${gate##*/}
+      case $gate_name in
+        __init__.py | .*) continue ;;
+        -* | *[!A-Za-z0-9_.-]*) die "unsafe gate filename: $gate_name" ;;
+      esac
+      gate_files="$gate_files launch-fleet/scripts/gates/$gate_name"
+    done
+  fi
+  if [ -n "$gate_files" ]; then
+    gate_files=$(printf '%s\n' $gate_files | LC_ALL=C sort) || die "can't sort installed gates"
+    files="$files launch-fleet/scripts/gates/__init__.py"
+    files="$files $gate_files"
+  fi
   for file in $files; do
-    [ -r "$source/$file" ] || die "can't read installed $file"
+    [ -f "$source/$file" ] && [ -r "$source/$file" ] || die "can't read installed $file"
     # The quoted heredoc must preserve every byte, without interpreting shell
     # substitutions in a helper. Refuse a delimiter collision before emitting.
     if grep -qx 'OPENWIZ_BUNDLED_HELPER_EOF' "$source/$file"; then die "heredoc delimiter in $file"; fi
@@ -92,6 +111,7 @@ trap 'exit 2' HUP INT TERM
 mkdir -p "$runtime/skills/launch-fleet/scripts/carried" "$runtime/skills/launch-fleet/scripts/github-app" \
   "$runtime/skills/to-tickets" "$runtime/skills/setup/scripts" || exit 2
 OPENWIZ_BUNDLE_BOOTSTRAP
+    [ -z "$gate_files" ] || printf 'mkdir -p "$runtime/skills/launch-fleet/scripts/gates" || exit 2\n'
     for file in $files; do
       printf 'cat > "$runtime/skills/%s" <<%s || exit 2\n' "$file" "'OPENWIZ_BUNDLED_HELPER_EOF'"
       cat "$source/$file" || exit 2
@@ -331,11 +351,12 @@ git_() {
     git "$@"
   fi
 }
-# Guard with the invoking installation (or pinned runtime), before touching
-# the consumer checkout. Missing observations/state refuse; no ungated fallback.
-# Both actions use the same repository-scoped durable state as merge admission.
 guard_scripts=${LAUNCH_FLEET_RUNTIME:-$(cd -P "$(dirname "$0")/../.." && pwd)}
+overload_admission_configured() {
+  [ -n "${LAUNCH_FLEET_OVERLOAD_STATE:-}${LAUNCH_FLEET_OVERLOAD_SUPPLY:-}${LAUNCH_FLEET_OVERLOAD_INPUT:-}" ]
+}
 overload() {
+  overload_admission_configured || return 0
   sh "$guard_scripts/launch-fleet/scripts/fleet.sh" overload "$1" > /dev/null \
     || die "overload refuses $1"
 }
@@ -356,5 +377,41 @@ LAUNCH_FLEET_LINKS=$scripts/to-tickets/check-links.sh
 export LAUNCH_FLEET_REVISION LAUNCH_FLEET_LINKS
 # Refresh may have overlapped another observation. Recheck before the poll.
 overload nonessential-poll
+record_usage() {
+  [ -e .openwiz/settings.json ] || [ -L .openwiz/settings.json ] || return 0
+  command -v openwiz > /dev/null 2>&1 || return 0
+  python3 -I - "${LAUNCH_FLEET_USAGE_TIMEOUT:-120}" <<'OPENWIZ_USAGE_RECORD_PY'
+import os, signal, subprocess, sys
+raw = sys.argv[1]
+timeout = int(raw) if raw.isdigit() and int(raw) > 0 else 120
+env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN", "OPENWIZ_GITHUB_APP_KEY")}
+try:
+    proc = subprocess.Popen(
+        ["openwiz", "usage", "--record"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=env, start_new_session=True,
+    )
+except OSError:
+    sys.exit(127)
+try:
+    code = proc.wait(timeout=timeout)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    sys.exit(124)
+sys.exit(code)
+OPENWIZ_USAGE_RECORD_PY
+}
 if [ -n "$FLEET_SPEC" ]; then exec sh "$scripts/launch-fleet/scripts/fleet.sh" spec "$FLEET_SPEC"; fi
+record_usage || echo "loop.sh: usage record failed; continuing tick" >&2
 exec sh "$scripts/launch-fleet/scripts/fleet.sh"

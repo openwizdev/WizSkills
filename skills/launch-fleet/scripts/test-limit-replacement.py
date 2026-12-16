@@ -324,6 +324,9 @@ class Proof(unittest.TestCase):
         self.setUp()
         self.src['incumbent']['family'] = 'unknown'
         self.assertIn('unknown', self.run_check()['plan']['family_conflicts'])
+        self.setUp()
+        self.src['incumbent']['family'] = 'gemini'
+        self.assertIn('gemini', self.run_check()['plan']['family_conflicts'])
         for span in ('builder-span-1', 'review-span-1'):
             with self.subTest(span=span):
                 self.setUp()

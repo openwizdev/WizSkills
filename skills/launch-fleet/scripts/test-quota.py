@@ -103,15 +103,15 @@ class QuotaRetirementTest(unittest.TestCase):
                 'printf "%s\\n" "$*" >> "$CALLS"\n'
                 '[ "$ARCHIVE_STATE" != refused ] || exit 1\n'
                 'if [ "$ARCHIVE_STATE" = local ]; then\n'
-                '  printf \'{"ok":true,"threadId":"thr_syn70","archivedThreadIds":["thr_syn70"]}\\n\'\n'
+                '  printf \'{"ok":true,"threadId":"thr_syn-70","archivedThreadIds":["thr_syn-70"]}\\n\'\n'
                 '  exit 0\n'
                 'fi\n'
-                'printf \'{"id":"thr_syn70","state":"%s"}\\n\' "$ARCHIVE_STATE"\n',
+                'printf \'{"id":"thr_syn-70","state":"%s"}\\n\' "$ARCHIVE_STATE"\n',
                 encoding='utf-8',
             )
             room.chmod(0o700)
             result = subprocess.run(
-                [sys.executable, '-I', str(SCRIPT), 'retire', 'thr_syn70', *flags],
+                [sys.executable, '-I', str(SCRIPT), 'retire', 'thr_syn-70', *flags],
                 input=error, text=True, capture_output=True,
                 env={**os.environ, 'PATH': f'{tmp}:{os.environ["PATH"]}', 'CALLS': str(calls),
                      'ARCHIVE_STATE': state, 'LAUNCH_FLEET_NOW': str(NOW + 1800)},
@@ -123,14 +123,14 @@ class QuotaRetirementTest(unittest.TestCase):
         for state in ('refused', 'queued', 'archived', 'local'):
             with self.subTest(state=state):
                 result, calls = self.retire('Individual quota reached.', state)
-                self.assertEqual(calls, ['thread archive thr_syn70 --json'])
+                self.assertEqual(calls, ['thread archive thr_syn-70 --json'])
                 if state in ('archived', 'local'):
                     self.assertEqual(result.returncode, 1)
                     self.assertEqual(result.stdout.strip(), 'launch-fleet: start not tried: quota')
                 else:
                     self.assertEqual(result.returncode, 2)
                     self.assertEqual(result.stdout, '')
-                self.assertNotIn('thr_syn70', result.stdout + result.stderr)
+                self.assertNotIn('thr_syn-70', result.stdout + result.stderr)
 
     def test_relative_reset_uses_the_error_time_or_is_omitted(self):
         error = 'Individual quota reached. Try again in 45m.'

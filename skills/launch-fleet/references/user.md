@@ -4,7 +4,7 @@ Read this for a `nightly red`, `re-approve`, `person`, `spec done`, `close spec`
 
 ## 6. Telling the user
 
-The fleet talks to the user only when it needs them: a red nightly CI run, a plan that changed since its approval, a finding parked as a decision for Jake or an overturned ruling whose stated cost is high ([reviews.md](reviews.md)), a security, privacy, live, spending or publishing call an orchestrator decision needs, a live step (a `person` line), and once when a spec closes. Everything else stays quiet; the user can always ask the orchestrator where things stand. Each ticket or spec item goes to two places: a message in the orchestrator's thread (`room-cli thread tell <the orchestrator's thread> "Needs you: ..."`), and a comment on the spec issue starting `**Needs you:**` (on the issue itself, for one approved on its own). A fleet thread posts only the comment: GitHub records are its only channel to the orchestrator ([fleet-threads.md](fleet-threads.md)). The user reads and answers it in the orchestrator's thread, on the web page; in 0.0.6 it moves to the web page's "Needs you" list.
+The fleet talks to the user only when it needs them: a red nightly CI run, a plan that changed since its approval, a finding parked as a decision for Jake or an overturned ruling whose stated cost is high ([reviews.md](reviews.md)), a security, privacy, live, spending or publishing call an orchestrator decision needs, a live step (a `person` line), and once when a spec closes. Everything else stays quiet; the user can always ask Wiz where things stand. Builders, reviewers, fixers and fleet threads report only to GitHub records—status notes, verdicts and comments (such as a comment starting `**Needs you:**` on the spec issue, or on the issue itself for one approved on its own)—never by sending a direct message to the owner's Wiz thread or Needs you thread with `t3 thread send` or any other route ([fleet-threads.md](fleet-threads.md)). Results reach the owner only as feed cards built from those GitHub records under the [feed contract](https://github.com/openwizdev/OpenWiz/blob/main/contracts/feed.v1.md) (`openwiz.feed.v1`). Agent threads that run in T3 start in a separate fleet project named for the home project, never in the home project, so T3's sidebar for the home project holds only the threads the owner talks to (Wiz, Needs you and the loops).
 
 **A red nightly run** belongs to the repository, not a ticket. The check reads
 the latest **completed**, scheduled `ci.yml` run on the default branch. Only
@@ -24,11 +24,7 @@ For `nightly red <run> attempt <attempt> at <commit>: <url> (<conclusion>)`:
    same run and attempt, with **your comment ID as the oldest claim**. A later
    claimant leaves the oldest claim to its sender until it is older than one
    tick (step 4). If the alert cleared, leave your claim alone and do nothing.
-3. Tell the orchestrator's thread `Needs you: nightly CI <url>, attempt <attempt>, concluded <conclusion>.` Only after that call succeeds, edit
-   **your** claim using `gh api --method PATCH repos/<owner>/<repo>/comments/<comment id> -f body='launch-fleet: nightly told <run> attempt <attempt>'`.
-   Read it back; its exact body is the delivery record. The commit comment
-   replaces the spec comment for this repository alert. Never mark it told
-   before delivery. Run the check again to verify the alert is gone.
+3. Edit **your** claim using `gh api --method PATCH repos/<owner>/<repo>/comments/<comment id> -f body='launch-fleet: nightly told <run> attempt <attempt>'` and read it back; its exact body is the delivery record. Do not send to an owner chat thread: the GitHub commit comment replaces the spec comment for this repository alert and surfaces through the feed contract. Run the check again to verify the alert is gone.
 4. **An existing claim is unfinished delivery, not permission to resend.** A
    fresh tick cannot read an earlier tick's thread output. Read the named
    commit comment with `gh api repos/<owner>/<repo>/comments/<comment id>` and
@@ -38,9 +34,8 @@ For `nightly red <run> attempt <attempt> at <commit>: <url> (<conclusion>)`:
    lines; do not report `needs-you` for this claim.
 
    Once it is older, run the check again. If the alert cleared or its oldest
-   claim changed, do nothing. Otherwise tell the orchestrator once, in the
-   same message form, `Needs you: nightly CI <url>, attempt <attempt>, concluded <conclusion>. Delivery of the earlier notification for this run attempt is uncertain (claim <comment id>).`
-   Only after that call succeeds, edit **that oldest claim** using
+   claim changed, do nothing. Otherwise record the uncertainty on GitHub without
+   sending to an owner chat thread: edit **that oldest claim** using
    `gh api --method PATCH repos/<owner>/<repo>/comments/<comment id> -f body='launch-fleet: nightly uncertain <run> attempt <attempt>'`.
    Read it back and run the check again to verify the alert is gone. If the
    edit or read-back fails, repair the record without sending another notice.

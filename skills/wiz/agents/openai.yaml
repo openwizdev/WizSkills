@@ -1,0 +1,3 @@
+interface:
+  display_name: "Wiz"
+  short_description: "Start any task with /wiz: quick fix directly or offer a fleet card"

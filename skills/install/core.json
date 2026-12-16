@@ -1,0 +1,14 @@
+{
+  "schema": "openwiz.core-skills.v1",
+  "skills": [
+    "wiz",
+    "install",
+    "setup",
+    "grill",
+    "to-spec",
+    "to-tickets",
+    "launch-fleet",
+    "build-ticket",
+    "review-ticket"
+  ]
+}

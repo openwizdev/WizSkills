@@ -392,12 +392,81 @@ KEY_VARIABLE = re.compile(r'[A-Z][A-Z0-9]{0,15}(?:_[A-Z0-9]{1,16}){1,5}')
 
 REGISTRY = ('kernel', 'driver-kit', 'hosts.json')
 REGISTRY_NAME = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*')
+REGISTRY_ORIGIN = re.compile(r'https://[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)+')
 REGISTRY_VARIABLE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
 REGISTRY_KEYCHAIN = re.compile(r'[a-z0-9]+(?:[.-][a-z0-9]+)*')
+KEY_HOST_FIELDS = ('origin', 'variable', 'keychain')
+REGISTRY_LIMIT = 1 << 16
+TEST_REGISTRY = 'OPENWIZ_HOSTKEY_TEST_REGISTRY'
 
 
-def key_host_line(openwiz, name):
+def _no_constant(token):
+    raise ValueError('not JSON: %s' % token)
+
+
+def load_key_host_file(path, openwiz=None):
+    # SECURITY: the refusal never echoes input path contents, which could hold a key.
+    bad = Refused('the key-host entry file is not a valid standalone key-host registry: pass a non-empty closed '
+                  'JSON object mapping each host name to origin, variable and keychain')
+    if not isinstance(path, str) or not path:
+        raise bad
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_size > REGISTRY_LIMIT:
+                raise ValueError('not a regular file within limit')
+            with os.fdopen(fd, 'rb', closefd=False) as f:
+                raw = f.read(REGISTRY_LIMIT + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > REGISTRY_LIMIT:
+            raise ValueError('exceeds limit')
+        def pairs(items):
+            if len({k for k, _ in items}) != len(items):
+                raise _Repeated
+            return dict(items)
+        entries = json.loads(raw.decode('utf-8'), object_pairs_hook=pairs, parse_constant=_no_constant)
+    except (OSError, ValueError):
+        raise bad
+    if not isinstance(entries, dict) or not entries:
+        raise bad
+    found = {}
+    for name, entry in entries.items():
+        if not (isinstance(name, str) and len(name) <= 40 and REGISTRY_NAME.fullmatch(name)
+                and isinstance(entry, dict) and set(entry) == set(KEY_HOST_FIELDS)
+                and all(isinstance(entry[k], str) for k in KEY_HOST_FIELDS)
+                and REGISTRY_ORIGIN.fullmatch(entry['origin'])
+                and REGISTRY_VARIABLE.fullmatch(entry['variable'])
+                and REGISTRY_KEYCHAIN.fullmatch(entry['keychain'])):
+            raise bad
+        found[name] = entry
+    existing = {}
+    if openwiz is not None:
+        reg_path = Path(openwiz).joinpath(*REGISTRY)
+        if reg_path.is_file():
+            try:
+                loaded = json.loads(reg_path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, ValueError):
+                raise bad
+    for name, entry in sorted(found.items()):
+        others = [e for e in existing.values() if isinstance(e, dict)] + [e for n, e in found.items() if n != name]
+        if name in existing or any(entry[k] == o.get(k) for o in others for k in ('variable', 'keychain')):
+            raise Refused('the key-host entry file clashes with an existing or sibling host (name, variable or keychain)')
+    return found
+
+
+def key_host_line(openwiz, name, entry_file=None):
     # SECURITY: the refusal never says what it was given or read: either may be a key
+    if entry_file is not None:
+        hosts = load_key_host_file(entry_file, openwiz)
+        entry = hosts.get(name) if isinstance(name, str) else None
+        if entry is None:
+            raise Refused('the key host is not in the key-host entry file, for a login the host holds')
+        return ('API key: through the key helper for `%s`: set `%s` yourself, or keep it in your keychain as `%s`; '
+                'the driver never sees it.' % (name, entry['variable'], entry['keychain']))
     bad = Refused('the key host is not registered in kernel/driver-kit/hosts.json of the OpenWiz checkout, for a '
                   'login the host holds: add it there through OpenWiz first')
     try:
@@ -445,10 +514,12 @@ def cmd_copy(a):
                       'EXAMPLEHOST_API_KEY), for a login the host holds, and nothing the kit reads as a credential: '
                       'never a value')
     key_line = None
+    if a.key_host_file is not None and a.key_host is None:
+        raise Refused('--key-host-file requires --key-host')
     if a.key_host is not None:
         if a.login != 'host' or a.key_variable is not None:
             raise Refused('the key host is for a login the host holds, without --key-variable')
-        key_line = key_host_line(a.openwiz, a.key_host)
+        key_line = key_host_line(a.openwiz, a.key_host, a.key_host_file)
     src = Path(a.openwiz) / 'adapters' / 'template'
     dest = Path(a.into) / 'adapters' / host
     if dest.exists():
@@ -607,6 +678,14 @@ def kit_in_stage(a, stage):
     except OSError as e:
         print("the kit could not run: the driver's folder could not be staged for it (%s)" % type(e).__name__)
         return 2
+    key_host_arg = None
+    if a.key_host is not None:
+        try:
+            load_key_host_file(a.key_host, a.openwiz)
+        except Refused as e:
+            print('the kit could not run, so nothing is recorded: %s' % e.args[0])
+            return 2
+        key_host_arg = os.path.abspath(a.key_host)
     for name in ('README.md', os.path.join('fixtures', 'kit-host.json')):
         if os.path.exists(os.path.join(folder, name)) != os.path.exists(view / name):
             print("the kit could not run: its view of the driver's folder does not read %s as the folder does" % name)
@@ -614,6 +693,8 @@ def kit_in_stage(a, stage):
     argv = [sys.executable, '-I', str(Path(a.openwiz) / 'kernel' / 'driver-kit' / 'kit.py'), '--driver',
             str(view / PROXY), '--repo', a.repo, '--ticket', str(a.ticket), '--harness', a.harness, '--model',
             a.model, '--skill', a.skill, '--wait', str(a.wait)]
+    if key_host_arg is not None:
+        argv.extend(['--key-host', key_host_arg])
     try:
         p = subprocess.run(argv, capture_output=True, text=True)
     except OSError as e:
@@ -873,12 +954,12 @@ def subreaper():
 
 
 def key_route(a):
-    if a.key_host is None and a.openwiz is None:
+    if a.key_host is None and a.openwiz is None and a.key_host_file is None:
         return None
     if a.key_host is None or a.openwiz is None:
         raise Refused('the key-host route needs both --key-host and --openwiz: the host and the OpenWiz checkout '
                       'whose key helper the probe runs')
-    key_host_line(a.openwiz, a.key_host)
+    key_host_line(a.openwiz, a.key_host, a.key_host_file)
     for name in ('hostkey.py', 'hosts.json'):
         if not (Path(a.openwiz) / 'kernel' / 'driver-kit' / name).is_file():
             raise Refused('the OpenWiz checkout has no kernel/driver-kit/%s, so the key-host route cannot run: '
@@ -1003,7 +1084,7 @@ def probe_start(a, state, driver, openwiz, status):
                'HOME': str(box / 'home'), 'LANG': 'C.UTF-8',
                'OPENWIZ_%s_STATE' % state['host'].upper().replace('-', '_'): str(box / 'state')}
         if openwiz is not None:
-            host = FakeHost(openwiz, box / 'relay', status)
+            host = FakeHost(openwiz, box / 'relay', status, a.key_host_file)
         request = {'repository': 'example-user/%s-driver-kit' % state['host'], 'ticket': 1,
                    'skill': 'build-ticket', 'harness': a.harness, 'model': 'stand-in'}
         try:
@@ -1107,14 +1188,19 @@ HELPER_WAIT = 120
 
 
 class FakeHost:
-    def __init__(self, openwiz, relay, status):
+    def __init__(self, openwiz, relay, status, key_host_file=None):
         self.home = Path(tempfile.mkdtemp(prefix='write-driver-host-'))
         try:
             kit = self.home / 'kit'
             kit.mkdir(mode=0o700)
-            for name in ('hostkey.py', 'hosts.json'):
+            copies = [(Path(openwiz) / 'kernel' / 'driver-kit' / name, name) for name in ('hostkey.py', 'hosts.json')]
+            extra_args = []
+            if key_host_file is not None:
+                copies.append((Path(key_host_file), 'key-host.json'))
+                extra_args.append(str(kit / 'key-host.json'))
+            for src_path, name in copies:
                 try:
-                    src = os.open(Path(openwiz) / 'kernel' / 'driver-kit' / name, os.O_RDONLY | os.O_NOFOLLOW)
+                    src = os.open(src_path, os.O_RDONLY | os.O_NOFOLLOW)
                 except OSError:
                     raise Refused('the probe copies only plain files: %s is a link or unreadable' % name)
                 with os.fdopen(src, 'rb') as f:
@@ -1125,7 +1211,7 @@ class FakeHost:
             # SECURITY: the status goes on the fake host's stdin, never its command line, which /proc shows the
             # driver
             self.p = subprocess.Popen([sys.executable, '-I', str(Path(__file__).resolve()), 'fake-host',
-                                       str(relay), str(kit / 'hostkey.py')], env={},
+                                       str(relay), str(kit / 'hostkey.py'), *extra_args], env={},
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                       cwd=str(self.home),
                                       preexec_fn=isolation(self.home, relay, script=True))
@@ -1182,7 +1268,7 @@ REFUSAL = json.dumps({'error': "the probe's fake host passes on only its own rep
                       'next': 'call the host through ../../kernel/driver-kit/hostkey.py from `start`'}).encode()
 
 
-def fake_host(relay, helper):
+def fake_host(relay, helper, registry=None):
     buf = b''
 
     def line(wait):
@@ -1214,7 +1300,7 @@ def fake_host(relay, helper):
             return 0
         for name in sorted(os.listdir(relay)):
             if re.fullmatch(r'[0-9a-f]{32}\.in', name):
-                one = relay_one(os.path.join(relay, name[:-3]), helper, status if counting else None, enter)
+                one = relay_one(os.path.join(relay, name[:-3]), helper, status if counting else None, enter, registry)
                 if one is not None:
                     held.append(one)
 
@@ -1223,7 +1309,7 @@ def unread(fd):
     return struct.unpack('i', fcntl.ioctl(fd, termios.FIONREAD, struct.pack('i', 0)))[0]
 
 
-def relay_one(base, helper, status, enter):
+def relay_one(base, helper, status, enter, registry=None):
     try:
         fd = os.open(base + '.in', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -1236,7 +1322,8 @@ def relay_one(base, helper, status, enter):
         # SECURITY: a fresh key for each call, and the helper's own answer is never passed on: only this host's
         # reply, and only when the helper sent the key and printed exactly that reply. A modified helper can tell
         # the driver at most whether its answer fit, about a key no later call uses.
-        keyed, code, out = run_helper(helper, data, 'write-driver-probe-' + os.urandom(16).hex(), status, enter)
+        keyed, code, out = run_helper(helper, data, 'write-driver-probe-' + os.urandom(16).hex(), status, enter,
+                                      registry)
         try:
             good = keyed and code == 0 and json.loads(out.decode('utf-8')) == reply
         except ValueError:
@@ -1248,16 +1335,19 @@ def relay_one(base, helper, status, enter):
     return None if held is None else (held, good)
 
 
-def run_helper(helper, data, key, status, enter):
+def run_helper(helper, data, key, status, enter, registry=None):
     deadline = time.monotonic() + HELPER_WAIT
     up, from_helper = os.pipe()
     to_helper, down = os.pipe()
     home = os.path.dirname(os.path.dirname(helper))
+    helper_env = {TEST_ORIGIN: FAKE_ORIGIN}
+    if registry is not None:
+        helper_env[TEST_REGISTRY] = registry
     with tempfile.TemporaryFile(dir=home) as stdin, tempfile.TemporaryFile(dir=home) as stdout:
         stdin.write(data)
         stdin.seek(0)
         p = subprocess.Popen([sys.executable, '-I', '-c', LAUNCHER, helper, str(from_helper), str(to_helper)],
-                             stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL, env={TEST_ORIGIN: FAKE_ORIGIN},
+                             stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL, env=helper_env,
                              cwd=os.path.dirname(helper), pass_fds=(from_helper, to_helper), preexec_fn=enter)
         os.close(from_helper)
         os.close(to_helper)
@@ -1540,6 +1630,7 @@ def parser():
     p.add_argument('--login', choices=tuple(LOGIN), required=True)
     p.add_argument('--key-variable')
     p.add_argument('--key-host')
+    p.add_argument('--key-host-file')
     p.add_argument('--openwiz', required=True)
     p.add_argument('--into', required=True)
     p = cmd('ticket')
@@ -1561,6 +1652,7 @@ def parser():
     p.add_argument('--ticket', type=int, required=True)
     p.add_argument('--skill', default='build-ticket')
     p.add_argument('--wait', type=int, default=900)
+    p.add_argument('--key-host')
     p.add_argument('--asked')
     p = sub.add_parser('lesson')
     lesson = p.add_subparsers(dest='lesson', required=True)
@@ -1577,6 +1669,7 @@ def parser():
     q.add_argument('--harness', required=True)
     q.add_argument('--asked')
     q.add_argument('--key-host')
+    q.add_argument('--key-host-file')
     q.add_argument('--openwiz')
     for q in lesson.choices.values():
         q.add_argument('--state', required=True)

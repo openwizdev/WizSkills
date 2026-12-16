@@ -38,9 +38,9 @@ With the App identity on, the agents act on GitHub as the project's OpenWiz App 
       restore_list=$(set +x; unset OPENWIZ_GITHUB_APP_KEY GH_TOKEN GITHUB_TOKEN; restore_list=$(set)
         while [ -n "$restore_list" ]; do
           restore_line=${restore_list%%"$restore_nl"*}
-          case $restore_list in *"$restore_nl"*) restore_list=${restore_list#*"$restore_nl"} ;; *) restore_list= ;; esac
-          case $restore_line in GIT_CONFIG_KEY_[0-9]*=* | GIT_CONFIG_VALUE_[0-9]*=*) restore_name=${restore_line%%=*} ;; *) continue ;; esac
-          case ${restore_name#GIT_CONFIG_*_} in *[!0-9]*) ;; *) printf '%s\n' "$restore_name" ;; esac
+          case $restore_list in (*"$restore_nl"*) restore_list=${restore_list#*"$restore_nl"} ;; (*) restore_list= ;; esac
+          case $restore_line in (GIT_CONFIG_KEY_[0-9]*=* | GIT_CONFIG_VALUE_[0-9]*=*) restore_name=${restore_line%%=*} ;; (*) continue ;; esac
+          case ${restore_name#GIT_CONFIG_*_} in (*[!0-9]*) ;; (*) printf '%s\n' "$restore_name" ;; esac
         done)
       while [ -n "$restore_list" ]; do
         restore_name=${restore_list%%"$restore_nl"*}

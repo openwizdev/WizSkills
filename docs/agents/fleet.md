@@ -45,6 +45,12 @@ Every ticket may make these edits beside its owned paths without asking:
 
 Only its own lines. The pull request lists each use with its kind and path, and the reviewer checks it. Still ask first for any contract, workflow, dependency, protected guard, or anything outside these two kinds. Source: the lead, under the lean context approval ([private record](https://github.com/jparker2006/ClosedWiz/issues/3065#issuecomment-7135622282)).
 
+## Protected paths
+
+A protected grant is the bot's exact grant comment plus the owner's live 👍 reaction (with no edit to the comment after the reaction); nothing else counts. A deleted and reposted comment never inherits a reaction, and adding a reaction does not re-run CI on its own. Grants for any path outside this list work as before.
+
+- `tools/egress-audit/allowed.json`
+
 ## Test commands
 
 Locally, run only the shards your change can affect (`python3 check/run.py --shard <name>`, named by `check/select.py` or `--list`) and the red/green proof; never the full suite locally. CI's `check` at the exact head is the full run, for builders and reviewers alike.

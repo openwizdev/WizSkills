@@ -4,8 +4,8 @@ import json
 import os
 from pathlib import Path
 import runpy
+import re
 import shlex
-import stat
 import subprocess
 import sys
 import tempfile
@@ -145,9 +145,10 @@ class Setup:
 
 
 def prepare_step(setup):
-    return ("Fix: prepare setup for %s with the install skill's Prepare step (2. Connect; it asks for the CloudRoom "
-            'project, operator, service issue, answer thread, harness, model and effort), then python3 -I -B '
-            '%s/runtime/setup/setup.py check --state-dir %s' % (REPO, setup.build, setup.state))
+    return ("Fix: prepare setup for %s with the install skill's Prepare step (3. Connect; it asks for the host, "
+            'operator, service issue, harness, model and effort — and CloudRoom project and answer thread only with '
+            'CloudRoom), then python3 -I -B %s/runtime/setup/setup.py check --state-dir %s'
+            % (REPO, setup.build, setup.state))
 
 
 class Doctor(unittest.TestCase):
@@ -348,9 +349,185 @@ class Doctor(unittest.TestCase):
         self.s.save()
         self.assertEqual(self.only(self.s.run()),
                          '4. Harness: syn-harness, syn-model, high effort is not offered (harness_unavailable). '
-                         'Fix: choose a harness, model and effort that openwiz models --json offers and prepare setup '
-                         "again with them (the install skill's Prepare step, 2. Connect), then python3 -I -B "
-                         '%s/runtime/setup/setup.py check --state-dir %s' % (self.s.build, self.s.state))
+                         'Fix: choose a harness, model and effort that %s/openwiz models --json offers and prepare '
+                         "setup again with them (the install skill's Prepare step, 3. Connect), then python3 -I -B "
+                         '%s/runtime/setup/setup.py check --state-dir %s' % (self.s.build, self.s.build, self.s.state))
+
+    def test_harness_selection_not_offered_on_non_cloud_host_includes_host_flag(self):
+        self.s.observations['harness'] = 'harness_unavailable'
+        for host in ('local', 'boat'):
+            with self.subTest(host=host):
+                self.s.project.update(host=host, project=None, answer_thread=None)
+                self.s.save()
+                self.assertEqual(
+                    self.only(self.s.run()),
+                    '4. Harness: syn-harness, syn-model, high effort is not offered (harness_unavailable). '
+                    'Fix: choose a harness, model and effort that %s/openwiz models --json --host %s offers and '
+                    "prepare setup again with them (the install skill's Prepare step, 3. Connect), then python3 -I -B "
+                    '%s/runtime/setup/setup.py check --state-dir %s'
+                    % (self.s.build, host, self.s.build, self.s.state))
+        self.s.project.update(host=LEAK, project=None, answer_thread=None)
+        self.s.save()
+        line = self.only(self.s.run())
+        self.assertNotIn(LEAK, line)
+        self.assertIn('%s/openwiz models --json offers' % self.s.build, line)
+
+    def test_missing_harness_executable_gets_install_and_path_advice(self):
+        self.s.observations['harness'] = 'harness_not_installed'
+        executables = (('claude-code', 'claude'), ('codex', 'codex'), ([], 'the chosen harness executable'))
+        for host in ('local', 'boat', 'synthetic-driver'):
+            for harness, program in executables:
+                with self.subTest(host=host, harness=harness):
+                    self.s.project.update(host=host, harness=harness, project=None, answer_thread=None)
+                    self.s.save()
+                    self.assertEqual(self.only(self.s.run()),
+                                     '4. Harness: not verified (harness_not_installed). '
+                                     'Fix: install %s and put it on PATH, then python3 -I -B '
+                                     '%s/runtime/setup/setup.py check --state-dir %s'
+                                     % (program, self.s.build, self.s.state))
+
+    def test_local_host_setup_for_another_repository_passes_host_and_omits_cloudroom_ids(self):
+        self.s.project.update(repository='synthetic-owner/other', host='local', project=None, answer_thread=None)
+        self.s.save()
+        lines = self.lines(self.s.run())
+        fix = lines[0].split('. Fix: ', 1)[1].split(' (a preview', 1)[0]
+        self.assertNotIn('--project=', fix)
+        self.assertNotIn('--answer-thread=', fix)
+        self.assertIn('--host=local', fix)
+        env = {'PATH': '/usr/bin:/bin', 'FAKE_DIR': str(self.s.fake), 'HOME': 'expanded'}
+        subprocess.run(['sh', '-c', fix.replace('python3', sys.executable, 1)], env=env, capture_output=True)
+        self.assertEqual(json.loads((self.s.fake / 'setup.log').read_text()),
+                         ['prepare', '--state-dir=%s' % self.s.state, '--repository=' + REPO,
+                          '--operator=synthetic-owner', '--service-issue=7', '--harness=syn-harness',
+                          '--model=syn-model', '--effort=high', '--host=local'])
+
+    def test_boat_host_setup_for_another_repository_passes_host_and_omits_cloudroom_ids(self):
+        self.s.project.update(repository='synthetic-owner/other', host='boat', project=None, answer_thread=None)
+        self.s.save()
+        fix = self.lines(self.s.run())[0].split('. Fix: ', 1)[1].split(' (a preview', 1)[0]
+        self.assertNotIn('--project=', fix)
+        self.assertNotIn('--answer-thread=', fix)
+        self.assertIn('--host=boat', fix)
+
+    def test_missing_cloudroom_ids_fall_back_to_guided_prepare(self):
+        self.s.project.update(repository='synthetic-owner/other', project=None, answer_thread=None)
+        self.s.save()
+        lines = self.lines(self.s.run())
+        self.assertNotIn('--project=None', '\n'.join(lines))
+        self.assertNotIn('--answer-thread=None', '\n'.join(lines))
+        self.assertEqual(lines, ['2. GitHub App: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                 '4. Harness: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                 'Doctor: 2 problems.'])
+
+    def test_harness_sign_in_advice_matches_prepared_host(self):
+        cases = (
+            ('local', 'sign in to syn-harness on this computer', False),
+            ('boat', "connect syn-harness in boat.dev's dashboard", False),
+            ('cloud', 'sign in to syn-harness in CloudRoom', True),
+            (None, 'sign in to syn-harness in CloudRoom', True),
+        )
+        for host, expected, mentions_cloudroom in cases:
+            with self.subTest(host=host):
+                if host is None:
+                    self.s.project.pop('host', None)
+                else:
+                    self.s.project['host'] = host
+                self.s.observations['harness'] = 'harness_unauthenticated'
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertIn(expected, line)
+                self.assertEqual('CloudRoom' in line, mentions_cloudroom, line)
+
+    def test_blank_or_non_scalar_fields_fall_back_to_guided_prepare(self):
+        cases = (
+            {'host': '', 'project': None, 'answer_thread': None},
+            {'host': '   ', 'project': None, 'answer_thread': None},
+            {'host': 'local', 'harness': '', 'project': None, 'answer_thread': None},
+            {'host': 'local', 'effort': ['high'], 'project': None, 'answer_thread': None},
+        )
+        for fields in cases:
+            with self.subTest(fields=fields):
+                self.s.project.update(repository='synthetic-owner/other', operator='synthetic-owner',
+                                      service_issue=7, harness='syn-harness', model='syn-model',
+                                      effort='high')
+                self.s.project.update(fields)
+                self.s.save()
+                lines = self.lines(self.s.run())
+                self.assertEqual(lines, ['2. GitHub App: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         '4. Harness: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         'Doctor: 2 problems.'])
+
+    def test_harness_sign_in_advice_sanitizes_missing_or_unsafe_harness(self):
+        self.s.observations['harness'] = 'harness_unauthenticated'
+        for harness in (None, '', '   ', [], LEAK):
+            with self.subTest(harness=harness):
+                self.s.project.update(host='local', harness=harness, project=None, answer_thread=None)
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertNotIn(LEAK, line)
+                self.assertIn('sign in to the chosen harness on this computer', line)
+
+    def test_harness_sign_in_advice_handles_blank_or_unsafe_non_cloud_host(self):
+        self.s.observations['harness'] = 'harness_unauthenticated'
+        for host in ('', '   ', [], LEAK, 'bad\nhost'):
+            with self.subTest(host=host):
+                self.s.project.update(host=host, harness='syn-harness', project=None, answer_thread=None)
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertNotIn(LEAK, line)
+                self.assertNotIn('CloudRoom', line)
+                self.assertIn('sign in to syn-harness on the prepared host', line)
+
+    def test_sign_in_advice_drops_unicode_line_breaks_in_harness_or_host(self):
+        self.s.observations['harness'] = 'harness_unauthenticated'
+        for brk in ('\x85', '\u2028', '\u2029', '\x7f', '\u200e'):
+            for field, value, expected in (
+                    ('harness', 'syn' + brk + 'harness', 'sign in to the chosen harness on this computer'),
+                    ('host', 'syn' + brk + 'host', 'sign in to syn-harness on the prepared host')):
+                with self.subTest(field=field, brk=hex(ord(brk))):
+                    self.s.project.update(host='local', harness='syn-harness', project=None, answer_thread=None)
+                    self.s.project[field] = value
+                    self.s.save()
+                    line = self.only(self.s.run())
+                    self.assertNotIn(brk, line)
+                    self.assertIn(expected, line)
+
+    def test_unavailable_harness_line_drops_unicode_line_breaks(self):
+        self.s.observations['harness'] = 'harness_unavailable'
+        for field in ('harness', 'model', 'effort'):
+            with self.subTest(field=field):
+                self.s.project.update(harness='syn-harness', model='syn-model', effort='high')
+                self.s.project[field] = 'syn\x85value'
+                self.s.save()
+                line = self.only(self.s.run())
+                self.assertNotIn('\x85', line)
+                self.assertTrue(line.startswith('4. Harness: the saved harness, model or effort is not offered '
+                                                '(harness_unavailable). Fix: '), line)
+
+    def test_unavailable_harness_line_falls_back_on_missing_blank_or_non_scalar_fields(self):
+        self.s.observations['harness'] = 'harness_unavailable'
+        for field in ('harness', 'model', 'effort'):
+            for bad in (None, '', '   ', ['bad'], {'bad': True}, True):
+                with self.subTest(field=field, bad=bad):
+                    self.s.project.update(harness='syn-harness', model='syn-model', effort='high')
+                    self.s.project[field] = bad
+                    self.s.save()
+                    line = self.only(self.s.run())
+                    self.assertTrue(line.startswith('4. Harness: the saved harness, model or effort is not offered '
+                                                    '(harness_unavailable). Fix: '), line)
+
+    def test_prepare_preview_falls_back_on_control_characters(self):
+        for field, value in (('host', 'bad\nhost'), ('harness', 'syn\x85harness'), ('model', 'syn\u2028model')):
+            with self.subTest(field=field):
+                self.s.project.update(repository='synthetic-owner/other', operator='synthetic-owner',
+                                      service_issue=7, host='local', harness='syn-harness', model='syn-model',
+                                      effort='high', project=None, answer_thread=None)
+                self.s.project[field] = value
+                self.s.save()
+                lines = self.lines(self.s.run())
+                self.assertEqual(lines, ['2. GitHub App: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         '4. Harness: setup is prepared for synthetic-owner/other. ' + prepare_step(self.s),
+                                         'Doctor: 2 problems.'])
 
     def test_driver_does_not_answer_version(self):
         write(self.s.driver, BAD_DRIVER, 0o755)
@@ -372,11 +549,20 @@ class Doctor(unittest.TestCase):
                          'then the doctor again' % (self.s.driver, self.s.driver))
 
     def test_checkout_driver_is_told_to_pull_openwiz(self):
+        (self.s.openwiz / '.git').mkdir()
         self.s.driver = self.s.openwiz / 'adapters/driver'
         write(self.s.driver, V2_DRIVER, 0o755)
         self.assertEqual(self.only(self.s.run()),
                          '5. Driver: %s does not answer version: it names no openwiz:records v1. '
                          'Fix: git -C %s pull --ff-only, then the doctor again' % (self.s.driver, self.s.openwiz))
+
+    def test_packaged_runtime_driver_is_told_to_reinstall_not_git_pull(self):
+        self.s.driver = self.s.openwiz / 'adapters/driver'
+        write(self.s.driver, V2_DRIVER, 0o755)
+        self.assertEqual(self.only(self.s.run()),
+                         '5. Driver: %s does not answer version: it names no openwiz:records v1. '
+                         "Fix: reinstall OpenWiz from a fresh release clone (the install skill's Recovery and removal "
+                         'step), then the doctor again' % self.s.driver)
 
     def test_flagged_driver_answer_is_reported_and_withheld(self):
         write(self.s.driver, GOOD_DRIVER.replace("echo '", "echo %s >&2\necho '" % LEAK, 1), 0o755)
@@ -399,11 +585,86 @@ class Doctor(unittest.TestCase):
                          'for this OpenWiz, then the doctor again' % (self.s.driver, self.s.driver, self.s.driver))
 
     def test_skills_not_installed(self):
+        write(self.s.openwiz / 'tools/install/install', '#!/usr/bin/env python3\n', 0o755)
         (self.s.build / 'runtime/skills/grill/SKILL.md').unlink()
         self.assertEqual(self.only(self.s.run()),
                          '6. Skills: the build at %s is missing its skills. Fix: python3 -I %s/tools/install/'
-                         'install install --assets <download folder> --target <target> --root <root>'
-                         % (self.s.build, self.s.openwiz))
+                         'install install --assets <download folder> --target <target> --root <root> --state-root %s'
+                         % (self.s.build, self.s.openwiz, self.s.state))
+
+    def test_packaged_runtime_missing_skills_does_not_point_to_nonexistent_installer(self):
+        (self.s.build / 'runtime/skills/grill/SKILL.md').unlink()
+        self.assertEqual(self.only(self.s.run()),
+                         '6. Skills: the build at %s is missing its skills. Fix: clone the OpenWiz release tag '
+                         'into <openwiz> and run python3 -I <openwiz>/tools/install/install install '
+                         '--assets <download folder> --target <target> --root <root> --state-root %s'
+                         % (self.s.build, self.s.state))
+
+    def test_missing_skills_repair_passes_separate_state_root_for_packaged_and_checkout(self):
+        fake_installer = (
+            'import json, os, pathlib, sys\n'
+            'argv = sys.argv[1:]\n'
+            'want = os.environ["WANT_STATE"]\n'
+            'got = argv[argv.index("--state-root") + 1] if "--state-root" in argv else None\n'
+            'if got != want:\n'
+            '    print(json.dumps({"outcome": "refused", "reason": "foreign current selection"}))\n'
+            '    sys.exit(5)\n'
+            'pathlib.Path(os.environ["RESTORE_FILE"]).write_text("# restored\\n")\n'
+            'print(json.dumps({"outcome": "installed", "repaired": True, "state_root": got}))\n'
+        )
+        separate = self.s.root / "separate state $HOME 'x'"
+        self.s.state = separate
+        self.s.save()
+        missing = self.s.build / 'runtime/skills/grill/SKILL.md'
+        clone = self.s.root / 'fresh-clone'
+        write(clone / 'tools/install/install', fake_installer, 0o755)
+        for mode in ('packaged', 'checkout'):
+            with self.subTest(mode=mode):
+                checkout_installer = self.s.openwiz / 'tools/install/install'
+                if mode == 'checkout':
+                    write(checkout_installer, fake_installer, 0o755)
+                elif checkout_installer.exists():
+                    checkout_installer.unlink()
+                if missing.exists():
+                    missing.unlink()
+                line = self.only(self.s.run())
+                fix = line.split('. Fix: ', 1)[1]
+                cmd = fix.split(' and run ', 1)[1] if ' and run ' in fix else fix
+                cmd = (cmd.replace('<openwiz>', shlex.quote(str(clone)))
+                          .replace('<download folder>', shlex.quote(str(self.s.root / 'assets')))
+                          .replace('<target>', 'x86_64-unknown-linux-gnu')
+                          .replace('<root>', shlex.quote(str(self.s.root / 'install-root'))))
+                env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': 'expanded',
+                       'WANT_STATE': str(separate), 'RESTORE_FILE': str(missing)}
+                repaired = subprocess.run(['sh', '-c', cmd], capture_output=True, text=True, env=env, timeout=30)
+                self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
+                self.assertTrue(missing.is_file())
+
+    def test_missing_skills_repair_normalizes_non_plain_state_dir_for_packaged_and_checkout(self):
+        missing = self.s.build / 'runtime/skills/grill/SKILL.md'
+        missing.unlink()
+        (self.s.state / 'sub').mkdir(parents=True, exist_ok=True)
+        expected_state = str(self.s.state.resolve())
+        for mode in ('packaged', 'checkout'):
+            checkout_installer = self.s.openwiz / 'tools/install/install'
+            if mode == 'checkout':
+                write(checkout_installer, '#!/usr/bin/env python3\n', 0o755)
+            elif checkout_installer.exists():
+                checkout_installer.unlink()
+            for state_arg in (str(self.s.state / 'sub/..'), os.path.relpath(self.s.state)):
+                with self.subTest(mode=mode, state_arg=state_arg):
+                    env = {'PATH': '%s:%s' % (self.s.fake / 'bin', os.environ.get('PATH', '/usr/bin:/bin')),
+                           'FAKE_DIR': str(self.s.fake), 'HOME': str(self.s.root), 'GH_TOKEN': SECRET, **self.s.origin}
+                    argv = [sys.executable, '-I', str(DOCTOR), '--repo', REPO, '--root', str(self.s.checkout),
+                            '--state-dir', state_arg, '--build', str(self.s.build), '--openwiz', str(self.s.openwiz),
+                            '--driver', str(self.s.driver)]
+                    result = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=60)
+                    line = self.only(result)
+                    fix = line.split('. Fix: ', 1)[1]
+                    cmd = fix.split(' and run ', 1)[1] if ' and run ' in fix else fix
+                    tokens = shlex.split(cmd)
+                    self.assertIn('--state-root', tokens)
+                    self.assertEqual(tokens[tokens.index('--state-root') + 1], expected_state)
 
     def test_every_problem_in_order(self):
         write(self.s.fake / 'labels.json', json.dumps([{'name': l} for l in LABELS if l != 'needs-info']))
@@ -547,7 +808,7 @@ class SkillCommandsMatchPackage(unittest.TestCase):
     def test_step_4_overwrites_the_installed_copy_and_checks_it_by_content(self):
         import re
         text = SKILL.read_text()
-        mine = re.search(r'^version: (\S+)$', text, re.M)[1]
+        mine = re.search(r'^(?:  )?version: (\S+)$', text, re.M)[1]
         self.assertNotEqual(mine, json.loads(PACKAGE.read_text())['installed_install_skill_version'])
         step4 = text[text.index('## 4. '):text.index('## 5. ')]
         self.assertIn('git clone --depth 1 --branch %s https://github.com/openwizdev/WizSkills' % LINE, step4)
@@ -613,7 +874,7 @@ class SkillCommandsMatchPackage(unittest.TestCase):
         text = self.parts()[0]
         step1 = text[text.index('## 1. '):text.index('## 2. ')]
         for words in ('login_gh_missing', 'https://github.com/cli/cli/releases/latest', 'brew install gh',
-                      '~/.local/bin', 'checksums', 'gh --version', 'xcode-select --install'):
+                      'bin/gh', '~/.local/bin', 'checksums', 'gh --version', 'xcode-select --install'):
             self.assertIn(words, text)
         self.assertIn('even on exit 0', step1)
         self.assertIn("I'll install gh, GitHub's free helper tool, so I can set up your project for you. OK?", step1)
@@ -865,7 +1126,7 @@ class RestartReadsTheSkillsOwnVersion(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp)
         copy = tmp / 'release/skills/install'
         shutil.copytree(SKILL.parent, copy, ignore=shutil.ignore_patterns('tests', '__pycache__'))
-        text = re.sub(r'^version: \S+$', 'version: ' + version, SKILL.read_text(), count=1, flags=re.M)
+        text = re.sub(r'^(  )?version: \S+$', r'\1version: ' + version, SKILL.read_text(), count=1, flags=re.M)
         (copy / 'SKILL.md').write_text(text)
         return tmp, copy, text
 
@@ -884,7 +1145,7 @@ class RestartReadsTheSkillsOwnVersion(unittest.TestCase):
               % shlex.quote(str(tmp / 'release')), 0o755)
         step4 = text[text.index('## 4. '):text.index('## 5. ')]
         block = re.findall(r'```sh\n(.*?)```', step4, re.S)[1]
-        mine = re.search(r'^version: (\S+)$', text, re.M)[1]
+        mine = re.search(r'^(?:  )?version: (\S+)$', text, re.M)[1]
         every = ('"$HOME/.claude/skills" "${CODEX_HOME:-$HOME/.codex}/skills" "$HOME/.cursor/skills" '
                  '"$HOME/.config/opencode/skills" "$HOME/.grok/skills"')
         block = (block.replace('<private temporary folder>', str(tmp / 'work'))
@@ -948,7 +1209,7 @@ class StepFourTakesTheReleaseTag(unittest.TestCase):
             copy = tmp / 'refs' / ref / 'skills/install'
             shutil.copytree(SKILL.parent, copy, ignore=shutil.ignore_patterns('tests', '__pycache__'))
             (copy / 'SKILL.md').write_text(
-                re.sub(r'^version: \S+$', 'version: ' + version, SKILL.read_text(), count=1, flags=re.M))
+                re.sub(r'^(  )?version: \S+$', r'\1version: ' + version, SKILL.read_text(), count=1, flags=re.M))
         bin_dir = tmp / 'bin'
         bin_dir.mkdir()
         write(bin_dir / 'git', '#!/bin/sh\n[ -d %s/"$5" ] || exit 128\nmkdir -p "$7" && cp -R %s/"$5"/. "$7/"\n'
@@ -967,7 +1228,7 @@ class StepFourTakesTheReleaseTag(unittest.TestCase):
 
     def test_the_fallback_clone_takes_this_skills_release_tag_never_main(self):
         import re
-        mine = re.search(r'^version: (\S+)$', SKILL.read_text(), re.M)[1]
+        mine = re.search(r'^(?:  )?version: (\S+)$', SKILL.read_text(), re.M)[1]
         agent, out = self.run_block(mine)
         self.assertEqual(out.split('\n'), ['source ok', 'ok: %s' % agent, ''])
         self.assertIn('version: %s\n' % mine, (agent / 'SKILL.md').read_text())
@@ -992,12 +1253,12 @@ class StepFourNeverDowngrades(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         text = SKILL.read_text()
-        mine = re.search(r'^version: (\S+)$', text, re.M)[1]
+        mine = re.search(r'^(?:  )?version: (\S+)$', text, re.M)[1]
         old_connect = text.replace(text[text.index('3. **The App, or an explicit skip:**'):text.index('4. **The brain:**')],
                                    '3. **The App, or an explicit skip:** recommend the App.\n')
         sources = {tmp / 'refs' / ('v' + mine): old_connect}
         if bundled:
-            sources[tmp / 'build/runtime'] = re.sub(r'^version: \S+$', 'version: ' + bundled, text, count=1, flags=re.M)
+            sources[tmp / 'build/runtime'] = re.sub(r'^(  )?version: \S+$', r'\1version: ' + bundled, text, count=1, flags=re.M)
         for root, body in sources.items():
             copy = root / 'skills/install'
             shutil.copytree(SKILL.parent, copy, ignore=shutil.ignore_patterns('tests', '__pycache__'))
@@ -1023,11 +1284,11 @@ class StepFourNeverDowngrades(unittest.TestCase):
         return '%d.%d.%d' % (major, minor, patch + 1)
 
     def test_a_newer_bundled_copy_is_kept_over_this_versions_older_tag(self):
-        mine = SKILL.read_text().split('\nversion: ', 1)[1].split('\n', 1)[0]
+        mine = re.search(r'^(?:  )?version: (\S+)$', SKILL.read_text(), re.M)[1]
         _, agent, out = self.run_block(self.newer(mine))
         self.assertEqual(out.split('\n'), ['source ok', 'ok: %s' % agent, ''])
         installed = (agent / 'SKILL.md').read_text()
-        self.assertEqual(installed.split('\nversion: ', 1)[1].split('\n', 1)[0], self.newer(mine), 'never downgraded')
+        self.assertEqual(re.search(r'^(?:  )?version: (\S+)$', installed, re.M)[1], self.newer(mine), 'never downgraded')
         self.assertIn('**On every host, for the first fleet:** recommend the personal GitHub login', installed)
 
     def test_an_older_or_missing_bundled_copy_falls_back_to_this_skills_tag(self):
@@ -1135,6 +1396,15 @@ class InstallHostReleaseTests(unittest.TestCase):
         resume = skill.split('## Resume\n', 1)[1].split('## 1. Preflight', 1)[0]
         self.assertLess(resume.index('<root>/current/openwiz --build-identity'),
                         resume.index('Ask the host question'))
+
+    def test_install_phrase_and_step_3_setup_check_host_and_next_step(self):
+        skill = SKILL.read_text()
+        self.assertIn('\n> Install OpenWiz\n', skill)
+        self.assertNotIn('Install OpenWiz from github.com/openwizdev/OpenWiz', skill)
+        step3 = skill[skill.index('## 3. Setup and connections'):skill.index('## 4. ')]
+        self.assertNotIn('no next step', step3)
+        self.assertIn('--host <host>', step3)
+        self.assertIn('`next`', step3)
 
 
 if __name__ == '__main__':

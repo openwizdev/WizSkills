@@ -13,6 +13,10 @@ from urllib.parse import quote
 
 SHA = re.compile(r"[0-9a-f]{40}")
 VERDICT = re.compile(r"VERDICT: (APPROVE|CHANGES) at ([0-9a-f]{40})")
+VERDICT_LINE = re.compile(
+    r"^ {0,3}(?:[-*] +)?(?:\*\*|`)?VERDICT:(?:\*\*)? +(APPROVE|CHANGES)(?:\*\*)? +at +`?([0-9a-f]{7,40})`?(?:\*\*|`)?\s*$",
+    re.I,
+)
 FINDING = re.compile(r"- \*\*(R[1-9][0-9]*) \[([a-z-]+)\]\*\* (.*)")
 NEW = re.compile(r"`[^`\s]+:[1-9][0-9]*` \((?:Standards|Spec|Sweep)\) \S")
 STATUSES = ("resolved at ", "withdrawn: ", "still open after the ", "disputed, kept: ", "Polish issue: #",
@@ -23,6 +27,7 @@ OPEN = ("still open after the ", "disputed, kept: ")
 USER = re.compile(r"User path: \S.*")
 CLASS = re.compile(r"Class: (.*)")
 CLASS_WORD = re.compile(r"input|error-path|guard|output|state|files|process|credential|other: [a-z]+(?:-[a-z]+)*")
+GUARD_LINE = re.compile(r"^[ \t]*Class:[ \t]*guard[ \t]*$", re.M | re.I)
 RISK = re.compile(r"Risk: (?:security|privacy|data loss): \S.*")
 POLISH = re.compile(r"Polish issue: #[1-9][0-9]*\.?$")
 PRE = re.compile(r"Pre-existing issue: #[1-9][0-9]*\.?$")
@@ -44,6 +49,8 @@ DECISION = re.compile(rf"\*\*Orchestrator decision:\*\* (fix once more|log and m
 ADDITIONAL = re.compile(r"\*\*Additional\b[^*\n]*? check: `([^`]+)`")
 CLOSES = re.compile(r"(?im)^\s*(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+((?:[\w.-]+/[\w.-]+)?#[1-9][0-9]*)\b")
 TICKET = re.compile(r"[A-Za-z0-9](?:-?[A-Za-z0-9])*/[A-Za-z0-9._-]+#[1-9][0-9]*")
+PART_OF = re.compile(rf"^[ \t]*Part of[ \t]+({TICKET.pattern})[ \t]*$")
+EXPLICIT_REF = re.compile(rf"^[ \t]*(?:Refs|Part of)[ \t]+({TICKET.pattern})[ \t]*$")
 LOGIN = r"`[A-Za-z0-9](?:-?[A-Za-z0-9])*(?:\[bot\])?`"
 AUTHORS_CELL = re.compile(rf"\s*{LOGIN}(?:\s*,\s*{LOGIN})*\s*")
 FACT_FIELD = re.compile(r"(?:[-*+] +)?(\*\*[A-Za-z][A-Za-z /-]*:\*\*|[A-Za-z][A-Za-z /-]*:)[ \t]*(.*)")
@@ -51,8 +58,28 @@ TEST_RULE = re.compile(r"\b(?:catches|no new test): \S")
 SELF_CHECK = re.compile(r"(?i) {0,3}##[ \t]+self-check[ \t]*")
 SECTION_END = re.compile(r" {0,3}#{1,2}(?:[ \t]|$)")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
-PROBE = re.compile(r"`[^`]+`.*\bprinted\b[^A-Za-z0-9`]*[A-Za-z0-9`]|\bn/a:[^A-Za-z0-9]*[A-Za-z0-9]")
+PROBES = ("undo", "error", "guard", "privacy", "data", "consumer")
+PROBE_LABEL = re.compile(r"\s*(?:[-*+]\s+)?(?:\*\*)?([^:`*]+?)(?:\*\*)?:(?:\*\*)?\s*")
+COMMAND = re.compile(r"`([ \t]*[^\s`][^`]*)`.*?\bprinted\b[^A-Za-z0-9`]*[A-Za-z0-9`]")
+NOT_APPLICABLE = re.compile(r"n/a:[^A-Za-z0-9]*[A-Za-z0-9]", re.I)
+METADATA = re.compile(r"(?:^|[\s/'\"])(?:\.changeset/|changesets\.py\b|comment-check\b|context_budget\.py\b)")
+SHELL_QUOTED = r"""(?:\\.|'[^']*'|"(?:\\.|[^"\\])*")"""
+UNDO_STEP = re.compile(rf"""(?:{SHELL_QUOTED}|[^"'\\;&|])+""")
+GIT_VALUE = rf"""(?:{SHELL_QUOTED}|[^"'\\\s;&|])+"""
+GIT_GLOBAL = (rf"(?:-[Cc]\s+{GIT_VALUE}|--(?:git-dir|work-tree|namespace|config-env)(?:=|\s+){GIT_VALUE}"
+              rf"|--exec-path={GIT_VALUE}|-[pP]|--(?:bare|no-pager|paginate|no-replace-objects|no-optional-locks"
+              r"|no-lazy-fetch|no-advice|(?:literal|glob|noglob|icase)-pathspecs))")
+UNDO_SETUP = re.compile(rf"(?:git\s+(?:{GIT_GLOBAL}\s+)*(?:restore|checkout|revert|switch|worktree|reset|apply)"
+                        r"|cd)(?:\s|$)")
+NON_CODE = re.compile(r"(?:^|/)(?:\.changeset/|tests?/|test[-_][^/]*$|test\.[^/]+$|[^/]+\.test\.[^/]+$|"
+                      r"[^/]+_test\.[^/]+$|[^/]+\.(?:md|mdx|rst|txt)$)")
 PRIVATE = re.compile(r"\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bthr_[A-Za-z0-9]{4,}|(?i:\bbearer\s+[A-Za-z0-9._-]{8,})")
+FAMILY_TRAILER = re.compile(r"^(?:Built-by|Fixed-by):[ \t]+(\S.*)$", re.I)
+MODEL_FAMILY = re.compile(
+    r"\b(?:claude|anthropic|opus|sonnet|fable|haiku|codex|openai|gpt|sol"
+    r"|gemini|google|neon|antigravity|grok|xai|deepseek|qwen|kimi|glm|llama|mistral)\b",
+    re.I,
+)
 
 
 class Refusal(Exception):
@@ -263,6 +290,8 @@ def check(text, description, mode, head, earlier, decision=None, changed=None, c
             problems.append(f"{i}: keeps its Risk: line")
         if f["logged"] and (f["risk"] or not blocking):
             problems.append(f"{i}: a Risk: blocker is never logged" if f["risk"] else f"{i}: only a blocker is logged")
+        elif f["logged"] and "guard" in f["classes"]:
+            problems.append(f"{i}: a Class: guard blocker is never logged; it goes to the fresh round like a Risk: blocker")
         elif blocking and not f["new"] and (f["logged"] or (f["status"] or "").startswith(OPEN)) \
                 and not (f["user"] or f["risk"]):
             problems.append(f"{i}: an open or logged blocker restates its User path: or Risk: line")
@@ -274,7 +303,7 @@ def check(text, description, mode, head, earlier, decision=None, changed=None, c
     if counts is not None:
         counts.update(late=len(late), held=held)
     opened = open_blockers(r)
-    risky = {f["id"] for f in r["findings"] if f["risk"]}
+    risky = {f["id"] for f in r["findings"] if f["risk"] or "guard" in f["classes"]}
     if mode != "full":
         problems += [f"{i}: only a Risk: blocker goes to the fresh round; log a User path: blocker"
                      for i in opened if i not in risky]
@@ -321,6 +350,10 @@ def same(comment, text):
     return (comment.get("body") or "").replace("\r\n", "\n").strip() == text.strip()
 
 
+def unfenced_matches(pattern, text):
+    return [m[1] for _, line in unfenced(text) if (m := pattern.fullmatch(line))]
+
+
 def pull_snapshot(repo, number, assigned, ticket):
     if ticket is not None and not TICKET.fullmatch(ticket):
         raise Refusal(f"--ticket must be OWNER/NAME#N, not {ticket!r}")
@@ -332,12 +365,16 @@ def pull_snapshot(repo, number, assigned, ticket):
         raise Stop("stop: draft")
     body = (pr.get("body") or "").replace("\r\n", "\n")
     if ticket is not None:
-        if not re.search(rf"(?m)^[ \t]*Refs[ \t]+{re.escape(ticket)}[ \t]*$", body):
+        if ticket not in unfenced_matches(EXPLICIT_REF, body):
             raise Stop(f"stop: no Refs {ticket} line names the assigned ticket")
-    elif not (closes := CLOSES.search(body)):
-        raise Stop("stop: no Closes line names a ticket")
-    else:
+    elif closes := CLOSES.search(body):
         ticket = closes[1] if not closes[1].startswith("#") else repo + closes[1]
+    elif parts := list(dict.fromkeys(unfenced_matches(PART_OF, body))):
+        if len(parts) > 1:
+            raise Stop(f"stop: multiple Part of lines name different tickets ({', '.join(parts)})")
+        ticket = parts[0]
+    else:
+        raise Stop("stop: no Closes line names a ticket")
     if head != assigned:
         raise Stop(f"stop: the head is {head}, not the assigned {assigned}")
     return pr, ticket
@@ -375,6 +412,10 @@ def require_green(repo, head, names):
         raise Stop(f"stop: {', '.join(bad)} is not green at {head}")
 
 
+def verdict_heads(text):
+    return [m[2].lower() for _, line in unfenced(text.replace("\r\n", "\n")) if (m := VERDICT_LINE.fullmatch(line))]
+
+
 def admit(repo, number, assigned, skip=None, ticket=None):
     pr, ticket = pull_snapshot(repo, number, assigned, ticket)
     head = pr["head"]["sha"]
@@ -384,7 +425,12 @@ def admit(repo, number, assigned, skip=None, ticket=None):
     comments = pages(f"repos/{repo}/issues/{number}/comments?per_page=100")
     records = [c for c in comments if authored(c, authors)]
     reports = [(n, parse(c["body"].replace("\r\n", "\n"))) for n, c in enumerate(records)
-               if (c.get("body") or "").startswith("VERDICT: ") and not (skip and same(c, skip))]
+               if VERDICT.fullmatch((c.get("body") or "").partition("\n")[0].rstrip())
+               and not (skip and same(c, skip))]
+    head_lower = head.lower()
+    existing_at_head = [n for n, c in enumerate(records)
+                        if not (skip and same(c, skip))
+                        and any(head_lower.startswith(sha) for sha in verdict_heads(c.get("body") or ""))]
     at, last = reports[-1] if reports else (None, None)
     decision, mode = None, "full"
     if last is not None and last["state"] == "park":
@@ -401,11 +447,17 @@ def admit(repo, number, assigned, skip=None, ticket=None):
             mode = "log-and-merge"
         else:
             mode = "final"
-    elif last is not None and last["state"] is None:
-        raise Stop("stop: the last report has no Next: line; ask the orchestrator")
-    elif last is not None:
-        mode = "final" if last["state"] == "fresh" else "re-check"
-    if last is not None and last["head"] == head and mode != "log-and-merge":
+    else:
+        if existing_at_head or (last is not None and last["head"] == head):
+            raise Stop(f"stop: already reported at {head}")
+        if last is not None and last["state"] is None:
+            raise Stop("stop: the last report has no Next: line; ask the orchestrator")
+        if last is not None:
+            mode = "final" if last["state"] == "fresh" else "re-check"
+    if mode == "log-and-merge":
+        if any(n != at for n in existing_at_head):
+            raise Stop(f"stop: already reported at {head}")
+    elif existing_at_head or (last is not None and last["head"] == head):
         raise Stop(f"stop: already reported at {head}")
     return {"pr": pr, "head": head, "ticket": ticket, "checks": names, "authors": authors,
             "comments": comments, "last": last, "first": reports[0][1] if reports else None, "mode": mode,
@@ -535,7 +587,7 @@ def facts_fields(description):
     return fields
 
 
-def self_check_misses(description):
+def self_check_misses(description, production=False):
     lines, inside, found = [], False, False
     for number, line in unfenced(description):
         if SELF_CHECK.fullmatch(line) and not found:
@@ -548,8 +600,55 @@ def self_check_misses(description):
         return ["no ## Self-check section with one line per probe"]
     if not lines:
         return ["the ## Self-check section has no probe lines"]
-    return [f"the ## Self-check line at description line {n} has neither a `command` with what it printed "
-            "nor n/a: <why>" for n, x in lines if not PROBE.search(x)]
+    required = PROBES + (("rulings",) if description_rulings(description) else ())
+    concrete = {"rulings"} if "rulings" in required else set()
+    if production:
+        concrete.update(("undo", "guard"))
+    seen, misses = set(), []
+    for n, line in lines:
+        label = PROBE_LABEL.match(line)
+        name = label[1].strip().lower() if label else ""
+        probe = next((key for key in PROBES if name.startswith(key)), None)
+        if name.startswith("overwrite"):
+            probe = "data"
+        elif name.startswith("ruling"):
+            probe = "rulings"
+        seen.add(probe)
+        evidence = line[label.end():] if label else ""
+        if NOT_APPLICABLE.match(evidence):
+            if probe in concrete:
+                misses.append(f"the {probe} probe at description line {n} needs a command, not n/a")
+        elif not (command := COMMAND.match(evidence)):
+            misses.append(f"the ## Self-check line at description line {n} has neither a `command` with what it "
+                          "printed nor n/a: <why>")
+        elif production and probe == "undo":
+            steps = [step.strip() for step in UNDO_STEP.findall(command[1]) if step.strip()]
+            if not steps or all(METADATA.search(step) or UNDO_SETUP.match(step) for step in steps):
+                misses.append(f"undo at description line {n} must rerun a production proof, not just metadata gates")
+    return misses + [f"missing {key} probe in ## Self-check" for key in required if key not in seen]
+
+
+def family_trailer_misses(base):
+    raw = git("--no-replace-objects", "log", "--reverse", "-z",
+              "--format=%H%x1f%P%x1f%B", f"{base}..HEAD")
+    misses = []
+    for record in raw.split("\0"):
+        if not record:
+            continue
+        fields = record.split("\x1f", 2)
+        if len(fields) != 3:
+            raise Refusal(f"cannot read {base}..HEAD with git")
+        sha, parents, message = fields
+        if len(parents.split()) >= 2:
+            continue
+        paragraphs = [part for part in re.split(r"\r?\n[ \t]*\r?\n", message.strip()) if part.strip()]
+        trailer_lines = paragraphs[-1].splitlines() if len(paragraphs) >= 2 else []
+        values = [m[1].strip() for line in trailer_lines for m in (FAMILY_TRAILER.fullmatch(line.strip()),) if m]
+        if not values:
+            misses.append(f"commit {sha[:12]} is missing a Built-by: or Fixed-by: model-family trailer")
+        elif not any(MODEL_FAMILY.search(v) for v in values):
+            misses.append(f"commit {sha[:12]} Built-by:/Fixed-by: trailer names no recognized model family")
+    return misses
 
 
 def self_check(path, base):
@@ -560,8 +659,13 @@ def self_check(path, base):
     head = git("rev-parse", "--verify", "HEAD^{commit}").strip()
     diff = git("-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", f"{base}...HEAD")
     misses, rulings = [], rulings_lines(description)
-    if not CLOSES.search(description):
+    has_closes = bool(CLOSES.search(description))
+    explicit = list(dict.fromkeys(unfenced_matches(EXPLICIT_REF, description)))
+    parts = list(dict.fromkeys(unfenced_matches(PART_OF, description)))
+    if not has_closes and not explicit:
         misses.append("no Closes line names the ticket; the review cannot start")
+    elif not has_closes and len(parts) > 1:
+        misses.append(f"multiple Part of lines name different tickets ({', '.join(parts)})")
     if rulings is None or not (description_rulings(description) or {"none", "`none`"} & set(rulings)):
         misses.append("no ## Rulings section with numbered rulings or exactly none")
     facts = facts_fields(description)
@@ -569,7 +673,9 @@ def self_check(path, base):
         misses.append(f"the description does not name the head {head}")
     if not any(TEST_RULE.search(entry) for key in ("Test", "Tests") for entry in facts.get(key, [])):
         misses.append("no `catches: <the bug>` or `no new test: <why>` line")
-    misses += self_check_misses(description)
+    paths = git("diff", "--no-renames", "--name-only", "-z", "--no-ext-diff", f"{base}...HEAD")
+    production = any(path and not NON_CODE.search(path) for path in paths.split("\0"))
+    misses += self_check_misses(description, production)
     leaks = ["the description"] if PRIVATE.search(description) else []
     name, header = None, False
     for line in diff.splitlines():
@@ -582,6 +688,7 @@ def self_check(path, base):
         elif not header and line.startswith("+") and PRIVATE.search(line) and name not in leaks:
             leaks.append(name)
     misses += [f"private material (a token or thread id) in {x}" for x in leaks]
+    misses += family_trailer_misses(base)
     lines = [f"miss: {m}" for m in misses]
     return lines + [f"self-check: {len(misses)} miss{'es' if len(misses) != 1 else ''}" if misses else "self-check: ok"]
 
@@ -630,16 +737,59 @@ def paced(where, *args):
         raise Stop(str(e)) from None
 
 
+def parse_pr_repo(pr, default_repo):
+    text = pr.strip()
+    if re.fullmatch(r"#?[1-9][0-9]*", text):
+        return default_repo
+    m = re.fullmatch(r"([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#[1-9][0-9]*", text)
+    if m:
+        return m.group(1)
+    m = re.fullmatch(r"https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/[1-9][0-9]*(?:[/?#].*)?", text)
+    if m:
+        return m.group(1)
+    raise Refusal("pr must be #N, OWNER/NAME#N or a GitHub pull request URL")
+
+
+def read_follow_up_visibility(repo):
+    code, data = gh(f"repos/{repo}")
+    if code == 0 and isinstance(data, dict):
+        visibility = data.get("visibility")
+        if visibility in ("public", "private", "internal") and data.get("private") is (visibility != "public"):
+            return data, visibility
+    raise Stop("pr: repository visibility could not be verified")
+
+
+def follow_up_repo_info(repo, pr_repo):
+    if pr_repo.lower() == repo.lower():
+        return get(f"repos/{repo}")
+    repo_info, ticket_visibility = read_follow_up_visibility(repo)
+    _, pr_visibility = read_follow_up_visibility(pr_repo)
+    if ticket_visibility == "private" or pr_visibility == "public":
+        return repo_info
+    if ticket_visibility == "public" and pr_visibility == "private":
+        raise Refusal("pr links a private repository on a public ticket")
+    raise Refusal("pr links a non-public repository on a public or internal ticket")
+
+
 def follow_up(a):
+    finding = Path(a.finding).read_text(encoding="utf-8").strip()
+    if a.class_word is not None and not a.logged:
+        raise Refusal("--class is only for a --logged blocker")
+    if a.class_word is not None and not CLASS_WORD.fullmatch(a.class_word):
+        raise Refusal(f"--class {a.class_word!r} is not a word from references/verdict.md")
+    if a.logged and (a.class_word == "guard" or GUARD_LINE.search(finding)):
+        raise Refusal("a Class: guard blocker is never logged; "
+                      "it stays open for a fresh, stronger builder like a Risk: blocker")
     repo = a.repo
-    labels = setting(repo, get(f"repos/{repo}")["default_branch"], "docs/agents/triage-labels.md")
+    pr_repo = parse_pr_repo(a.pr, repo)
+    repo_info = follow_up_repo_info(repo, pr_repo)
+    labels = setting(repo, repo_info["default_branch"], "docs/agents/triage-labels.md")
     found = [row[1].strip("` ") for line in labels.splitlines()
              if len(row := cells(line)) >= 2 and row[0] == "`needs-triage`"]
     if len(found) != 1 or not found[0]:
         raise Refusal("docs/agents/triage-labels.md names no single needs-triage label; the project needs the setup skill")
     if re.search(r"[`$\"]", a.title):
         raise Refusal("keep backticks, $ and double quotes out of the title")
-    finding = Path(a.finding).read_text(encoding="utf-8").strip()
     finding += "" if finding.endswith(".") else "."
     marker = f"Follow-up of #{a.ticket} (spec #{a.spec})"
     head = marker + "\n\n"
@@ -794,7 +944,8 @@ DESCRIPTION = (
     '  verify FILE                               refuse when HEAD or the working tree moved since snapshot\n'
     '\n'
     'pin, check and post take --ticket OWNER/NAME#N for an explicitly assigned\n'
-    "ticket, admitted only by an exact `Refs OWNER/NAME#N` line; without it a Closes line names it.\n"
+    "ticket, admitted by an exact `Refs OWNER/NAME#N` or `Part of OWNER/NAME#N` line;\n"
+    "without it, a Closes line or an unambiguous exact `Part of OWNER/NAME#N` line names it.\n"
     'Each review command admits the pull request (open, ready, a ticket, the assigned\n'
     'head, every required check green there). Post checks these again before writing.\n'
     'Self-check reads only the local checkout and description. Settings are read from\n'
@@ -899,6 +1050,7 @@ def main(argv=None):
         f.add_argument("--" + name, required=True)
     f.add_argument("--logged", choices=("re-check", "final check"))
     f.add_argument("--user-path")
+    f.add_argument("--class", dest="class_word", help="a logged blocker's Class: word; guard is refused")
     c = sub.add_parser("self-check")
     c.add_argument("description", help="the pull request description you will hand back, as a file")
     c.add_argument("--base", default="origin/main")

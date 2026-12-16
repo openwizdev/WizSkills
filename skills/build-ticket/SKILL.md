@@ -1,7 +1,8 @@
 ---
 name: build-ticket
 description: Build a ticket and hand back its pull request. Use when assigned as the builder or when your pull request gets review feedback, fails CI or conflicts with main.
-version: 0.3.0
+metadata:
+  version: 0.4.0
 ---
 
 # Build a ticket
@@ -10,7 +11,7 @@ You are the **builder** for one ticket: one merged pull request, one thread, you
 
 `T="python3 -I <this skill's folder>/scripts/ticket.py"`, `C="python3 -I <this skill's folder>/../launch-fleet/scripts/context.py"`. `$T` prints a short result: exit 1 refusal, exit 2 unreadable (ask on ticket), exit 3 rate limit (wait if reset is near, else end turn; never ask on the ticket).
 
-**Status note** ([agent status contract](../../contracts/agent-status.v1.md)): at each step run `python3 -I <this skill's folder>/../launch-fleet/scripts/status.py write --repo <repo> --ticket <N> --agent builder --harness <harness> --model <model> --skills <skills> --state <state> --step <step>` with each value quoted. `<skills>` lists each skill you ran as `<skill>@<version>`, at the `version:` of that skill's `SKILL.md` front matter; `<step>` is one public sentence. `<state>` is `working` at your claim (keep the note id it prints and add `--note <id>` to every later write), `asking` when you ask, `working` when you resume, `done --pr <url>` at each hand-back and at merge. `status.py` refuses a private or malformed value and sets and clears `needs-info` itself. Exit 3: another builder holds the ticket; stop.
+**Status note** ([agent status contract](../../contracts/agent-status.v1.md)): at each step run `python3 -I <this skill's folder>/../launch-fleet/scripts/status.py write --repo <repo> --ticket <N> --agent builder --harness <harness> --model <model> --skills <skills> --state <state> --step <step>`, quoting each value. `<skills>` lists each skill you ran as `<skill>@<version>`, at its `SKILL.md` `version:`; `<step>` is one public sentence. `<state>` is `working` at claim (keep the note id; pass `--note <id>` on later writes), `asking` when asking, `working` on resume, `done --pr <url>` at hand-back and merge. `status.py` refuses private or malformed values, sets `needs-info`, and clears it only with local proof its own App write added that label event, or under a shared login when the asking note moves to `working` or `done` and its edit history and label event prove ownership; when it leaves the label on for lack of proof, a person clears it. Exit 3: another builder holds the ticket; stop.
 
 ## Guards
 
@@ -26,7 +27,7 @@ You are the **builder** for one ticket: one merged pull request, one thread, you
 2. Read the ticket, its comments, the parent spec and tickets it blocks, then the rest, for fit, never scope. Read the confirmed grill's glossary, decision tree and parked list; use its names, leave parked items unbuilt, and ask with a summary and pointer if it disagrees.
 3. Once per session, run `$C builder` from the project checkout and read the project's `AGENTS.md` or `CLAUDE.md` (unless the harness already loaded it); it replaces reading `fleet.md`, `triage-labels.md` and `domain.md` whole. On a later turn run it again only when a blob ID its header lists has changed.
 
-Done when you can name the title, owned paths, every acceptance criterion and what each blocked ticket needs from you. When the spec has a contract-first ticket, build against its contract, types and fixtures, and leave the seams later tickets need, empty or stubbed, inside your owned paths.
+Done when you can name the title, owned paths, every acceptance criterion and what each blocked ticket needs. When the spec has a contract-first ticket, build against its contract, types and fixtures, and leave later tickets' seams empty or stubbed in your owned paths.
 
 ## 2. Plan the proof
 
@@ -34,7 +35,7 @@ For each acceptance criterion write its claim and evidence: a test at the seam t
 
 ## Approach note, on a one-way door
 
-Only when the ticket's Parent has the line `One-way door: yes`; any other ticket goes straight to step 3. Before any code, post one ticket comment (`gh issue comment <N>`) whose first line starts `Approach note:`, fitting one screen: the approach, what can't be undone, the tests planned and the alternatives dropped. Never edit a posted note: a change is a new note, and your newest note is the current one. Write your status `asking` and end your turn: build nothing. The fleet starts the ticket's reviewer on the note. Resume only when `$T records <repo> <N> --comment <id>` prints `trusted: yes` and the reply's first line is exactly `Approach OK: <current note id>` or `Approach changes: <current note id>`; a reply naming an older note or no id answers nothing, so keep waiting. On `Approach OK:` write `working` and build that approach. On `Approach changes:`, post one revised `Approach note:` that makes them and wait again; to dispute one, ask as in Guards.
+Only when the Parent line is `One-way door: yes`; otherwise go to step 3. Before code, post a comment (`gh issue comment <N>`) starting `Approach note:`, one screen: the approach, what can't be undone, planned tests and alternatives dropped. Never edit a posted note; post a new one; the newest is current. Write your status `asking` and end the turn: build nothing. The fleet starts the reviewer on the note. Resume only when `$T records <repo> <N> --comment <id>` prints `trusted: yes` and the first line is exactly `Approach OK: <current note id>` or `Approach changes: <current note id>`; an older or missing id answers nothing: wait. On `Approach OK:` write `working` and build it. On `Approach changes:`, post one revised `Approach note:` making them and wait; to dispute one, ask as in Guards.
 
 ## 3. Build, red first
 
@@ -57,6 +58,7 @@ Only when the ticket's Parent has the line `One-way door: yes`; any other ticket
 6. **Prove:** commit, then `python3 -I <this skill's folder>/scripts/prove.py --base origin/<default branch> --test <each proof's test path>... -- <its test command>` must exit 0: base `failed` 2 of 2, head `passed` 2 of 2. Paste the JSON line it prints in the pull request's Evidence, with the command.
 7. Log each choice inside the ticket's intent as a ruling: `<n>. <ruling> Why: <reason> Cost if wrong: high|low: <consequence>`.
 8. A product change adds `changes/<N>.md` per `changes/README.md` when owned or covered; infra, docs and tests use the `no-changelog` label, or say why no line is needed when the label is absent.
+9. **Requested by.** For a `subscriber-request` ticket, run `python3 -I <this skill's folder>/scripts/requested_by.py --help` and follow its source checks. Apply its credit to the PR body, changelog summary line and any market listing links before their usual checks.
 
 Done when every proof passes and every red run is kept.
 
@@ -65,10 +67,10 @@ Done when every proof passes and every red run is kept.
 1. `git fetch origin`; merge `origin/main` only on a conflict (`git merge-tree --write-tree HEAD origin/main` exits 1) or when asked.
 2. Run the scoped local checks `$C builder` printed for what you touched; CI runs the full set.
 3. `python3 -I <this skill's folder>/scripts/complete.py --ticket <body file> --description <description file> --diff <changed paths file>` must print `complete: ok`; fix every gap first.
-4. **Review yourself first at every hand-back.** Run review-ticket's step 2 checklist (Standards, Spec, Changelog, Full sweep) and every applicable item of [checklist.md](checklist.md) on your diff (`git diff origin/main...HEAD`) and the draft description, as the reviewer would. Run its Spec and Sweep probes: undo the change and rerun the proof (it must fail at its own assertion); every error path; each guard fails closed; nothing private in any output; no overwrite or delete of user data; every unchanged consumer of a changed producer. Write one `## Self-check` line per probe in the template's form. Then `python3 -I <this skill's folder>/../review-ticket/scripts/review.py self-check <description file>` must end `self-check: ok` at the head you hand back. On a fix hand-back, run this step at the new head before step 3 of [Answering a review](references/review.md#answering-a-review) pushes, then replace the description (`gh pr edit <PR> --body-file <description file>`), so its `## Self-check` and Facts name that head before you answer. Fix every finding before hand-back, red first.
+4. **Review yourself first at every hand-back.** Apply review-ticket step 2 (Standards, Spec, Changelog, Full sweep) and [checklist.md](checklist.md) to `git diff origin/main...HEAD` and the draft. Write one `## Self-check` line per label in template form. Undo production edits and rerun the proof to its failing assertion. Probe every Error path, try to break each Guard, check Privacy in all output, Data safety against overwrite or deletion, and unchanged Consumers. Under Rulings, challenge each numbered ruling's assumptions and fallbacks. Never use n/a for numbered Rulings or for Undo or Guards on production changes. `python3 -I <this skill's folder>/../review-ticket/scripts/review.py self-check <description file>` must end `self-check: ok` at this head. For fixes run it before [review step 3](references/review.md#answering-a-review) pushes, then update Self-check and Facts (`gh pr edit <PR> --body-file <description file>`) before answering. Fix every finding red first before hand-back.
 5. `$T scope` must end `scope: ok` at the hand-back commit; read the whole diff, both rename sides and every executable fixture for secrets, real identifiers, weakened assertions and unapproved dependencies.
 6. **Size.** `$T size <repo> <N>` ends `size: ok` or `size: over (...)` against the ticket's `Size:`. When over, ask on the ticket to split it or write `Why big: <reason it can't split>` under Merge danger.
-7. Commit the hand-back with **green** in its subject: the commit the checks passed on, or a logs-only commit on top. No other subject says green. Refresh Head and Tree in Facts from that commit, rerun `self-check` before pushing (and again if HEAD changes), and push with `$T push`. The App identity is off unless the project's `fleet.md` turns it on ([launch-fleet's App push instructions](../launch-fleet/references/identity.md)): only that page's block decides and mints; with it off, push and open the pull request as today's account, never try the App's token mint, and keep the identity `$T author` set, never that page's `git config` lines.
+7. Commit the hand-back with **green** in its subject (checks-passing or logs-only commit; no other subject says green). Each non-merge commit needs a `Built-by: <model>` (or `Fixed-by:`) trailer (`$T push` refuses any without one). Refresh Head and Tree in Facts, rerun `self-check`, and push with `$T push`. App identity stays off unless `fleet.md` turns it on ([identity.md](../launch-fleet/references/identity.md)): only that block decides and mints; when off, act as today's account, never try the App mint, and keep `$T author`'s identity.
 8. Open the pull request ready, titled `#<N>: <ticket title>`, in the format below, then `$T post-receipt <repo> <PR> <receipt file>`; on exit 1 do what it prints. End your turn: the fleet starts the review once CI passes at your exact head.
 
 ```markdown

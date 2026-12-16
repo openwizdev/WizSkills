@@ -1,7 +1,8 @@
 ---
 name: agent-pr
 description: Open the one pull request for one agent issue, with proof and a strict review. Use when building or reviewing that issue; not for filing the issue.
-version: 0.1.0
+metadata:
+  version: 0.2.0
 ---
 
 # Agent PR

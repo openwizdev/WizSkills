@@ -84,28 +84,42 @@ _spec.loader.exec_module(records)
 _spec = importlib.util.spec_from_file_location('launch_fleet_queue', HERE / 'queue.py')
 decider = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(decider)
+_spec = importlib.util.spec_from_file_location('launch_fleet_checks', HERE / 'checks.py')
+checks = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(checks)
+ISO_TIME = checks.ISO_TIME
+GH_CLI_ZERO_TIME = checks.GH_CLI_ZERO_TIME
+ACTION_JOB = checks.ACTION_JOB
+check_kind = checks.check_kind
+check_completed = checks.check_completed
+iso_stamp = checks.iso_stamp
+action_job_id = checks.action_job_id
+group_checks = checks.group_checks
+required_sources = checks.required_sources
+latest_check = checks.latest_check
 
 QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { defaultBranchRef { name } pullRequest(number: $number) {
-    id state baseRefName headRefOid isMergeQueueEnabled isInMergeQueue mergeable mergeCommit { oid }
-    mergedBy { login } mergeQueueEntry { headCommit { oid } } repository { nameWithOwner }
+    id state body baseRefName headRefOid isMergeQueueEnabled isInMergeQueue mergeable mergeCommit { oid }
+    mergedBy { login } mergeQueueEntry { headCommit { oid parents(first: 2) { nodes { oid } } } } repository { nameWithOwner }
     closingIssuesReferences(first: 50) { pageInfo { hasNextPage } nodes { number body repository { nameWithOwner } } }
     timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT], last: 100) {
-      nodes { ... on RemovedFromMergeQueueEvent { createdAt reason beforeCommit { oid } } } }
+      nodes { ... on RemovedFromMergeQueueEvent { createdAt reason beforeCommit { oid parents(first: 2) { nodes { oid } } } } } }
     enqueued: timelineItems(itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT], last: 1) {
       nodes { ... on AddedToMergeQueueEvent { id createdAt enqueuer { login } actor { __typename login } } } }
     commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage endCursor }
-      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt }
-        ... on StatusContext { context state createdAt } } } } } } } } } }'''
+      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { status conclusion }
+          checkSuite { app { id slug } workflowRun { workflow { id name } } } }
+        ... on StatusContext { id context state createdAt creator { login } } } } } } } } } } }'''
 CHECKS_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     headRefOid repository { nameWithOwner }
     commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $cursor) {
       pageInfo { hasNextPage endCursor }
-      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt }
-        ... on StatusContext { context state createdAt } } } } } } } } } }'''
+      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { status conclusion }
+          checkSuite { app { id slug } workflowRun { workflow { id name } } } }
+        ... on StatusContext { id context state createdAt creator { login } } } } } } } } } } }'''
 MAX_CHECK_PAGES = 20
-ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
 ENQUEUE = '''mutation($id: ID!, $head: GitObjectID!) {
   enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { headCommit { oid } } } }'''
 COST = 'tools/collector/cost_line.py'
@@ -113,6 +127,10 @@ SHA = re.compile(r'[0-9a-f]{40}')
 TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z')
 SPENT = 'its claim was recorded and then its enqueue attempted, so its one re-queue is spent'
 TICKET = re.compile(r'(?:([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)#)?([1-9][0-9]{0,11})')
+EXPLICIT_LINK = re.compile(r' {0,3}(?:Part of|Refs)[ \t]+([A-Za-z0-9](?:-?[A-Za-z0-9])*/[A-Za-z0-9._-]+)#([1-9][0-9]{0,11})[ \t]*')
+LIST_MARKER = re.compile(r'( {0,3})([-+*]|[0-9]{1,9}[.)])(?:([ \t]+)(.*)|$)')
+THEMATIC_BREAK = re.compile(r' {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})')
+NON_PARA = re.compile(r' {0,3}(?:#{1,6}(?:[ \t]|$)|>)')
 QUEUED = re.compile(r'launch-fleet: merge queued ([0-9a-f]{40})\b')
 RERAN = 'every required check ran again after the removal and is green'
 CLAIMED = 'launch-fleet: merge re-queue claimed '
@@ -185,82 +203,46 @@ SETTLE_HELP = (
     'report again. A landed comment is read back after posting; when an earlier one is there too, the earliest '
     'stands and ours is deleted, and a later duplicate naming this fix, at any milestone, that a refused delete left '
     'behind is deleted on the next run, read back, before it counts as posted.')
-
-
-def check_kind(item):
-    if not isinstance(item, dict):
-        return None
-    kind = item.get('__typename')
-    if kind in ('CheckRun', 'StatusContext'):
-        return kind
-    if kind is None:
-        if 'name' in item and 'context' not in item:
-            return 'CheckRun'
-        if 'context' in item and 'name' not in item:
-            return 'StatusContext'
-    return None
-
-
-def iso_stamp(value):
-    if not isinstance(value, str) or not ISO_TIME.fullmatch(value):
-        return None
-    try:
-        parsed = datetime.datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
-        return parsed.astimezone(datetime.timezone.utc).timestamp()
-    except ValueError:
-        return None
-
-
-def group_checks(items):
-    groups = {}
-    for c in items:
-        if isinstance(c, dict):
-            name = c.get('name') or c.get('context')
-            if isinstance(name, str) and name:
-                groups.setdefault(name, []).append(c)
-    return groups
-
-
-def latest_check(group):
-    if not group:
-        return None
-    if len(group) == 1:
-        return group[0] if isinstance(group[0], dict) else None
-    kinds = {check_kind(c) for c in group}
-    if len(kinds) != 1 or None in kinds:
-        return None
-    kind = kinds.pop()
-    if kind == 'CheckRun':
-        if all(type(c.get('databaseId')) is int for c in group):
-            keys = [c['databaseId'] for c in group]
-        else:
-            times = [iso_stamp(c.get('startedAt')) for c in group]
-            if any(t is None for t in times):
-                return None
-            keys = times
-        top = max(keys)
-        winners = [c for c, k in zip(group, keys) if k == top]
-        outcomes = {(c.get('status', 'COMPLETED'), c.get('conclusion')) for c in winners}
-        return winners[0] if len(outcomes) == 1 else None
-    times = [iso_stamp(c.get('createdAt') if isinstance(c.get('createdAt'), str) else c.get('startedAt'))
-             for c in group]
-    if any(t is None for t in times):
-        return None
-    top = max(times)
-    winners = [c for c, t in zip(group, times) if t == top]
-    outcomes = {c.get('state') for c in winners}
-    return winners[0] if len(outcomes) == 1 else None
+TELEMETRY_HELP = (
+    'Automatic cost reports require the owner\'s `telemetry` opt-in (`openwiz settings show telemetry --json`). '
+    'When telemetry is off, missing or unreadable, `cost` posts nothing and prints `cost skipped: telemetry off`, '
+    'keeping the normal merge and landed records.')
 
 
 def check_running(n):
-    return ((n.get('__typename') == 'CheckRun' and n.get('status') != 'COMPLETED')
-            or (n.get('__typename') == 'StatusContext' and n.get('state') in ('PENDING', 'EXPECTED')))
+    if check_kind(n) == 'CheckRun':
+        return not check_completed(n)
+    return n.get('__typename') == 'StatusContext' and n.get('state') in ('PENDING', 'EXPECTED')
+
+
+class IncompleteChecks(Stop):
+    def __init__(self, reason='the pull request checks could not be read'):
+        super().__init__('wait: ' + reason)
+
+
+def check_page(contexts):
+    try:
+        info, nodes = contexts['pageInfo'], contexts['nodes']
+        if type(info['hasNextPage']) is not bool or not isinstance(nodes, list):
+            raise IncompleteChecks()
+        for item in nodes:
+            name = item['name' if check_kind(item) == 'CheckRun' else 'context']
+            if not check_kind(item) or not isinstance(name, str) or not name:
+                raise IncompleteChecks()
+            source = checks.check_source(item)
+            if source and any(part is not None and not isinstance(part, str) for part in source):
+                raise IncompleteChecks()
+        return info, list(nodes)
+    except (KeyError, AttributeError, TypeError):
+        raise IncompleteChecks()
 
 
 def snapshot(repo, number):
     owner, name = repo.split('/')
     value = post.read_json('api', 'graphql', '-f', f'owner={owner}', '-f', f'name={name}', '-F', f'number={number}',
                            '-f', f'query={QUERY}')
+    if isinstance(value, dict) and value.get('errors'):
+        raise IncompleteChecks()
     try:
         r = value['data']['repository']
         main, p = r['defaultBranchRef']['name'], r['pullRequest']
@@ -275,38 +257,58 @@ def snapshot(repo, number):
         if isinstance(contexts, dict):
             head = p.get('headRefOid')
             commit_oid = commit.get('oid')
-            info = contexts.get('pageInfo') or {}
-            nodes = list(contexts.get('nodes') or [])
+            info, nodes = check_page(contexts)
             seen_cursors = set()
             pages = 1
             while info.get('hasNextPage') is True:
                 cursor = info.get('endCursor')
                 if not isinstance(cursor, str) or not cursor or cursor in seen_cursors or pages >= MAX_CHECK_PAGES:
-                    break
+                    raise IncompleteChecks('its head has more checks than one read shows')
                 seen_cursors.add(cursor)
                 nxt = post.read_json('api', 'graphql', '-f', f'owner={owner}', '-f', f'name={name}',
                                      '-F', f'number={number}', '-f', f'cursor={cursor}', '-f', f'query={CHECKS_QUERY}')
                 try:
                     np = nxt['data']['repository']['pullRequest']
-                except (TypeError, KeyError):
-                    raise Stop('stop: the pull request checks could not be read')
-                if not isinstance(np, dict):
-                    raise Stop('stop: the pull request disappeared while reading its checks')
-                nfound = (np.get('repository') or {}).get('nameWithOwner')
+                    nfound = np['repository']['nameWithOwner']
+                    ncommit = np['commits']['nodes'][0]['commit']
+                    info, more = check_page(ncommit['statusCheckRollup']['contexts'])
+                except (AttributeError, TypeError, KeyError, IndexError):
+                    raise IncompleteChecks()
                 if not isinstance(nfound, str) or nfound.casefold() != repo.casefold():
                     raise Stop(f'stop: the pull request read as {nfound}#{number}, not {repo}#{number}; nothing was written')
-                ncommit = ((np.get('commits') or {}).get('nodes') or [{}])[0].get('commit') or {}
                 if np.get('headRefOid') != head or ncommit.get('oid') != commit_oid:
                     raise Stop('stop: the pull request head changed while reading its checks')
-                nctx = (ncommit.get('statusCheckRollup') or {}).get('contexts')
-                if not isinstance(nctx, dict):
-                    raise Stop('stop: the pull request checks could not be read')
-                nodes.extend(nctx.get('nodes') or [])
-                info = nctx.get('pageInfo') or {}
+                if nxt.get('errors') or not more:
+                    raise IncompleteChecks()
+                nodes.extend(more)
                 pages += 1
             contexts['nodes'] = nodes
             contexts['pageInfo'] = info
     return main, p
+
+
+def queued_commit(entry):
+    if not isinstance(entry, dict):
+        return None
+    commit = entry.get('headCommit')
+    if not isinstance(commit, dict):
+        return None
+    oid = commit.get('oid')
+    if not (isinstance(oid, str) and SHA.fullmatch(oid)):
+        return None
+    if 'parents' not in commit:
+        return (oid, None)
+    parents = commit['parents']
+    nodes = parents.get('nodes') if isinstance(parents, dict) else None
+    if not isinstance(nodes, list) or len(nodes) > 2:
+        return None
+    parent_oids = []
+    for item in nodes:
+        poid = item.get('oid') if isinstance(item, dict) else None
+        if not (isinstance(poid, str) and SHA.fullmatch(poid)):
+            return None
+        parent_oids.append(poid)
+    return (oid, parent_oids[1] if len(parent_oids) == 2 else None)
 
 
 def where(main, p, head):
@@ -318,11 +320,14 @@ def where(main, p, head):
         return f"stop: its base is {p['baseRefName']}, not the default branch {main}"
     if p['state'] == 'MERGED' and isinstance((p.get('mergeCommit') or {}).get('oid'), str):
         return 'merged ' + p['mergeCommit']['oid']
-    entry = ((p.get('mergeQueueEntry') or {}).get('headCommit') or {}).get('oid')
+    raw_entry = p.get('mergeQueueEntry')
+    entry_info = queued_commit(raw_entry)
+    entry_commit = raw_entry.get('headCommit') if isinstance(raw_entry, dict) else None
+    entry = entry_commit.get('oid') if isinstance(entry_commit, dict) else None
     inside, on = p.get('isInMergeQueue'), p.get('isMergeQueueEnabled')
-    if p['state'] == 'OPEN' and inside is True and on is True and entry == head:
+    if p['state'] == 'OPEN' and inside is True and on is True and entry_info is not None and head in entry_info:
         return 'queued'
-    if p['state'] == 'OPEN' and inside is False and type(on) is bool and p.get('mergeQueueEntry') is None:
+    if p['state'] == 'OPEN' and inside is False and type(on) is bool and raw_entry is None:
         nodes = (p.get('timelineItems') or {}).get('nodes') or []
         left = nodes[-1] if nodes else None
         return ('open, the merge queue is ' + ('on' if on else 'off')
@@ -348,13 +353,17 @@ def admission(main, p, head, checks):
         return 'wait: its head has more checks than one read shows'
     groups = group_checks(contexts.get('nodes') or [])
     missing = []
-    for c in checks:
-        latest = latest_check(groups.get(c, []))
-        done = (latest.get('conclusion') if 'conclusion' in latest else latest.get('state')) if latest else None
-        if latest is None or latest.get('status', 'COMPLETED') != 'COMPLETED' or done != 'SUCCESS':
+    for c, group in required_sources(groups, checks):
+        latest = latest_check(group)
+        if latest is None:
+            missing.append(c)
+        elif check_kind(latest) == 'CheckRun':
+            if not check_completed(latest) or latest.get('conclusion') != 'SUCCESS':
+                missing.append(c)
+        elif latest.get('state') != 'SUCCESS':
             missing.append(c)
     if missing:
-        return 'wait: not every required check is green on it: ' + ', '.join(missing)
+        return 'wait: not every required check is green on it: ' + ', '.join(dict.fromkeys(missing))
     if p['isMergeQueueEnabled'] is True:
         return f'admit: the merge queue re-tests it on the latest {main}'
     if p['isMergeQueueEnabled'] is False:
@@ -367,12 +376,11 @@ def running(p, checks):
     nodes = ((commit.get('statusCheckRollup') or {}).get('contexts') or {}).get('nodes') or []
     groups = group_checks(nodes)
     busy = []
-    for c in checks:
-        group = groups.get(c, [])
+    for c, group in required_sources(groups, checks):
         latest = latest_check(group)
         if check_running(latest) if latest is not None else any(check_running(n) for n in group):
             busy.append(c)
-    return busy
+    return list(dict.fromkeys(busy))
 
 
 def enqueue(p, head):
@@ -388,16 +396,109 @@ def enqueue(p, head):
     return None if r.returncode == 0 else why
 
 
+def _indent_cols(line, start=0):
+    col, i = start, 0
+    while i < len(line) and line[i] in (' ', '\t'):
+        col = col + 4 - (col % 4) if line[i] == '\t' else col + 1
+        i += 1
+    return col - start
+
+
+def _strip_cols(line, cols):
+    col, i = 0, 0
+    while i < len(line) and col < cols:
+        if line[i] == ' ':
+            col += 1
+            i += 1
+        elif line[i] == '\t':
+            step = 4 - (col % 4)
+            if col + step > cols:
+                return ' ' * (col + step - cols) + line[i + 1:]
+            col += step
+            i += 1
+        else:
+            break
+    return line[i:] if col >= cols else None
+
+
+def unfenced_lines(text):
+    lists, fence, in_para = [], None, False
+    for line in lines_of(text):
+        if not line.strip(' \t'):
+            in_para = False
+            if fence is None:
+                yield line
+            continue
+        col = _indent_cols(line)
+        if fence is not None:
+            char, length, base = fence
+            if col >= base:
+                inner = _strip_cols(line, base)
+                close = re.fullmatch(r' {0,3}(`+|~+)[ \t]*', inner)
+                if close and close.group(1)[0] == char and len(close.group(1)) >= length:
+                    fence, in_para = None, False
+                continue
+            while lists and col < lists[-1]:
+                lists.pop()
+            fence, in_para = None, False
+        while lists and col < lists[-1]:
+            lists.pop()
+        base = lists[-1] if lists else 0
+        inner = _strip_cols(line, base)
+        while True:
+            if THEMATIC_BREAK.fullmatch(inner):
+                inner, in_para = '', False
+                break
+            lm = LIST_MARKER.match(inner)
+            if not lm:
+                break
+            lead, marker, sep, rest = lm.groups()
+            after = base + len(lead) + len(marker)
+            if not rest or not rest.strip(' \t'):
+                lists.append(after + 1)
+                inner, in_para = '', False
+                break
+            sep_cols = _indent_cols(sep, after)
+            if sep_cols >= 5:
+                lists.append(after + 1)
+                inner, in_para = ' ' * (sep_cols - 1) + rest, False
+                break
+            base = after + sep_cols
+            lists.append(base)
+            inner, in_para = rest, False
+        if not inner:
+            continue
+        fm = re.match(r' {0,3}(`{3,}|~{3,})', inner)
+        if fm and not (fm.group(1)[0] == '`' and '`' in inner[fm.end():]):
+            fence, in_para = (fm.group(1)[0], len(fm.group(1)), base), False
+            continue
+        if _indent_cols(inner, base) >= 4 and not in_para:
+            continue
+        in_para = not bool(NON_PARA.match(inner))
+        yield line
+
+
 def ticket_of(repo, number, p, ticket):
     """The (repository, number) of the closing issue TICKET names, or a refusal."""
     named, n = TICKET.fullmatch(ticket).groups()
     refs = (p or {}).get('closingIssuesReferences') or {}
     if (refs.get('pageInfo') or {}).get('hasNextPage') is not False:
         raise Stop(f'refused: the issues PR #{number} closes could not be read whole')
-    found = {(r, i['number']) for i in refs.get('nodes') or []
-             if isinstance(i, dict) and type(i.get('number')) is int
-             and isinstance(r := (i.get('repository') or {}).get('nameWithOwner'), str)}
-    match = [(r, i) for r, i in found if i == int(n) and (named is None or r.casefold() == named.casefold())]
+    found = {}
+    for i in refs.get('nodes') or []:
+        if (isinstance(i, dict) and type(i.get('number')) is int
+                and isinstance(r := (i.get('repository') or {}).get('nameWithOwner'), str)):
+            found[(r.casefold(), i['number'])] = (r, i['number'])
+    body = (p or {}).get('body')
+    if isinstance(body, str):
+        for line in unfenced_lines(body):
+            m = EXPLICIT_LINK.fullmatch(line)
+            if m and post.REPO.fullmatch(m.group(1)):
+                r, num = m.group(1), int(m.group(2))
+                key = (r.casefold(), num)
+                if key not in found:
+                    found[key] = (named if named is not None and r.casefold() == named.casefold() else r, num)
+    match = [(r, i) for r, i in found.values() if i == int(n) and (named is None or r.casefold() == named.casefold())]
     if not match:
         raise Stop(f'refused: PR #{number} does not close {ticket}')
     if len(match) > 1:
@@ -554,7 +655,31 @@ def cost(repo, number, head, ticket, extra=()):
         raise Stop(f'{outcome}{told}')
 
 
+def telemetry_enabled():
+    try:
+        r = subprocess.run(['openwiz', 'settings', 'show', 'telemetry', '--json'],
+                           capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if r.returncode != 0:
+        return False
+    try:
+        answer = json.loads(r.stdout, object_pairs_hook=records.unique)
+    except ValueError:
+        return False
+    if not isinstance(answer, dict) or answer.get('schema') != 'openwiz.settings-cli.v1':
+        return False
+    if answer.get('kind') == 'show_path':
+        return answer.get('path') == 'telemetry' and answer.get('value') is True
+    if answer.get('kind') == 'show':
+        settings = answer.get('settings')
+        return isinstance(settings, dict) and settings.get('telemetry') is True
+    return False
+
+
 def _cost(repo, number, home, ticket, extra):
+    if not telemetry_enabled():
+        return 'cost skipped: telemetry off'
     same = home.casefold() == repo.casefold()
     ref = f'(PR #{number})' if same else f'(PR {repo}#{number})'
     auth = post.authors(home)
@@ -1046,7 +1171,7 @@ def reason_of(pending):
 def retried(repo, p, line, claimed, before=None):
     added = ((p.get('enqueued') or {}).get('nodes') or [None])[-1]
     added = added if isinstance(added, dict) else {}
-    at, login, left = added.get('createdAt'), (added.get('enqueuer') or {}).get('login'), line.rsplit(' at ', 1)[-1]
+    at, login, left = added.get('createdAt'), enqueued_login(added), line.rsplit(' at ', 1)[-1]
     return (isinstance(at, str) and isinstance(claimed, str) and bool(TIME.fullmatch(claimed))
             and claimed <= at <= left and isinstance(added.get('id'), str) and added['id'] != before
             and isinstance(login, str) and post.ours({'user': {'login': login}}, post.authors(repo)))
@@ -1072,26 +1197,63 @@ def approved_after(repo, number, head, after):
                 and isinstance(at, str) and TIME.fullmatch(at) and at > after)
 
 
+def removed_commit(before):
+    if not isinstance(before, dict):
+        return None
+    oid = before.get('oid')
+    if not (isinstance(oid, str) and SHA.fullmatch(oid)):
+        return None
+    if 'parents' not in before:
+        return (oid, None)
+    parents = before['parents']
+    nodes = parents.get('nodes') if isinstance(parents, dict) else None
+    if not isinstance(nodes, list):
+        return None
+    parent_oids = []
+    for item in nodes:
+        poid = item.get('oid') if isinstance(item, dict) else None
+        if not (isinstance(poid, str) and SHA.fullmatch(poid)):
+            return None
+        parent_oids.append(poid)
+    return (oid, parent_oids[1] if len(parent_oids) == 2 else None)
+
+
+def removal_match(before, head):
+    info = removed_commit(before)
+    if info is None:
+        return None
+    return head in info
+
+
 def tied(repo, p, head, number=None):
     nodes = [n if isinstance(n, dict) else {} for n in (p.get('timelineItems') or {}).get('nodes') or []]
-    before = nodes[-1].get('beforeCommit') if nodes else None
-    oid = before.get('oid') if isinstance(before, dict) else (head if not nodes else None)
-    if not (isinstance(oid, str) and SHA.fullmatch(oid)):
-        null_before = before is None or (isinstance(before, dict) and before.get('oid') is None)
+    if not nodes:
+        return None
+    before = nodes[-1].get('beforeCommit')
+    if removed_commit(before) is None:
+        null_before = (before is None
+                       or (isinstance(before, dict) and before.get('oid') is None
+                           and ('parents' not in before or before['parents'] is None)))
         if (null_before
-                and not any(isinstance(n.get('beforeCommit'), dict) and n['beforeCommit'].get('oid') == head
-                            for n in nodes)
+                and all(removal_match(n.get('beforeCommit'), head) is False for n in nodes[:-1])
                 and approved_after(repo, number, head, nodes[-1].get('createdAt'))):
             return None
         return ('pending: the commit that last left the merge queue does not read; nothing was written, '
                 'so read it again next wake')
-    exact = [n for n in nodes if (n.get('beforeCommit') or {}).get('oid') == head]
+    matches = [(n, removal_match(n.get('beforeCommit'), head)) for n in nodes]
+    exact = [i for i, (_, matched) in enumerate(matches) if matched is True]
     if not exact:
+        if any(matched is None for _, matched in matches):
+            return ('pending: an earlier commit that left the merge queue does not read; nothing was written, '
+                    'so read it again next wake')
         return None
-    left = exact[-1].get('createdAt')
+    if any(matched is None for _, matched in matches[exact[-1] + 1:]):
+        return ('pending: an earlier commit that left the merge queue does not read; nothing was written, '
+                'so read it again next wake')
+    left = matches[exact[-1]][0].get('createdAt')
     added = ((p.get('enqueued') or {}).get('nodes') or [None])[-1]
     added = added if isinstance(added, dict) else {}
-    at, login = added.get('createdAt'), (added.get('enqueuer') or {}).get('login')
+    at, login = added.get('createdAt'), enqueued_login(added)
     if not (isinstance(at, str) and isinstance(left, str) and isinstance(login, str)) or at > left:
         return (f'pending: {head} left the merge queue at {left}, and the enqueue it left does not read yet; '
                 'nothing was written, so read it again next wake')
@@ -1122,12 +1284,12 @@ def removal(head, line, p):
             if isinstance(n, dict) and n.get('createdAt') == at and n.get('reason') == reason]
     if not left:
         return f'pending: its removal at {at} does not read on the pull request yet; read it again next wake'
-    oid = (left[-1].get('beforeCommit') or {}).get('oid')
-    if not (isinstance(oid, str) and SHA.fullmatch(oid)):
+    info = removed_commit(left[-1].get('beforeCommit'))
+    if info is None:
         raise Stop('unknown: the commit that left the merge queue could not be read; nothing was enqueued or '
                    'recorded, so run it again next wake')
-    if oid != head:
-        return f'pending: its removal at {at} took {oid} out of the queue, not {head}; read it again next wake'
+    if head not in info:
+        return f'pending: its removal at {at} took {info[0]} out of the queue, not {head}; read it again next wake'
     return 'launch-fleet: merge ' + line
 
 
@@ -1257,8 +1419,8 @@ def merge(repo, number, head, checks, body, ticket, checked, extra):
     on = p['isMergeQueueEnabled'] is True or since is not None
     kept, drops, claims = records_at(repo, number, head) if on else ([], [], [])
     if (kept or drops or claims) and '; it left the queue at ' in state:
-        left = (((p.get('timelineItems') or {}).get('nodes') or [{}])[-1].get('beforeCommit') or {}).get('oid')
-        if not (isinstance(left, str) and SHA.fullmatch(left)):
+        left = (((p.get('timelineItems') or {}).get('nodes') or [{}])[-1]).get('beforeCommit')
+        if removed_commit(left) is None:
             raise Stop('unknown: the commit that left the merge queue could not be read; nothing was enqueued or '
                        'recorded, so run it again next wake')
     if since and since.startswith('pending: '):
@@ -1329,15 +1491,19 @@ def main(argv):
     usage = __doc__.split('\n\n')[1]
     if argv in (['--help'], ['-h']):
         parts = __doc__.split('\n\n')
-        print('\n\n'.join(parts[:3] + [PR_HELP, MERGE_HELP] + parts[3:] + [SETTLE_HELP]))
+        print('\n\n'.join(parts[:3] + [PR_HELP, MERGE_HELP] + parts[3:] + [SETTLE_HELP, TELEMETRY_HELP]))
         return 0
     try:
         verb, repo, number, *rest = argv
         head = None if verb == 'settle' else rest.pop(0)  # settle reads its commit from the queue receipt
         ref = TICKET.fullmatch(number)
         ok = post.REPO.fullmatch(repo) and ref and (head is None or SHA.fullmatch(head))
+        checks = None
+        if ok and verb in ('admit', 'ask', 'merge'):
+            checks, rest = decider.take_checks(rest)
+            ok = checks is not None
         if ok and ref[1]:
-            at = {'cost': 0, 'settle': 0, 'look': 1, 'ask': 2, 'merge': 3}.get(verb)
+            at = {'cost': 0, 'settle': 0, 'look': 1, 'ask': 1, 'merge': 2}.get(verb)
             if at is not None and at < len(rest) and re.fullmatch(r'[1-9][0-9]{0,11}', rest[at]):
                 rest[at] = f'{repo}#{rest[at]}'
             repo = ref[1]
@@ -1350,21 +1516,24 @@ def main(argv):
     try:
         if verb == 'read' and not rest:
             print(where(*snapshot(repo, number), head))
-        elif verb == 'admit' and len(rest) == 1:
-            print(admission(*snapshot(repo, number), head, rest[0].split(',')))
+        elif verb == 'admit' and not rest:
+            try:
+                print(admission(*snapshot(repo, number), head, checks))
+            except IncompleteChecks as outcome:
+                print(outcome)
         elif verb == 'cost' and len(rest) == 1 and TICKET.fullmatch(rest[0]):
             print(cost(repo, number, head, rest[0], extra))
         elif verb == 'settle' and len(rest) == 1 and TICKET.fullmatch(rest[0]):
             print(settle(repo, number, rest[0], extra))
         elif verb == 'look' and len(rest) == 2 and rest[0] == '--ticket' and TICKET.fullmatch(rest[1]):
             print(look_line(repo, number, head, rest[1]))
-        elif verb == 'ask' and len(rest) == 4 and rest[1] == '--ticket' and TICKET.fullmatch(rest[2]):
-            print(ask(repo, number, head, rest[0].split(','), rest[2], rest[3]))
-        elif verb == 'merge' and len(rest) >= 4 and rest[2] == '--ticket' and TICKET.fullmatch(rest[3]) \
-                and set(rest[4:]) <= {'--base-rule-checked'}:
+        elif verb == 'ask' and len(rest) == 3 and rest[0] == '--ticket' and TICKET.fullmatch(rest[1]):
+            print(ask(repo, number, head, checks, rest[1], rest[2]))
+        elif verb == 'merge' and len(rest) >= 3 and rest[1] == '--ticket' and TICKET.fullmatch(rest[2]) \
+                and set(rest[3:]) <= {'--base-rule-checked'}:
             with serial(repo, number):
-                print(merge(repo, number, head, rest[0].split(','), rest[1], rest[3],
-                            '--base-rule-checked' in rest[4:], extra))
+                print(merge(repo, number, head, checks, rest[0], rest[2],
+                            '--base-rule-checked' in rest[3:], extra))
         else:
             print(usage, file=sys.stderr)
             return 2

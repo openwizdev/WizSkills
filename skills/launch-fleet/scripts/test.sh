@@ -29,7 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1228
+CASES=1232
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -2430,6 +2430,19 @@ no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request c
 EOF
 expect "no CI: unreadable required checks keep their look (#6070; catches: no CI hiding the existing look for unreadable required checks)" 0 check.json "pr31 | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = null)" -- check <<EOF
 look #31: can't read required CI checks for synthetic-owner/synthetic-tools from docs/agents/fleet.md
+EOF
+expect "no CI: the same number in two repositories names the one with no checks (#6070; catches: the line landing on the other pull request with that number)" 0 check.json "$OTHER31 | .pulls[-1] |= (.repo = \"synthetic-owner/synthetic-tools\" | .rollup = null) | $TOOLS_FLEET" -- spec 10 <<EOF
+review #31 for #12 at $S31: first review
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
+EOF
+expect 'no CI: an empty page whose count says more is refused, not no CI (#6070; catches: an incomplete read of the checks shown as a repository with none)' 2 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks = [] | .contextPages = {"0": {totalCount: 2}})' -- check <<EOF
+can't read the issues outside specs
+EOF
+expect "no CI: a failed settings read prints no line (#6070; catches: a line printed from a read that failed)" 2 check.json "pr31 | $TOOLS | $TOOLS_FLEET | pull(31; .rollup = null)" FAKE_GH_FOREIGN_FLEET_HTTP=500 -- check <<EOF
+can't read docs/agents/fleet.md in synthetic-owner/synthetic-tools
+EOF
+again "no CI: the retry after a failed read prints the line (#6070; catches: a failed read leaving the pull request silent on the next wake)" . -- check <<EOF
+no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
 EOF
 expect "cross-repository PR: foreign fleet.md timeout/empty fails claim instead of false not-due withdraw (#655)" 2 check.json "pr31 | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\") | $TOOLS | $TOOLS_FLEET | pull(31; .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}])" FAKE_GH_FOREIGN_FLEET_HTTP=empty -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
 can't read docs/agents/fleet.md in synthetic-owner/synthetic-tools

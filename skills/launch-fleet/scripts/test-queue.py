@@ -60,6 +60,22 @@ if rest[:1] == ['graphql']:
             if isinstance(hc, dict) and 'parents' in hc and not wants_parents:
                 page = json.loads(json.dumps(page))
                 page['data']['repository']['pullRequest']['mergeQueueEntry']['headCommit'].pop('parents', None)
+        if isinstance(pr, dict):
+            wants_completed = bool(re.search(r'\bon\s+CheckRun\s*\{[^{}]*\bcompletedAt\b', query[0]))
+            wants_suite = bool(re.search(
+                r'\bon\s+CheckRun\s*\{[^{}]*\bcheckSuite\s*\{\s*(?:status\s+conclusion|conclusion\s+status)\s*\}',
+                query[0]))
+            commits = ((pr.get('commits') or {}).get('nodes') or [])
+            if commits and (not wants_completed or not wants_suite):
+                page = json.loads(json.dumps(page))
+                for cn in ((page['data']['repository']['pullRequest'].get('commits') or {}).get('nodes') or []):
+                    r = (cn.get('commit') or {}).get('statusCheckRollup') or {}
+                    for item in ((r.get('contexts') or {}).get('nodes') or []):
+                        if isinstance(item, dict) and item.get('__typename') == 'CheckRun':
+                            if not wants_completed:
+                                item.pop('completedAt', None)
+                            if not wants_suite:
+                                item.pop('checkSuite', None)
     sys.stdout.write(page if isinstance(page, str) else json.dumps(page))
     sys.exit(0)
 if method not in (None, 'GET') or any(a in ('-f', '-F', '--field') for a in rest):
@@ -429,6 +445,70 @@ class Queue(unittest.TestCase):
             with self.subTest(refused=name):
                 self.log.write_text('')
                 self.unknown(queued_with(head_commit), why)
+
+    def test_6063_not_completed_check_runs_require_real_completed_at_and_finished_suite(self):
+        real_at = '2026-11-22T11:45:00Z'
+        zero_at = '0001-01-01T00:00:00Z'
+        suite_ok = {'status': 'COMPLETED', 'conclusion': 'SUCCESS'}
+        suite_running = {'status': 'IN_PROGRESS', 'conclusion': None}
+
+        def with_ci(**overrides):
+            value = fixture('2253-green-again')
+            for item in contexts(value)['nodes']:
+                if item.get('__typename') == 'CheckRun' and item.get('name') == 'ci':
+                    item.update(overrides)
+                    break
+            return value
+
+        with self.subTest(case='753-shape-passes',
+                          catches='queue.py refuses or stalls on an in-progress SUCCESS run whose suite finished SUCCESS'):
+            self.log.write_text('')
+            self.verdict(
+                with_ci(status='IN_PROGRESS', conclusion='SUCCESS', completedAt=real_at, checkSuite=suite_ok),
+                f'requeue {HEAD}: every required check ran again after the removal and is green',
+                0,
+            )
+
+        with self.subTest(case='612-shape-suite-running-stays-pending',
+                          catches='queue.py admits or refuses an in-progress SUCCESS run while its suite is still running'):
+            self.log.write_text('')
+            self.verdict(
+                with_ci(status='IN_PROGRESS', conclusion='SUCCESS', completedAt=real_at, checkSuite=suite_running),
+                f'wait {HEAD}: still running: ci',
+                0,
+            )
+
+        with self.subTest(case='plain-in-progress-stays-pending',
+                          catches='queue.py misclassifies a plain in-progress run with no conclusion'):
+            self.log.write_text('')
+            self.verdict(
+                with_ci(status='IN_PROGRESS', conclusion=None, completedAt=None, checkSuite=suite_running),
+                f'wait {HEAD}: still running: ci',
+                0,
+            )
+
+        for label, overrides in (
+            ('success-null-completedAt', dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt=None, checkSuite=suite_ok)),
+            ('success-zero-completedAt', dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt=zero_at, checkSuite=suite_ok)),
+            ('success-missing-suite', dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt=real_at, checkSuite=None)),
+            ('success-malformed-suite', dict(status='IN_PROGRESS', conclusion='SUCCESS', completedAt=real_at,
+                                             checkSuite={'status': 'WEIRD', 'conclusion': None})),
+            ('failure-null-completedAt', dict(status='IN_PROGRESS', conclusion='FAILURE', completedAt=None, checkSuite=suite_running)),
+            ('failure-zero-completedAt', dict(status='IN_PROGRESS', conclusion='FAILURE', completedAt=zero_at, checkSuite=suite_running)),
+        ):
+            with self.subTest(case=label, catches=f'queue.py accepts unreadable {label} instead of failing closed'):
+                self.log.write_text('')
+                self.unknown(with_ci(**overrides), 'check')
+
+        for conclusion in ('FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE'):
+            with self.subTest(case=f'terminal-{conclusion.lower()}-counts-as-failed',
+                              catches=f'queue.py leaves an in-progress {conclusion} run with real completedAt pending or unreadable'):
+                self.log.write_text('')
+                self.verdict(
+                    with_ci(status='IN_PROGRESS', conclusion=conclusion, completedAt=real_at, checkSuite=suite_running),
+                    f'wait {HEAD}: not green on it: ci ({conclusion})',
+                    0,
+                )
 
 
 if __name__ == '__main__':

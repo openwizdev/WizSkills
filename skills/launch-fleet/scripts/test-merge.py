@@ -128,8 +128,19 @@ if args[:2] == ['api', 'graphql'] and any(a.startswith('query=') and 'enqueuePul
         if not hidden:
             pr.update(added_at=added, enqueued={'id': 'AE' + str(len(world['writes'])), 'createdAt': added,
                                                 'enqueuer': {'login': world['me']}})
-    running = [c for c in pr['checks'] if (c.get('name') or c.get('context')) == 'check'
-               and (c.get('status', 'COMPLETED') != 'COMPLETED' or c.get('state') in ('PENDING', 'EXPECTED'))]
+    def _is_running_for_queue(c):
+        if (c.get('name') or c.get('context')) != 'check':
+            return False
+        if c.get('state') in ('PENDING', 'EXPECTED'):
+            return True
+        if c.get('status', 'COMPLETED') == 'COMPLETED':
+            return False
+        suite = c.get('checkSuite')
+        return not (c.get('conclusion') == 'SUCCESS' and isinstance(c.get('completedAt'), str)
+                    and c['completedAt'] != '0001-01-01T00:00:00Z'
+                    and isinstance(suite, dict) and suite.get('status') == 'COMPLETED'
+                    and suite.get('conclusion') == 'SUCCESS')
+    running = [c for c in pr['checks'] if _is_running_for_queue(c)]
     refused = (kind == 'fail' or got.get('id') != 'PR_synthetic' + str(pr['number'])
                or got.get('head') != pr['headRefOid'] or running or not pr['isMergeQueueEnabled'])
     if kind == 'blind':
@@ -158,12 +169,21 @@ if args[:2] == ['api', 'graphql'] and any(a.startswith('query=') and 'removed: t
             json.dump(world, f)
         sys.exit('HTTP 502')
     pr = world['pr']
+    q_text = next((a.split('=', 1)[1] for a in args if a.startswith('query=')), '')
+    wants_completed = bool(re.search(r'\bon\s+CheckRun\s*\{[^{}]*\bcompletedAt\b', q_text))
+    wants_suite = bool(re.search(
+        r'\bon\s+CheckRun\s*\{[^{}]*\bcheckSuite\s*\{\s*(?:status\s+conclusion|conclusion\s+status)\s*\}',
+        q_text))
     def ran(c):
         if c['__typename'] == 'CheckRun':
-            return {k: c.get(k) for k in ('__typename', 'name', 'status', 'conclusion', 'startedAt')}
+            out_c = {k: c.get(k) for k in ('__typename', 'name', 'status', 'conclusion', 'startedAt')}
+            if wants_completed and 'completedAt' in c:
+                out_c['completedAt'] = c.get('completedAt')
+            if wants_suite and 'checkSuite' in c:
+                out_c['checkSuite'] = c.get('checkSuite')
+            return out_c
         return {k: c.get(k) for k in ('__typename', 'context', 'state', 'createdAt')}
     node = {k: pr[k] for k in ('state', 'headRefOid', 'isInMergeQueue', 'mergeCommit', 'mergeQueueEntry')}
-    q_text = next((a.split('=', 1)[1] for a in args if a.startswith('query=')), '')
     wants_entry_parents = bool(re.search(
         r'\bmergeQueueEntry\s*\{\s*headCommit\s*\{[^{}]*\bparents\s*\(\s*first\s*:\s*2\s*\)\s*\{\s*nodes\s*\{\s*oid\s*\}\s*\}',
         q_text))
@@ -222,6 +242,19 @@ if args[:2] == ['api', 'graphql'] and r.returncode == 0:
                     ev['actor'] = {k: v for k, v in ev['actor'].items() if k in asked}
         node['enqueued'] = {'nodes': [ev] if ev else []}
         node['mergedBy'] = world['pr'].get('mergedBy')
+        wants_completed = bool(re.search(r'\bon\s+CheckRun\s*\{[^{}]*\bcompletedAt\b', query))
+        wants_suite = bool(re.search(
+            r'\bon\s+CheckRun\s*\{[^{}]*\bcheckSuite\s*\{\s*(?:status\s+conclusion|conclusion\s+status)\s*\}',
+            query))
+        if not wants_completed or not wants_suite:
+            for cn in ((node.get('commits') or {}).get('nodes') or []):
+                r_ctx = (((cn.get('commit') or {}).get('statusCheckRollup') or {}).get('contexts') or {})
+                for item in (r_ctx.get('nodes') or []):
+                    if isinstance(item, dict) and item.get('__typename') == 'CheckRun':
+                        if not wants_completed:
+                            item.pop('completedAt', None)
+                        if not wants_suite:
+                            item.pop('checkSuite', None)
         if world['pr'].get('removals'):
             wants_parents = bool(re.search(
                 r'RemovedFromMergeQueueEvent\s*\{[^{}]*\bbeforeCommit\s*\{[^{}]*\bparents\s*\(\s*first\s*:\s*2\s*\)\s*\{\s*nodes\s*\{\s*oid\s*\}\s*\}',
@@ -2967,6 +3000,127 @@ class SharedCheckEvaluation(unittest.TestCase):
         queued = {'__typename': 'CheckRun', 'name': 'ci', 'status': 'QUEUED',
                   'conclusion': None, 'startedAt': '0001-01-01T00:00:00Z'}
         self.assertIsNone(mod.latest_check([queued, success]))
+
+    def test_6063_not_completed_check_runs_in_merge_and_fleet_sh(self):
+        real_at = '2026-12-16T01:27:51Z'
+        zero_at = '0001-01-01T00:00:00Z'
+        suite_ok = {'status': 'COMPLETED', 'conclusion': 'SUCCESS'}
+        suite_running = {'status': 'IN_PROGRESS', 'conclusion': None}
+        suite_failed = {'status': 'COMPLETED', 'conclusion': 'FAILURE'}
+
+        # 1. merge.py admit & merge (single-page QUERY and paged CHECKS_QUERY)
+        zombie_pass = {'__typename': 'CheckRun', 'databaseId': 201, 'name': 'check', 'status': 'IN_PROGRESS',
+                       'conclusion': 'SUCCESS', 'startedAt': '2026-12-16T01:27:46Z', 'completedAt': real_at,
+                       'checkSuite': suite_ok}
+        suite_still_running = dict(zombie_pass, checkSuite=suite_running)
+        null_completed = dict(zombie_pass, completedAt=None)
+        zero_completed = dict(zombie_pass, completedAt=zero_at)
+        plain_running = {'__typename': 'CheckRun', 'databaseId': 202, 'name': 'check', 'status': 'IN_PROGRESS',
+                         'conclusion': None, 'startedAt': '2026-12-16T01:27:46Z', 'completedAt': None,
+                         'checkSuite': suite_running}
+
+        with self.subTest(case='merge-753-shape-admitted-and-enqueued',
+                          catches='merge.py stalls on an in-progress SUCCESS run whose suite finished SUCCESS'):
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=[zombie_pass]))
+            self.assertEqual(w.run('merge.py', 'admit', REPO, 7, HEAD, 'check'),
+                             (0, 'admit: the merge queue re-tests it on the latest main'))
+            code, out = w.run('merge.py', 'merge', REPO, 7, HEAD, 'check',
+                              'APPROVE 1 and plan approval 2', '--ticket', 12)
+            self.assertEqual((code, out), (0, 'queued; recorded 5001'))
+
+        with self.subTest(case='merge-753-shape-paginated-checks-query',
+                          catches='merge.py CHECKS_QUERY omits completedAt or checkSuite on paged check runs'):
+            pages = [
+                {'hasNextPage': True, 'endCursor': 'c1',
+                 'nodes': [{'__typename': 'CheckRun', 'databaseId': 1, 'name': 'other', 'status': 'COMPLETED',
+                            'conclusion': 'SUCCESS', 'startedAt': '2026-12-16T01:27:00Z'}]},
+                {'hasNextPage': False, 'endCursor': None, 'nodes': [zombie_pass]},
+            ]
+            w = World(self, pr=pr(isMergeQueueEnabled=True, check_pages=pages))
+            self.assertEqual(w.run('merge.py', 'admit', REPO, 7, HEAD, 'check'),
+                             (0, 'admit: the merge queue re-tests it on the latest main'))
+
+        for label, check_run in (
+            ('612-shape-suite-running', suite_still_running),
+            ('suite-completed-failure', dict(zombie_pass, checkSuite=suite_failed)),
+            ('missing-suite', dict(zombie_pass, checkSuite=None)),
+            ('null-completedAt', null_completed),
+            ('zero-completedAt', zero_completed),
+            ('plain-in-progress', plain_running),
+        ):
+            with self.subTest(case=f'merge-{label}-stays-pending',
+                              catches=f'merge.py prematurely treats {label} as done or green'):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, checks=[check_run]))
+                self.assertEqual(w.run('merge.py', 'admit', REPO, 7, HEAD, 'check'),
+                                 (0, 'wait: not every required check is green on it: check'))
+                code, out = w.run('merge.py', 'merge', REPO, 7, HEAD, 'check',
+                                  'APPROVE 1 and plan approval 2', '--ticket', 12)
+                self.assertEqual(code, 1)
+                self.assertTrue(out.startswith('refused: its required checks are running: check;'), out)
+
+        for conclusion in ('FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE'):
+            with self.subTest(case=f'merge-terminal-{conclusion.lower()}-counts-as-failed-not-running',
+                              catches=f'merge.py leaves in-progress {conclusion} with real completedAt as running'):
+                failed = {'__typename': 'CheckRun', 'databaseId': 203, 'name': 'check', 'status': 'IN_PROGRESS',
+                          'conclusion': conclusion, 'startedAt': '2026-12-16T01:27:46Z', 'completedAt': real_at,
+                          'checkSuite': suite_running}
+                w = World(self, pr=pr(isMergeQueueEnabled=True, checks=[failed]))
+                self.assertEqual(w.run('merge.py', 'admit', REPO, 7, HEAD, 'check'),
+                                 (0, 'wait: not every required check is green on it: check'))
+                code, out = w.run('merge.py', 'merge', REPO, 7, HEAD, 'check',
+                                  'APPROVE 1 and plan approval 2', '--ticket', 12)
+                self.assertEqual(code, 1)
+                self.assertIn('blocked: not every required check is green on it: check', out)
+
+        # 2. fleet.sh GraphQL CheckRun fragments + required_ci / failing_checks jq rules
+        fleet_text = (HERE / 'fleet.sh').read_text(encoding='utf-8')
+        checkrun_lines = [line for line in fleet_text.splitlines() if '... on CheckRun {' in line]
+        with self.subTest(case='fleet-sh-queries-fetch-suite-status-and-conclusion',
+                          catches='fleet.sh GraphQL CheckRun queries omit completedAt or checkSuite status/conclusion'):
+            self.assertEqual(len(checkrun_lines), 2)
+            for line in checkrun_lines:
+                self.assertIn('completedAt', line)
+                self.assertRegex(line, r'checkSuite\s*\{[^}]*\bstatus\b[^}]*\bconclusion\b')
+
+        jq_defs = (
+            fleet_text[fleet_text.index('def among($xs):'):fleet_text.index('\n# A start or review CloudRoom refused')]
+            + '\n'
+            + fleet_text[fleet_text.index('def failing_checks($c):'):fleet_text.index('\ndef base_state(')]
+        )
+
+        def eval_fleet_ci(check_run):
+            payload = {'checks': ['ci'], 'commit': {'statusCheckRollup': {'contexts': {'nodes': [check_run]}}}}
+            prog = (jq_defs + '\n{ci: ($W.commit.statusCheckRollup | required_ci($W.checks)), '
+                    'fails: failing_checks($W.commit)}')
+            r = subprocess.run(['jq', '-nc', '--argjson', 'W', json.dumps(payload), prog],
+                               text=True, capture_output=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout)
+
+        fleet_cases = [
+            ('753-shape-green', dict(zombie_pass, name='ci'), 'green', []),
+            ('612-shape-pending', dict(suite_still_running, name='ci'), 'pending', []),
+            ('suite-failed-pending', dict(zombie_pass, name='ci', checkSuite=suite_failed), 'pending', []),
+            ('missing-suite-pending', dict(zombie_pass, name='ci', checkSuite=None), 'pending', []),
+            ('null-completedAt-pending', dict(null_completed, name='ci'), 'pending', []),
+            ('zero-completedAt-pending', dict(zero_completed, name='ci'), 'pending', []),
+            ('invalid-date-completedAt-pending', dict(zombie_pass, name='ci', completedAt='2026-02-30T00:00:00Z'), 'pending', []),
+            ('plain-in-progress-pending', dict(plain_running, name='ci'), 'pending', []),
+            ('failure-null-completedAt-pending',
+             dict(zombie_pass, name='ci', conclusion='FAILURE', completedAt=None, checkSuite=suite_running), 'pending', []),
+        ]
+        for conclusion in ('FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE'):
+            fleet_cases.append((
+                f'terminal-{conclusion.lower()}-failed',
+                dict(zombie_pass, name='ci', conclusion=conclusion, checkSuite=suite_running),
+                'failed',
+                [{'name': 'ci', 'completed': real_at}],
+            ))
+        for label, check_run, want_ci, want_fails in fleet_cases:
+            with self.subTest(case=f'fleet-sh-{label}',
+                              catches=f'fleet.sh required_ci/failing_checks misclassifies {label}'):
+                got = eval_fleet_ci(check_run)
+                self.assertEqual(got, {'ci': want_ci, 'fails': want_fails}, label)
 
 
 class CommaCheckNames(unittest.TestCase):

@@ -860,8 +860,11 @@ class ProtectedGrantProof(unittest.TestCase):
                 return {'repository': {'issue': {'number': 9001, 'comments': {
                     'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': copy.deepcopy(state['issue_nodes'])}}}}
             if 'pullRequest(number:' in query:
+                pr_body = state.get('pr_body')
+                if pr_body is None:
+                    pr_body = 'Closes #9001' if state['pr_closing'] and state['pr_closing'][0]['number'] == 9001 else 'Closes #8888'
                 return {'repository': {'pullRequest': {
-                    'number': 77, 'body': 'Closes #9001' if state['pr_closing'][0]['number'] == 9001 else 'Closes #8888',
+                    'number': 77, 'body': pr_body,
                     'closingIssuesReferences': {'nodes': copy.deepcopy(state['pr_closing'])},
                     'comments': {'pageInfo': {'hasNextPage': False, 'endCursor': None},
                                  'nodes': copy.deepcopy(state['pr_nodes'])},
@@ -900,6 +903,33 @@ class ProtectedGrantProof(unittest.TestCase):
             g.check_grant_live(*protected_fixture(pr_url), graphql=fake_graphql),
             dict(purpose_current=False, diff_current=False, next='end', effects=[]),
         )
+        for label, bad_pr_body in (
+            ('negated-part-of-prose', 'Part of #8888. This is not part of #9001.'),
+            ('blockquoted-part-of', 'Part of #8888\n\n> Part of #9001'),
+            ('fenced-part-of', 'Part of #8888\n\n```\nPart of #9001\n```'),
+            ('indented-code-part-of', 'Part of #8888\n\n    Part of #9001'),
+            ('example-section-part-of', 'Part of #8888\n\n## Example\nPart of #9001'),
+            ('unverified-closes-prose', 'Part of #8888\n\nCloses #9001'),
+            ('contradicted-standalone-part-of', 'Part of #9001\n\n## Summary\nThis is not part of #9001.'),
+        ):
+            state['pr_body'] = bad_pr_body
+            with self.subTest(case=label, catches=f'{label} falsely links PR to target ticket'):
+                self.assertEqual(
+                    g.check_grant_live(*protected_fixture(pr_url), graphql=fake_graphql),
+                    dict(purpose_current=False, diff_current=False, next='end', effects=[]),
+                )
+        state['pr_closing'] = []
+        for label, good_pr_body in (
+            ('standalone-part-of-short', 'Part of #9001\n\n## Summary\nCompanion PR.'),
+            ('standalone-part-of-qualified', 'Part of synthetic/ops#9001\n\n## Summary\nCompanion PR.'),
+        ):
+            state['pr_body'] = good_pr_body
+            with self.subTest(case=label, catches=f'{label} valid standalone Part of declaration wrongly refused'):
+                self.assertEqual(
+                    g.check_grant_live(*protected_fixture(pr_url), graphql=fake_graphql),
+                    dict(purpose_current=True, diff_current=True, next='end', effects=[]),
+                )
+        state['pr_body'] = None
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             payloads = {

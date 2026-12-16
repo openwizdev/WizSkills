@@ -702,9 +702,12 @@ class On1Proof(unittest.TestCase):
                 return {'repository': {'issue': {'number': variables['number'], 'comments': {
                     'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': copy.deepcopy(state['issue_nodes'])}}}}
             if 'pullRequest(number:' in query:
+                pr_body = state.get('pr_body')
+                if pr_body is None:
+                    pr_body = 'Part of #9001' if state['pr_closing'] and state['pr_closing'][0]['number'] == 9001 else 'Part of #8888'
                 return {'repository': {'pullRequest': {
                     'number': variables['number'],
-                    'body': 'Part of #9001' if state['pr_closing'][0]['number'] == 9001 else 'Part of #8888',
+                    'body': pr_body,
                     'closingIssuesReferences': {'nodes': copy.deepcopy(state['pr_closing'])},
                     'comments': {'pageInfo': {'hasNextPage': False, 'endCursor': None},
                                  'nodes': copy.deepcopy(state['pr_nodes'])},
@@ -732,6 +735,26 @@ class On1Proof(unittest.TestCase):
             ('missing-comment-id', 'https://github.com/synthetic/ops/issues/9001#issuecomment-9999', None),
             ('wrong-ticket-ref', 'https://github.com/synthetic/ops/issues/8888#issuecomment-9050', None),
             ('unlinked-pr', pr_url, lambda: state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}])),
+            ('unlinked-pr-negated-body', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888. This is not part of #9001.'),
+            )),
+            ('unlinked-pr-quoted-body', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888\n\n> Part of #9001'),
+            )),
+            ('unlinked-pr-fenced-body', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888\n\n```\nPart of #9001\n```'),
+            )),
+            ('unlinked-pr-example-section', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888\n\n## Example\nPart of #9001'),
+            )),
+            ('unlinked-pr-contradicted-part-of', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #9001\n\n## Summary\nThis is not part of #9001.'),
+            )),
             ('none-indented-policy', issue_url, lambda: state.__setitem__(
                 'fleet_md', test_grants.PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`', 'none\n\n  - `tools/egress-audit/allowed.json`'))),
         ):

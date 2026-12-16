@@ -2887,6 +2887,68 @@ class Drops(unittest.TestCase):
                         'nothing was enqueued or recorded, so run it again next wake'))
                 self.assertEqual(w.writes(), [])
 
+    def test_4823_unreadable_earlier_removal_never_counts_as_non_match(self):
+        base = '1' * 40
+        combined = 'c' * 40
+        old_combined = 'd' * 40
+        green = [run_of('SUCCESS', '2026-11-22T10:10:00Z')]
+        approve = dict(comment(4010, f'VERDICT: APPROVE at {HEAD}\n\nNext: none open.'),
+                       created_at='2026-11-22T10:15:00Z')
+        null_removal = {'createdAt': REMOVED_AT, 'reason': 'merge_conflict', 'actor': BOT, 'beforeCommit': None}
+        other_removal = {'createdAt': REMOVED_AT, 'reason': 'failed_checks', 'actor': BOT,
+                         'beforeCommit': {'oid': old_combined,
+                                          'parents': {'nodes': [{'oid': base}, {'oid': OTHER}]}}}
+        pending_last = ('pending: the commit that last left the merge queue does not read; nothing was written, '
+                        'so read it again next wake')
+        pending_earlier = ('pending: an earlier commit that left the merge queue does not read; nothing was written, '
+                           'so read it again next wake')
+        unreadable_earlier = [
+            ('current oid with null parent node', {'oid': HEAD, 'parents': {'nodes': [None]}}),
+            ('null first parent with current head second', {'oid': combined, 'parents': {'nodes': [None, {'oid': HEAD}]}}),
+            ('null second parent', {'oid': combined, 'parents': {'nodes': [{'oid': base}, None]}}),
+            ('malformed parents value', {'oid': combined, 'parents': 'bad'}),
+            ('earlier null beforeCommit', None),
+        ]
+        for label, bad_before in unreadable_earlier:
+            earlier = {'createdAt': '2026-11-22T09:55:00Z', 'reason': 'failed_checks', 'actor': BOT,
+                       'beforeCommit': bad_before}
+            with self.subTest(case=f'null-fallback: {label}',
+                              catches=f'{label} treated as confirmed non-match in null-beforeCommit fallback'):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[earlier, null_removal]),
+                          comments={'7': [approve]})
+                project(w, PRINTS)
+                self.assertEqual(self.merge(w), (0, pending_last))
+                self.assertEqual(w.writes(), [])
+            with self.subTest(case=f'readable-latest: {label}',
+                              catches=f'{label} treated as confirmed non-match before a readable other-head removal'):
+                w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[earlier, other_removal]),
+                          comments={'7': [approve]})
+                project(w, PRINTS)
+                self.assertEqual(self.merge(w), (0, pending_earlier))
+                self.assertEqual(w.writes(), [])
+
+        with self.subTest(case='null oid with non-null parents',
+                          catches='null oid with populated parents bypasses pending guard'):
+            weird_null = dict(null_removal,
+                              beforeCommit={'oid': None, 'parents': {'nodes': [{'oid': base}, {'oid': HEAD}]}})
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[weird_null]),
+                      comments={'7': [approve]})
+            project(w, PRINTS)
+            self.assertEqual(self.merge(w), (0, pending_last))
+            self.assertEqual(w.writes(), [])
+
+        with self.subTest(case='confirmed other-head merge-group removal before null removal enqueues',
+                          catches='valid confirmed non-match merge-group removal wrongly blocked by null fallback'):
+            earlier_other = {'createdAt': '2026-11-22T09:55:00Z', 'reason': 'failed_checks', 'actor': BOT,
+                             'beforeCommit': {'oid': old_combined,
+                                              'parents': {'nodes': [{'oid': base}, {'oid': OTHER}]}}}
+            w = World(self, pr=pr(isMergeQueueEnabled=True, checks=green, removals=[earlier_other, null_removal]),
+                      comments={'7': [approve]})
+            project(w, PRINTS)
+            self.assertEqual(self.merge(w), (0, 'queued; recorded 5001'))
+            self.assertEqual(w.writes(), [{'enqueue': 'PR_synthetic7', 'head': HEAD},
+                                          {'post': 7, 'body': self.receipt}])
+
 
 class SharedCheckEvaluation(unittest.TestCase):
     def test_zero_start_time_is_rejected_by_merge_check_evaluation(self):

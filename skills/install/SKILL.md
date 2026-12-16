@@ -212,30 +212,25 @@ print("outcome: %s, %d skills" % (r.get("outcome"), len(r.get("skills", []))))' 
 
 `<private file>` is a new owner-only file outside any project; keep it: its rows name the folders the block below copies into. If the reader can't read it (the installer printed no JSON), show the user that file and the exit line, and stop. On builds with `skills/install/core.json` and the skill-selection flags, `install skills` copies the core set named in `core.json` (add one shipped skill with `--skill <name>`, or copy every shipped skill with `--all`; a core skill absent from the build prints `not_shipped:`); on older builds without `core.json` (or whose installer answers `usage` to `--skill`/`--all`), the same `install skills --root <root>` command copies every skill the release ships. It copies the output's `skills` list (which the reader counts) into `<root>/skills` and into each agent folder present here: `~/.claude/skills` (Claude Code), `${CODEX_HOME:-$HOME/.codex}/skills` (Codex: `$CODEX_HOME/skills` when `CODEX_HOME` is set, otherwise `~/.codex/skills`), `~/.cursor/skills`, `~/.config/opencode/skills` and `~/.grok/skills`. The reader prints one line per agent row, its state first. Done for the agent you are running in when its row reads `installed` or `partial`, with no `skipped: install` line, no `missing:` line for it, and no `not_shipped:` line: the reader checked that agent's folder, the row's `path`, holds every skill in the output's `skills` list except the ones skipped there, each marked by the installer as this release's copy (its `.openwiz-skill` names the output's `source`), so the count never goes stale and an older copy never passes. A `not_shipped:` line means this build omitted a required core skill so the install is partial, not complete, even when the agent row reads `installed`: do not announce installation as done; tell the user which required skill(s) were not shipped (for example, `/wiz` will not work while `wiz` is `not_shipped`) and give the recovery step — update to a release build that ships those skills and run `install skills --root <root>` again (or add one shipped skill with `--skill <name>` once shipped). For each `skipped:` line, tell the user the skill, the agent and its `next` step (their own skill of that name is kept: they move or rename it, then run this again); never delete or overwrite it. A `missing:` line means that skill did not arrive, or an older copy is still there: report it with the row's `next` step (a write failure says what to fix), then run `install skills` again; that agent is not done. An `absent` row means that agent's folder (`~/.claude`, or for Codex `$CODEX_HOME` when set, otherwise `~/.codex`) is missing on this computer: tell the user which folder, that their agent has no OpenWiz skills, and its `next` step; never create the folder yourself. A `refused` row names why that agent got nothing. `outcome: refused` (exit 5) means nothing was installed, not even `<root>/skills`: name each `absent` row's folder and stop here. If step 2 linked `~/.local/bin/openwiz` and printed `path_command`, show [teach.md](teach.md)'s link line at step 5.
 
-Then make every installed copy of this skill this one, the whole folder. The copy `install skills` just wrote comes from the release's package and can be older: `grep -Em1 '^(  )?version:' "$build"/runtime/skills/install/SKILL.md` prints its real version from the verified build, an older copy's `SKILL.md` and scripts can still name a setup page and a server OpenWiz removed, and a new session loads it whatever the user says. Never downgrade it: when the verified build's copy, `"$build"/runtime/skills/install`, reads this skill's version or a newer one, the block below takes it and skips the clone. Otherwise take this skill's own folder: the one you read it from when it is on this computer (a WizSkills clone or plugin: set `src` to it and skip the clone), otherwise a fresh clone of this skill's own release tag, `v<version of this skill>`, never `main` (it installs nothing). Then overwrite only the agent folders the installer reported as taking OpenWiz's copy, and check every file by content. `<installed agent folders>` is the quoted `path` of each `harnesses` entry from `install skills` that reads `installed`, or `partial` with no `skipped` entry for `install`. Without this session's `install skills` output (a resumed session), run `install skills` again from a fresh clone of the chosen `<tag>` and use its rows; if you can't, copy nothing and tell the user. Never guess a folder. A folder is copied over only when no part of its path is a link (the installer refuses those too) and while its `install/.openwiz-skill` is the installer's own receipt, never a user's skill. `<version of this skill>` is the `version:` at the top of this file, such as `0.4.0`:
+Never downgrade it: when the verified build's copy, `"$build"/runtime/skills/install`, reads this skill's version or a newer one, the block below takes it and skips the clone. Otherwise set `src` to this skill's local folder or clone `v<version of this skill>`. Then overwrite only the agent folders the installer reported as taking OpenWiz's copy, and check every file by content. `<installed agent folders>` is the quoted `path` of each `harnesses` entry from `install skills` that reads `installed`, or `partial` with no `skipped` entry for `install`. Without this session's `install skills` output (a resumed session), run `install skills` again from a fresh clone of the chosen `<tag>` and use its rows; if you can't, copy nothing and tell the user. Never guess a folder. A folder is copied over only when no part of its path is a link (the installer refuses those too) and while its `install/.openwiz-skill` is the installer's own receipt, never a user's skill. `<version of this skill>` is `metadata.version` in this file:
 
 ```sh
 want='version: <version of this skill>'
 skill_version() {
-  python3 -I -c 'import re, sys
-lines = open(sys.argv[1]).read().splitlines()
-if not lines or lines[0] != "---": sys.exit(1)
-meta = False
-found = []
-for line in lines[1:lines.index("---", 1)]:
-    if not line.startswith(" "): meta = line == "metadata:"
-    if line.lstrip().startswith("version:"):
-        if not (line.startswith("version: ") or meta and line.startswith("  version: ")): sys.exit(1)
-        found.append(line.split(":", 1)[1].strip())
-if len(found) != 1: sys.exit(1)
-v = found[0]
-if len(v) > 1 and v[0] == v[-1] and v[0] in (chr(39), chr(34)): v = v[1:-1]
-if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v): sys.exit(1)
-print("version:", v)' "$1" 2>/dev/null
+  line=$(awk 'NR==1 {if ($0!="---") exit; next}
+    /^---$/ {if (n==1) print "version:", v; exit}
+    $0 !~ /^ / {meta=($0=="metadata:")}
+    /^[[:space:]]*version:/ {
+      if (!/^version: / && !(meta && /^  version: /)) exit
+      v=$0; sub(/^ *version: [[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v); n++
+      if (v~/^".*"$/ || v~/^\047.*\047$/) v=substr(v,2,length(v)-2)
+    }' "$1" 2>/dev/null) || return 1
+  printf '%s\n' "$line" | grep -Em1 '^version: [0-9]+\.[0-9]+\.[0-9]+$'
 }
 bundled=
-if [ -f "$build/runtime/skills/install/SKILL.md" ]; then
-  bundled=$(skill_version "$build/runtime/skills/install/SKILL.md") || { echo "Cannot verify bundled version"; exit 1; }
+file="$build/runtime/skills/install/SKILL.md"
+if [ -f "$file" ]; then
+  bundled=$(skill_version "$file") || { echo "Cannot verify bundled version"; exit 1; }
 fi
 if [ -n "$bundled" ] && python3 -I -c 'import sys; v = lambda s: tuple(int(p) for p in s.split()[-1].split(".")); sys.exit(v(sys.argv[1]) < v(sys.argv[2]))' "$bundled" "$want" 2>/dev/null; then
   src="$build"/runtime/skills/install; want=$bundled

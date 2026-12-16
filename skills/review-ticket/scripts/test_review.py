@@ -1053,6 +1053,7 @@ class Review(unittest.TestCase):
             (undo, "- Undo: n/a: unchanged"),
             (probes[2], "- Guards: n/a: no guard loosened"),
             (ruling, "- Rulings: n/a: obvious"),
+            (ruling, "- Ruling 1: n/a: obvious"),
             (ruling, "- Rulings: n/a: `echo ok` printed ok"),
             (undo, "- Undo: `python3 -I check/changesets.py check` printed pass"),
             (undo, "- Undo: `git restore .changeset/a.md && python3 check/context_budget.py` printed fail"),
@@ -1066,10 +1067,41 @@ class Review(unittest.TestCase):
                 out = self.builder_pass(work, base.replace(line, replacement))
                 self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
                 self.assertIn("miss:", out.stdout)
+                if replacement == "- Ruling 1: n/a: obvious":
+                    self.assertIn("needs a command, not n/a", out.stdout)
         for text in (base, base.replace("Data safety", "OVERWRITE").replace("Error paths", "error-paths"),
+                     base.replace("Rulings: `import", "Ruling 1: `import"),
                      base.replace(undo, "- Undo: `python3 check/changesets.py && python3 test_export.py` printed FAILED")):
             out = self.builder_pass(work, text)
             self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stderr)
+
+    def test_self_check_undo_uses_only_the_leading_command_and_skips_git_setup(self):
+        work, head = self.hand_back("return 1")
+        meta = "python3 -I check/changesets.py check"
+        cases = {
+            "commit cited in prose": (f"`{meta}` at `c200eaf` printed pass", False),
+            "file cited in prose": (f"`{meta}` for `export.py` printed pass", False),
+            "git working directory": (f"`git -C /tmp/s revert -n HEAD && {meta}` printed fail", False),
+            "git config": (f"`git -c advice.detachedHead=false restore export.py; {meta}` printed pass", False),
+            "quoted directory and stacked options": (
+                f"`git --no-pager -C '/tmp/s && t' -c core.quotePath=false checkout HEAD -- export.py && {meta}`"
+                " printed fail", False),
+            "quoted git directory and work tree": (
+                f'`git --git-dir "/tmp/s/.git" --work-tree=/tmp/s restore export.py || {meta}` printed fail', False),
+            "production proof after setup": (
+                f"`git -C '/tmp/s && t' revert -n HEAD && {meta} && python3 test_export.py`"
+                " at `c200eaf` printed FAILED", True),
+        }
+        for name, (evidence, passes) in cases.items():
+            with self.subTest(name=name):
+                description = (f"Closes example/product#41\n## Self-check\n- Undo: {evidence}\n{self.checks}"
+                               f"## Rulings\nnone\n## Facts\nHead: {head}\nTests: catches: overwrite.\n")
+                out = self.builder_pass(work, description)
+                if passes:
+                    self.assertEqual((out.returncode, out.stdout.strip()), (0, "self-check: ok"), out.stderr)
+                else:
+                    self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                    self.assertIn("must rerun a production proof", out.stdout)
 
     def test_self_check_distinguishes_docs_and_tests_from_renamed_production_code(self):
         for path in ("docs/a file.md", "test-main.sh", "tests/export.py", "export.test.mjs", "test_export.py",

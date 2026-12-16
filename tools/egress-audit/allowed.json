@@ -98,6 +98,7 @@
   {"path": "skills/launch-fleet/scripts/merge.py", "call": "gh pr", "site": "c520c079dbed6486-1", "reason": "owner-started: check and record the merge lifecycle of the approved fleet"},
   {"path": "skills/launch-fleet/scripts/overload-supply.py", "call": "gh api", "site": "73cfa166b598b9e2-1", "reason": "owner-started: check GitHub capacity and pending work for the approved fleet"},
   {"path": "skills/launch-fleet/scripts/overload-supply.py", "call": "gh api", "site": "8e53dd4035b3a964-1", "reason": "owner-started: check GitHub capacity and pending work for the approved fleet"},
+  {"path": "skills/launch-fleet/scripts/ownership.py", "call": "gh api", "site": "6c6c64b0fe21488b-1", "reason": "owner-started: read private ownership evidence for an approved fleet start claim"},
   {"path": "skills/launch-fleet/scripts/ping.py", "call": "gh api", "site": "e08b8bf850da7fbd-1", "reason": "owner-started: read the GitHub records for a requested fleet ping"},
   {"path": "skills/launch-fleet/scripts/post.py", "call": "gh (delegated arguments)", "site": "3b988a17db7747db-1", "reason": "owner-started: write and verify approved fleet records through GitHub"},
   {"path": "skills/launch-fleet/scripts/post.py", "call": "gh api", "site": "9cded494b7ac55dc-1", "reason": "owner-started: write and verify approved fleet records through GitHub"},

@@ -275,8 +275,11 @@ def plan(work):
     yield 'decision-request/spec-confirmation-open.md', request, {
         'made_by': 'script', 'writer': REQUEST, 'kind': 'spec_confirmation', 'state': 'open'}
     (folder / 'revision.txt').write_text(revision)
+    (folder / 'drafts.json').write_text(json.dumps(tickets))
     meta |= {'id': 'golden-plan', 'tickets': [{k: t[k] for k in ('number', 'title', 'blockers')} for t in tickets]}
-    request = run([sys.executable, '-I', str(ROOT / REQUEST), '--revision', str(folder / 'revision.txt')],
+    request = run([sys.executable, '-I', str(ROOT / REQUEST), '--revision', str(folder / 'revision.txt'),
+                   '--drafts', str(folder / 'drafts.json'),
+                   '--width-override', 'Export reads the ordered list produced by #41'],
                   input=json.dumps(meta).encode())
     yield 'decision-request/plan-approval-open.md', request, {
         'made_by': 'script', 'writer': REQUEST, 'kind': 'plan_approval', 'state': 'open'}

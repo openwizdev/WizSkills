@@ -915,29 +915,20 @@ expect 'non-green subject >= 2h old still refuses review claim' 0 check.json "$S
 withdraw #31: it is not due a review at $S31
 EOF
 expect 'CI still running: wait' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks[1].status = "IN_PROGRESS" | .checks[1].conclusion = null)' -- check < /dev/null
-# #6070: a head with no check run and no status context at all is "no CI":
-# one line on every wake, and it is held as a pending head is.
 NO_CI31='no CI: synthetic-owner/synthetic-repo#31: the repository runs no pull request checks'
-# catches: a null rollup read as pending, so the pull request waited silently for ever.
-expect 'no CI: a null rollup prints the no CI line (#6070)' 0 check.json 'pr31 | pull(31; .rollup = null)' -- check <<EOF
+expect 'no CI: a null rollup prints the no CI line (#6070; catches: a null rollup read as pending, so the pull request waited silently for ever)' 0 check.json 'pr31 | pull(31; .rollup = null)' -- check <<EOF
 $NO_CI31
 EOF
-# catches: the line shown on the first wake only, as a recorded look is.
-same 'no CI: the next wake prints the line again (#6070)' . -- check
-# catches: a rollup with an empty contexts list still read as pending.
-expect 'no CI: an empty contexts list prints the no CI line (#6070)' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks = [])' -- check <<EOF
+same 'no CI: the next wake prints the line again (#6070; catches: the line shown on the first wake only, as a recorded look is)' . -- check
+expect 'no CI: an empty contexts list prints the no CI line (#6070; catches: a rollup with an empty contexts list still read as pending)' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks = [])' -- check <<EOF
 $NO_CI31
 EOF
-# catches: the line printed only for a head whose subject says green.
-expect 'no CI: a head without a green subject prints the line too (#6070)' 0 check.json 'open_pr(31; 12; "#12: widget store") | pull(31; .rollup = null)' -- wake 31 <<EOF
+expect 'no CI: a head without a green subject prints the line too (#6070; catches: the line printed only for a head whose subject says green)' 0 check.json 'open_pr(31; 12; "#12: widget store") | pull(31; .rollup = null)' -- wake 31 <<EOF
 $NO_CI31
 EOF
-# catches: a draft, which prints no line of its own, printing this one.
-expect 'no CI: a draft prints nothing (#6070)' 0 check.json 'pr31 | pull(31; .draft = true | .rollup = null)' -- check < /dev/null
-# catches: any zero-required-check head read as no CI, hiding a run in progress.
-expect 'no CI: a check run that is not required is pending, not no CI (#6070)' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks = [{name: "lint", databaseId: 200, status: "IN_PROGRESS", conclusion: null}])' -- check < /dev/null
-# catches: status contexts not counted, so a head with only a legacy status read as no CI.
-expect 'no CI: a status context is pending, not no CI (#6070)' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks = [{type: "StatusContext", context: "lint", createdAt: at("11:00"), state: "PENDING"}])' -- check < /dev/null
+expect 'no CI: a draft prints nothing (#6070; catches: a draft, which prints no line of its own, printing this one)' 0 check.json 'pr31 | pull(31; .draft = true | .rollup = null)' -- check < /dev/null
+expect 'no CI: a check run that is not required is pending, not no CI (#6070; catches: any zero-required-check head read as no CI, hiding a run in progress)' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks = [{name: "lint", databaseId: 200, status: "IN_PROGRESS", conclusion: null}])' -- check < /dev/null
+expect 'no CI: a status context is pending, not no CI (#6070; catches: status contexts not counted, so a head with only a legacy status read as no CI)' 0 check.json 'pr31 | pull(31; .rollup = "PENDING" | .checks = [{type: "StatusContext", context: "lint", createdAt: at("11:00"), state: "PENDING"}])' -- check < /dev/null
 expect 'a required check missing is not green CI' 0 check.json 'pr31 | pull(31; .checks = [.checks[0]])' -- check < /dev/null
 expect 'CI failed: tell the builder' 0 check.json 'pr31 | pull(31; .rollup = "FAILURE" | .checks[1].conclusion = "FAILURE")' -- check <<EOF
 CI failed #31 for #12 at $S31: tell its builder, thread thr_syn12
@@ -2421,31 +2412,23 @@ EOF
 expect "cross-repository PR: foreign fleet.md HTTP 500 fails claim instead of false not-due withdraw (#655)" 2 check.json "pr31 | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\") | $TOOLS | $TOOLS_FLEET | pull(31; .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}])" FAKE_GH_FOREIGN_FLEET_HTTP=500 -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF
 can't read docs/agents/fleet.md in synthetic-owner/synthetic-tools
 EOF
-# #6070: no CI is never green: no review, no merge, and each line names the
-# pull request by its own repository.
-# catches: no CI read as green, so an approved head was merged with nothing run.
-expect 'no CI: an approved head is not merged (#6070)' 0 check.json 'store31 | pull(31; .rollup = null)' -- check <<EOF
+expect 'no CI: an approved head is not merged (#6070; catches: no CI read as green, so an approved head was merged with nothing run)' 0 check.json 'store31 | pull(31; .rollup = null)' -- check <<EOF
 $NO_CI31
 EOF
-# catches: the merge queue path admitting an approved head with nothing run.
-expect 'no CI: an approved head is not merged with the merge queue on (#6070)' 0 check.json 'store31 | pull(31; .queue = true | .rollup = "PENDING" | .checks = [])' -- check <<EOF
+expect 'no CI: an approved head is not merged with the merge queue on (#6070; catches: the merge queue path admitting an approved head with nothing run)' 0 check.json 'store31 | pull(31; .queue = true | .rollup = "PENDING" | .checks = [])' -- check <<EOF
 $NO_CI31
 EOF
-# catches: no CI read as green, so a review claim went through.
-expect 'no CI: a review claim is withdrawn (#6070)' 0 check.json "pr31 | pull(31; .rollup = null) | $LONG_CLAIM" -- claim 31 3105 <<EOF
+expect 'no CI: a review claim is withdrawn (#6070; catches: no CI read as green, so a review claim went through)' 0 check.json "pr31 | pull(31; .rollup = null) | $LONG_CLAIM" -- claim 31 3105 <<EOF
 withdraw #31: it is not due a review at $S31
 EOF
-# catches: the new line replacing the drop reader's line, which a pending head keeps today (FR14).
-expect 'no CI: a receipted head keeps its drop reader line (#6070)' 0 check.json "$FR14_APPROVED | $FR14_RECEIPT | pull(31; .rollup = null)" -- check <<EOF
+expect 'no CI: a receipted head keeps its drop reader line (#6070; catches: the new line replacing the drop reader line a pending head keeps today, FR14)' 0 check.json "$FR14_APPROVED | $FR14_RECEIPT | pull(31; .rollup = null)" -- check <<EOF
 $NO_CI31
 merge #31 for #12 at $S31: exact-head queue receipt; run merge.py merge to read the drop, skipping merge.py admit
 EOF
-# catches: the line naming the tracker repository for a pull request in another one.
-expect "no CI: another repository's pull request is named with its repository (#6070)" 0 check.json "pr31 | $TOOLS | $TOOLS_FLEET | pull(31; .rollup = null)" -- check <<EOF
+expect "no CI: another repository's pull request is named with its repository (#6070; catches: the line naming the tracker repository for a pull request in another one)" 0 check.json "pr31 | $TOOLS | $TOOLS_FLEET | pull(31; .rollup = null)" -- check <<EOF
 no CI: synthetic-owner/synthetic-tools#31: the repository runs no pull request checks
 EOF
-# catches: no CI hiding today's look for required checks that can't be read.
-expect "no CI: unreadable required checks keep their look (#6070)" 0 check.json "pr31 | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = null)" -- check <<EOF
+expect "no CI: unreadable required checks keep their look (#6070; catches: no CI hiding the existing look for unreadable required checks)" 0 check.json "pr31 | $TOOLS | .filesIn[\"synthetic-owner/synthetic-tools\"][\"docs/agents/fleet.md\"] = null | pull(31; .rollup = null)" -- check <<EOF
 look #31: can't read required CI checks for synthetic-owner/synthetic-tools from docs/agents/fleet.md
 EOF
 expect "cross-repository PR: foreign fleet.md timeout/empty fails claim instead of false not-due withdraw (#655)" 2 check.json "pr31 | pr_say(31; 3105; \"11:59\"; \"launch-fleet: review starting \(sha(31))\") | $TOOLS | $TOOLS_FLEET | pull(31; .checks = [{name: \"site-check\", status: \"COMPLETED\", conclusion: \"SUCCESS\", run: at(\"11:00\")}])" FAKE_GH_FOREIGN_FLEET_HTTP=empty -- claim synthetic-owner/synthetic-tools#31 3105 <<EOF

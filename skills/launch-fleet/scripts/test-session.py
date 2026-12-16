@@ -2175,5 +2175,123 @@ class OverloadAlarm(unittest.TestCase):
         self.assertEqual((healthy.returncode, admitted['allowed'], admitted['level']), (0, True, 'healthy'))
 
 
+class NotCompletedChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('session_not_completed', HERE / 'session.py')
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    @catches('session.py misclassifies not-completed CheckRuns with or without suite/completedAt data')
+    def test_not_completed_check_runs_follow_shared_suite_and_failure_rule(self):
+        real_at = '2026-12-16T01:27:51Z'
+        zero_at = '0001-01-01T00:00:00Z'
+        suite_ok = {'status': 'COMPLETED', 'conclusion': 'SUCCESS'}
+        suite_running = {'status': 'IN_PROGRESS', 'conclusion': None}
+
+        cases = [
+            ('753-shape-no-suite-in-session-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'context budget', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': real_at},
+             True, False),
+            ('612-shape-suite-still-running-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': real_at, 'checkSuite': suite_running},
+             True, False),
+            ('success-null-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': None, 'checkSuite': suite_ok},
+             True, False),
+            ('success-zero-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': zero_at, 'checkSuite': suite_ok},
+             True, False),
+            ('plain-in-progress-no-conclusion-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': None, 'completedAt': None},
+             True, False),
+            ('neutral-in-progress-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'NEUTRAL', 'completedAt': real_at, 'checkSuite': suite_ok},
+             True, False),
+            ('skipped-in-progress-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SKIPPED', 'completedAt': real_at, 'checkSuite': suite_ok},
+             True, False),
+            ('failure-null-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'FAILURE', 'completedAt': None},
+             True, False),
+            ('failure-zero-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'FAILURE', 'completedAt': zero_at},
+             True, False),
+            ('missing-status-with-finished-suite-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check',
+              'conclusion': 'SUCCESS', 'completedAt': real_at, 'checkSuite': suite_ok},
+             True, False),
+            ('null-status-with-finished-suite-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': None,
+              'conclusion': 'SUCCESS', 'completedAt': real_at, 'checkSuite': suite_ok},
+             True, False),
+            ('unknown-status-with-finished-suite-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'UNKNOWN',
+              'conclusion': 'SUCCESS', 'completedAt': real_at, 'checkSuite': suite_ok},
+             True, False),
+            ('missing-status-with-terminal-failure-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check',
+              'conclusion': 'FAILURE', 'completedAt': real_at},
+             True, False),
+            ('success-zero-ms-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '0001-01-01T00:00:00.000Z', 'checkSuite': suite_ok},
+             True, False),
+            ('success-zero-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '0001-01-01T00:00:00+00:00', 'checkSuite': suite_ok},
+             True, False),
+            ('success-zero-shifted-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '0001-01-01T01:00:00+01:00', 'checkSuite': suite_ok},
+             True, False),
+            ('success-invalid-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '2026-12-16T01:27:51+01:99', 'checkSuite': suite_ok},
+             True, False),
+            ('success-underflow-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '0001-01-01T00:00:00+01:00', 'checkSuite': suite_ok},
+             True, False),
+            ('success-overflow-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'SUCCESS', 'completedAt': '9999-12-31T23:59:59-01:00', 'checkSuite': suite_ok},
+             True, False),
+            ('failure-zero-ms-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'FAILURE', 'completedAt': '0001-01-01T00:00:00.000Z'},
+             True, False),
+            ('failure-invalid-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'FAILURE', 'completedAt': '2026-12-16T01:27:51+01:99'},
+             True, False),
+            ('failure-overflow-offset-completedAt-stays-pending',
+             {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+              'conclusion': 'FAILURE', 'completedAt': '9999-12-31T23:59:59-01:00'},
+             True, False),
+        ]
+        for conclusion in ('FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE'):
+            cases.append((
+                f'in-progress-terminal-{conclusion.lower()}-counts-as-failed',
+                {'__typename': 'CheckRun', 'name': 'check', 'status': 'IN_PROGRESS',
+                 'conclusion': conclusion, 'completedAt': real_at},
+                False, False,
+            ))
+
+        for label, item, want_running, want_green in cases:
+            with self.subTest(case=label, catches=f'{label} misclassified by session check_running/check_green'):
+                self.assertEqual(self.mod.check_running(item), want_running, label)
+                self.assertEqual(self.mod.check_green(item), want_green, label)
+
+
 if __name__ == '__main__':
     unittest.main()

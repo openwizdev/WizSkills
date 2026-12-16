@@ -228,7 +228,7 @@ TICKET='number
                       pageInfo { hasNextPage endCursor }
                       nodes {
                         __typename
-                        ... on CheckRun { id name status conclusion completedAt databaseId checkSuite { workflowRun { createdAt databaseId } } }
+                        ... on CheckRun { id name status conclusion completedAt databaseId checkSuite { status conclusion workflowRun { createdAt databaseId } } }
                         ... on StatusContext { id context state createdAt }
                       }
                     }
@@ -349,7 +349,7 @@ query() {
           pageInfo { hasNextPage endCursor }
           nodes {
             __typename
-            ... on CheckRun { id name status conclusion completedAt databaseId checkSuite { workflowRun { createdAt databaseId } } }
+            ... on CheckRun { id name status conclusion completedAt databaseId checkSuite { status conclusion workflowRun { createdAt databaseId } } }
             ... on StatusContext { id context state createdAt }
           }
         }
@@ -1509,6 +1509,39 @@ def latest_check:
     group_by(.createdAt) | last | unique | if length == 1 then .[0] else null end
   else null end;
 def ci_failed: among(["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
+def real_iso_time:
+  if type != "string" then false
+  else
+    ([capture("^(?<dt>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\\.(?<frac>[0-9]+))?(?<tz>Z|(?<sign>[+-])(?<oh>[01][0-9]|2[0-3]):(?<om>[0-5][0-9]))$")] | .[0]) as $m
+    | ($m != null)
+    and (($m.dt + "Z") as $norm
+         | ($norm | try fromdateiso8601 catch null) as $sec
+         | ($sec != null)
+         and (($sec | try todateiso8601 catch null) as $rt
+              | ($rt != null)
+              and (($rt | split("-") | (("000" + .[0]) | .[-4:]) + "-" + (.[1:] | join("-"))) == $norm))
+         and ((if $m.tz == "Z" then 0
+               else (if $m.sign == "+" then 1 else -1 end) * (($m.oh | tonumber) * 3600 + ($m.om | tonumber) * 60)
+               end) as $off
+              | ($sec - $off) as $utc
+              | ($utc >= -62135596800 and $utc <= 253402300799)
+              and (($utc != -62135596800) or ((($m.frac // "") | .[0:6]) | test("[1-9]")))))
+  end;
+def check_not_completed_status:
+  among(["IN_PROGRESS", "QUEUED", "WAITING", "PENDING", "REQUESTED"]);
+def check_failure_conclusion:
+  among(["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"]);
+def check_completed:
+  if .__typename != "CheckRun" then true
+  elif .status == "COMPLETED" then true
+  elif (.status | check_not_completed_status | not) then false
+  elif (.completedAt | real_iso_time | not) then false
+  elif (.conclusion | check_failure_conclusion) then true
+  elif .conclusion == "SUCCESS" then
+    ((.checkSuite | type) == "object")
+    and (.checkSuite.status == "COMPLETED")
+    and (.checkSuite.conclusion == "SUCCESS")
+  else false end;
 def repo_checks($p):
   ($p | item_repo) as $r
   | if $r == $W.repo then $W.checks
@@ -1521,10 +1554,10 @@ def required_ci($checks):
     | [$checks[] as $n
        | [$r.contexts.nodes[]? | select((.name // .context) == $n)] | latest_check
        | if . == null then "pending"
-         elif .__typename == "CheckRun" and .status != "COMPLETED" then "pending"
+         elif (check_completed | not) then "pending"
          else (.conclusion // .state) as $s
            | if $s == "SUCCESS" then "green"
-             elif ($s | ci_failed) then "failed"
+             elif ($s | ci_failed) or (.__typename == "CheckRun" and .status != "COMPLETED" and ($s | check_failure_conclusion)) then "failed"
              else "pending" end end] as $states
     | if any($states[]; . == "failed") then "failed"
       elif all($states[]; . == "green") then "green"
@@ -2133,7 +2166,7 @@ def retry_parked_review($n; $at; $head; $v; $d; $rs):
     end;
 def failing_checks($c): [$W.checks[] as $n
   | ([$c.statusCheckRollup.contexts.nodes[]? | select((.name // .context) == $n)] | latest_check) as $l
-  | select($l != null and ($l.__typename != "CheckRun" or $l.status == "COMPLETED") and (($l.conclusion // $l.state) | ci_failed))
+  | select($l != null and ($l | check_completed) and ((($l.conclusion // $l.state) | ci_failed) or ($l.__typename == "CheckRun" and $l.status != "COMPLETED" and ($l.conclusion | check_failure_conclusion))))
   | {name: $n, completed: ($l.completedAt // $l.createdAt)}];
 def base_state($n): $W.base.checks[$n].state // "unknown";
 def base_fix_clause:

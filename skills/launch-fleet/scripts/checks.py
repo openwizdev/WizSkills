@@ -4,9 +4,19 @@ import sys
 
 sys.dont_write_bytecode = True
 
-ISO_TIME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})')
+ISO_TIME = re.compile(
+    r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+    r'(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])'
+)
 GH_CLI_ZERO_TIME = '0001-01-01T00:00:00Z'
+ZERO_INSTANT = datetime(1, 1, 1, tzinfo=timezone.utc)
 ACTION_JOB = re.compile(r'^https://github\.com/[^/]+/[^/]+/actions/runs/[1-9][0-9]*/job/([1-9][0-9]*)$')
+NOT_COMPLETED_STATUS = frozenset((
+    'IN_PROGRESS', 'QUEUED', 'WAITING', 'PENDING', 'REQUESTED',
+))
+FAILURE_CONCLUSIONS = frozenset((
+    'FAILURE', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE',
+))
 
 
 def check_kind(item):
@@ -23,14 +33,25 @@ def check_kind(item):
     return None
 
 
-def iso_stamp(value):
-    if not isinstance(value, str) or value == GH_CLI_ZERO_TIME or not ISO_TIME.fullmatch(value):
+def _parse_iso_utc(value):
+    if not isinstance(value, str) or not ISO_TIME.fullmatch(value):
         return None
     try:
         parsed = datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
-        return parsed.astimezone(timezone.utc).timestamp()
-    except ValueError:
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
+
+
+def is_zero_time(value):
+    return _parse_iso_utc(value) == ZERO_INSTANT
+
+
+def iso_stamp(value):
+    utc = _parse_iso_utc(value)
+    if utc is None or utc == ZERO_INSTANT:
+        return None
+    return utc.timestamp()
 
 
 def action_job_id(item):
@@ -39,6 +60,27 @@ def action_job_id(item):
         return None
     found = ACTION_JOB.fullmatch(url)
     return int(found.group(1)) if found else None
+
+
+def check_completed(item):
+    if not isinstance(item, dict) or check_kind(item) != 'CheckRun':
+        return False
+    status = item.get('status')
+    if status == 'COMPLETED':
+        return True
+    if status not in NOT_COMPLETED_STATUS:
+        return False
+    if iso_stamp(item.get('completedAt')) is None:
+        return False
+    conclusion = item.get('conclusion')
+    if conclusion in FAILURE_CONCLUSIONS:
+        return True
+    if conclusion == 'SUCCESS':
+        suite = item.get('checkSuite')
+        return (isinstance(suite, dict)
+                and suite.get('status') == 'COMPLETED'
+                and suite.get('conclusion') == 'SUCCESS')
+    return False
 
 
 def group_checks(items):
@@ -74,7 +116,7 @@ def latest_check(group):
                 return None
         top = max(keys)
         winners = [c for c, k in zip(group, keys) if k == top]
-        outcomes = {(c.get('status', 'COMPLETED'), c.get('conclusion')) for c in winners}
+        outcomes = {(check_completed(c), c.get('conclusion') if check_completed(c) else None) for c in winners}
         return winners[0] if len(outcomes) == 1 else None
     times = [iso_stamp(c.get('createdAt') if isinstance(c.get('createdAt'), str) else c.get('startedAt'))
              for c in group]

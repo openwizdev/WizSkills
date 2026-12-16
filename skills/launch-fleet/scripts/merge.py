@@ -91,6 +91,7 @@ ISO_TIME = checks.ISO_TIME
 GH_CLI_ZERO_TIME = checks.GH_CLI_ZERO_TIME
 ACTION_JOB = checks.ACTION_JOB
 check_kind = checks.check_kind
+check_completed = checks.check_completed
 iso_stamp = checks.iso_stamp
 action_job_id = checks.action_job_id
 group_checks = checks.group_checks
@@ -106,14 +107,14 @@ QUERY = '''query($owner: String!, $name: String!, $number: Int!) {
     enqueued: timelineItems(itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT], last: 1) {
       nodes { ... on AddedToMergeQueueEvent { id createdAt enqueuer { login } actor { __typename login } } } }
     commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage endCursor }
-      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt }
+      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { status conclusion } }
         ... on StatusContext { context state createdAt } } } } } } } } } }'''
 CHECKS_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     headRefOid repository { nameWithOwner }
     commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $cursor) {
       pageInfo { hasNextPage endCursor }
-      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt }
+      nodes { __typename ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { status conclusion } }
         ... on StatusContext { context state createdAt } } } } } } } } } }'''
 MAX_CHECK_PAGES = 20
 ENQUEUE = '''mutation($id: ID!, $head: GitObjectID!) {
@@ -206,8 +207,9 @@ TELEMETRY_HELP = (
 
 
 def check_running(n):
-    return ((n.get('__typename') == 'CheckRun' and n.get('status') != 'COMPLETED')
-            or (n.get('__typename') == 'StatusContext' and n.get('state') in ('PENDING', 'EXPECTED')))
+    if check_kind(n) == 'CheckRun':
+        return not check_completed(n)
+    return n.get('__typename') == 'StatusContext' and n.get('state') in ('PENDING', 'EXPECTED')
 
 
 def snapshot(repo, number):
@@ -330,8 +332,12 @@ def admission(main, p, head, checks):
     missing = []
     for c in checks:
         latest = latest_check(groups.get(c, []))
-        done = (latest.get('conclusion') if 'conclusion' in latest else latest.get('state')) if latest else None
-        if latest is None or latest.get('status', 'COMPLETED') != 'COMPLETED' or done != 'SUCCESS':
+        if latest is None:
+            missing.append(c)
+        elif check_kind(latest) == 'CheckRun':
+            if not check_completed(latest) or latest.get('conclusion') != 'SUCCESS':
+                missing.append(c)
+        elif latest.get('state') != 'SUCCESS':
             missing.append(c)
     if missing:
         return 'wait: not every required check is green on it: ' + ', '.join(missing)

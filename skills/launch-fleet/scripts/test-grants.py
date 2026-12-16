@@ -911,6 +911,25 @@ class ProtectedGrantProof(unittest.TestCase):
             ('example-section-part-of', 'Part of #8888\n\n## Example\nPart of #9001'),
             ('unverified-closes-prose', 'Part of #8888\n\nCloses #9001'),
             ('contradicted-standalone-part-of', 'Part of #9001\n\n## Summary\nThis is not part of #9001.'),
+            ('hidden-html-comment-multiline', 'Part of #8888\n\n<!--\nExample:\nPart of #9001\n-->'),
+            ('hidden-html-comment-single-line', 'Part of #8888\n\n<!-- Part of #9001 -->'),
+            ('ambiguous-html-comment-inline-prefix', 'Part of #8888\n\n<!-- example --> Part of #9001'),
+            ('ambiguous-html-comment-inline-suffix', 'Part of #8888\n\nPart of #9001 <!-- example -->'),
+            ('ambiguous-html-comment-unclosed', 'Part of #8888\n\n<!-- unclosed template\nPart of #9001'),
+            ('ambiguous-html-comment-unclosed-after-decl', 'Part of #9001\n\n<!-- unclosed comment'),
+            ('ambiguous-html-comment-nested', 'Part of #8888\n\n<!-- outer <!-- inner -->\nPart of #9001\n-->'),
+            ('ambiguous-html-comment-stray-close', 'Part of #8888\n\n-->\nPart of #9001'),
+            ('ambiguous-html-comment-abrupt', 'Part of #8888\n\n<!-->\nPart of #9001'),
+            ('hidden-html-details-block', 'Part of #8888\n\n<details><summary>Template</summary>\n\nPart of #9001\n\n</details>'),
+            ('hidden-html-div-block', 'Part of #8888\n\n<div hidden>\n\nPart of #9001\n\n</div>'),
+            ('nested-four-backtick-fence', 'Part of #8888\n\n````\n```\nPart of #9001\n````'),
+            ('mismatched-tilde-in-backtick-fence', 'Part of #8888\n\n```\n~~~\nPart of #9001\n```'),
+            ('unclosed-fence-after-decl', 'Part of #9001\n\n```\nunclosed'),
+            ('h3-section-part-of', 'Part of #8888\n\n### Example\nPart of #9001'),
+            ('setext-section-part-of', 'Part of #8888\n\nExample\n-------\nPart of #9001'),
+            ('setext-underline-on-part-of', 'Part of #9001\n-------'),
+            ('lazy-blockquote-part-of', 'Part of #8888\n\n> Example quote\nPart of #9001'),
+            ('prose-continuation-part-of', 'Part of #8888\n\nTemplate example:\nPart of #9001'),
         ):
             state['pr_body'] = bad_pr_body
             with self.subTest(case=label, catches=f'{label} falsely links PR to target ticket'):
@@ -922,6 +941,10 @@ class ProtectedGrantProof(unittest.TestCase):
         for label, good_pr_body in (
             ('standalone-part-of-short', 'Part of #9001\n\n## Summary\nCompanion PR.'),
             ('standalone-part-of-qualified', 'Part of synthetic/ops#9001\n\n## Summary\nCompanion PR.'),
+            ('standalone-part-of-after-closed-template-comment',
+             '<!-- Fill in ticket link below -->\nPart of #9001\n\n## Summary\nCompanion PR.'),
+            ('standalone-part-of-with-html-after-summary',
+             'Part of #9001\n\n## Summary\n<details><summary>Logs</summary>ok</details>'),
         ):
             state['pr_body'] = good_pr_body
             with self.subTest(case=label, catches=f'{label} valid standalone Part of declaration wrongly refused'):

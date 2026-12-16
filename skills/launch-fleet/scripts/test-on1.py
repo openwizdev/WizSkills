@@ -729,6 +729,15 @@ class On1Proof(unittest.TestCase):
 
         passed_pr = on1.check_on1_live(*make_live(pr_url), never, graphql=fake_graphql)
         self.assertTrue(passed_pr['evidence_current'], passed_pr['detail'])
+        saved_pos = copy.deepcopy(state)
+        try:
+            state['pr_closing'] = []
+            state['pr_body'] = '<!-- Fill in ticket link below -->\nPart of #9001\n\n## Summary\nCompanion PR.'
+            passed_comment_pr = on1.check_on1_live(*make_live(pr_url), never, graphql=fake_graphql)
+            self.assertTrue(passed_comment_pr['evidence_current'], passed_comment_pr['detail'])
+        finally:
+            state.clear()
+            state.update(saved_pos)
 
         for label, url, mut in (
             ('missing-comment-ref', None, None),
@@ -754,6 +763,30 @@ class On1Proof(unittest.TestCase):
             ('unlinked-pr-contradicted-part-of', pr_url, lambda: (
                 state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
                 state.__setitem__('pr_body', 'Part of #9001\n\n## Summary\nThis is not part of #9001.'),
+            )),
+            ('unlinked-pr-hidden-example', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888\n\n<!--\nExample:\nPart of #9001\n-->'),
+            )),
+            ('unlinked-pr-unclosed-html-comment', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888\n\n<!-- unclosed\nPart of #9001'),
+            )),
+            ('unlinked-pr-ambiguous-inline-comment', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888\n\nPart of #9001 <!-- example -->'),
+            )),
+            ('unlinked-pr-hidden-details', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888\n\n<details><summary>Template</summary>\n\nPart of #9001\n\n</details>'),
+            )),
+            ('unlinked-pr-nested-fence', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888\n\n````\n```\nPart of #9001\n````'),
+            )),
+            ('unlinked-pr-h3-and-lazy-quote', pr_url, lambda: (
+                state.__setitem__('pr_closing', [{'number': 8888, 'repository': {'nameWithOwner': 'synthetic/ops'}}]),
+                state.__setitem__('pr_body', 'Part of #8888\n\n> Quote\nPart of #9001'),
             )),
             ('none-indented-policy', issue_url, lambda: state.__setitem__(
                 'fleet_md', test_grants.PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`', 'none\n\n  - `tools/egress-audit/allowed.json`'))),

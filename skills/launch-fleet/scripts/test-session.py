@@ -215,6 +215,8 @@ with world() as w:
         if t['state'] != 'OPEN':
             continue
         starts = records(w, n, ('launch-fleet: start', 'launch-fleet: started'))
+        if w.get('requeue_withdrawn'):
+            starts = [s for s in starts if s != 'launch-fleet: start withdrawn']
         if int(n) in w['questions']:
             print('needs-info #%s: a question for the orchestrator' % n)
         elif not starts:
@@ -2075,6 +2077,225 @@ class Session(unittest.TestCase):
             {'__typename': 'StatusContext', 'context': 'check', 'state': 'FAILURE',
              'createdAt': '2026-11-29T01:18:00Z'},
         ]).green('12', ['check']))
+
+    def use_hosts(self, line):
+        writer = self.home / 'writer'
+        (writer / 'docs/agents/host.md').write_text('# Host\n\nHost: %s\n' % line)
+        for args in (['-C', str(writer), 'add', '-A'],
+                     ['-C', str(writer), 'commit', '-q', '-m', 'hosts ' + line],
+                     ['-C', str(writer), 'push', '-q', str(self.home / 'origin.git'), 'trunk']):
+            subprocess.run(['git', *args], check=True, capture_output=True, env=self.env)
+
+    def install_switchable_driver(self, host, full_flag, effort=False, own_sandbox=False):
+        target = HERE / ('fixtures/roster/effort/driver.py' if effort else 'fixtures/driver.py')
+        wrapper = self.home / ('switch-%s.py' % host)
+        full_next = 'this host is full: start on the next host, or wait for a free place'
+        caps = ['start', 'wake', 'stop'] + (['many-at-once', 'own-sandbox'] if own_sandbox else []) + (
+            ['effort'] if effort else [])
+        wrapper.write_text(
+            'import json, os, runpy, sys\n'
+            'if len(sys.argv) > 1 and sys.argv[1] == "version":\n'
+            '    print(json.dumps({"driver": %r, "records": ["openwiz:records v1"], "can": %r}))\n'
+            '    sys.exit(0)\n'
+            'if len(sys.argv) > 1 and sys.argv[1] == "start" and os.path.exists(%r):\n'
+            '    os.environ["FAKE_DRIVER_MODE"] = "refuse"\n'
+            '    os.environ["FAKE_DRIVER_NEXT"] = %r\n'
+            'else:\n'
+            '    os.environ.pop("FAKE_DRIVER_MODE", None)\n'
+            '    os.environ.pop("FAKE_DRIVER_NEXT", None)\n'
+            'runpy.run_path(%r, run_name="__main__")\n'
+            % (host, caps, str(full_flag), full_next, str(target))
+        )
+        prefix = 'FAKE_DRIVER_HOST=%s' % host + (' FAKE_EFFORT_MODE=takes' if effort else '')
+        path = self.home / 'adapters' / host / 'driver'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\n%s exec "%s" -I "%s" "$@"\n' % (prefix, sys.executable, wrapper))
+        path.chmod(0o755)
+
+    def test_capacity_wait_withdraws_start_and_review_claims_and_retries_next_wake(self):
+        cases = (
+            ('host-start', False, 'start'),
+            ('roster-start', True, 'start'),
+            ('host-review', False, 'review'),
+            ('roster-review', True, 'review'),
+        )
+        for name, use_roster, kind in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                self.change(lambda w: w.update(requeue_withdrawn=True))
+                local_full = self.home / 'local-full'
+                boat_full = self.home / 'boat-full'
+                local_full.touch()
+                boat_full.touch()
+                self.install_switchable_driver('local', local_full, effort=use_roster)
+                self.install_switchable_driver('boat', boat_full, effort=use_roster, own_sandbox=True)
+                if use_roster:
+                    entries = (
+                        '\n## Roster\n\n| Name | Kind | Driver | Roles | Writes as |\n| --- | --- | --- | --- | --- |\n'
+                        "| Own computer | host | local | builder, reviewer | syn-owner's App |\n"
+                        "| Cloud sandbox | host | boat | builder, reviewer | syn-owner's App |\n"
+                    )
+                    self.roster(entries=entries)
+                    self.install_switchable_driver('local', local_full, effort=True)
+                    self.install_switchable_driver('boat', boat_full, effort=True, own_sandbox=True)
+                else:
+                    self.use_hosts('local, boat')
+                if kind == 'start':
+                    self.tickets(5)
+                    extra = ('--model', 'synthetic-table-builder') if use_roster else ()
+                    process = self.session('--idle', '10', *extra)
+                    self.until(lambda: self.records(5) == ['launch-fleet: start withdrawn'], 'withdrawn start', process)
+                    self.assertIsNone(process.poll())
+                    boat_full.unlink()
+                    self.until(lambda: self.records(5)[-1:] == ['launch-fleet: started'], 'retried start', process)
+                    self.assertFalse(any(r.startswith('launch-fleet: start refused') for r in self.records(5)))
+                    process.send_signal(signal.SIGINT)
+                    self.ended(process, 130)
+                else:
+                    self.built()
+                    process = self.session('--idle', '10')
+                    self.until(lambda: self.records(12) == ['launch-fleet: review withdrawn ' + HEAD],
+                               'withdrawn review', process)
+                    self.assertIsNone(process.poll())
+                    boat_full.unlink()
+                    self.until(lambda: self.records(12)[-1:] and self.records(12)[-1].startswith(
+                        'launch-fleet: review started ' + HEAD), 'retried review', process)
+                    self.assertFalse(any(r.startswith('launch-fleet: review refused') for r in self.records(12)))
+                    process.send_signal(signal.SIGINT)
+                    self.ended(process, 130)
+
+    def test_ordered_host_list_preserves_other_family_review_and_local_gemini_overflow(self):
+        with self.subTest(case='boat-then-local-other-family'):
+            self.use_hosts('boat, local')
+            self.install_boat_driver()
+            (self.home / 'bin/codex').unlink()
+            self.built(harness='Claude Code')
+            process = self.session()
+            self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+                'launch-fleet: review started ' + HEAD), 'ordered boat review', process)
+            self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                              'harness': 'codex', 'model': 'synthetic-table-reviewer'}])
+            self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+            process.send_signal(signal.SIGINT)
+            self.ended(process, 130)
+
+        with self.subTest(case='boat-then-local-refused-fallback'):
+            self.setUp()
+            self.use_hosts('boat, local')
+            self.install_boat_driver()
+            (self.home / 'bin/codex').unlink()
+            fallback_models = (MODELS % ('Codex', 'codex')).rstrip('\n') + (
+                '\n| Reviewer fall-back 1 | Antigravity | Neon | High | '
+                '`--provider antigravity --model gemini-4-neon --reasoning-level high` |\n\n'
+            )
+            self.change(lambda w: w.update(fleet_md=w['fleet_md'].replace(MODELS % ('Codex', 'codex'), fallback_models)))
+            self.built(harness='Claude Code')
+            self.comment(12, 'launch-fleet: review refused %s: codex usage limit' % HEAD)
+            process = self.session()
+            self.until(lambda: any(r.startswith('launch-fleet: review started ' + HEAD) for r in self.records(12)),
+                       'ordered boat fallback review', process)
+            self.assertEqual(self.starts(), [{'repository': REPO, 'ticket': 12, 'skill': 'review-ticket',
+                                              'harness': 'antigravity', 'model': 'gemini-4-neon'}])
+            started = [r for r in self.records(12) if r.startswith('launch-fleet: review started ' + HEAD)][0]
+            self.assertEqual(started.split('\n')[1], 'Driver review: other-family')
+            process.send_signal(signal.SIGINT)
+            self.ended(process, 130)
+
+        with self.subTest(case='local-then-boat-gemini-overflow'):
+            self.setUp()
+            self.use_hosts('local, boat')
+            (self.home / 'bin/codex').unlink()
+            local_full = self.home / 'local-full'
+            local_full.touch()
+            self.install_switchable_driver('local', local_full)
+            self.install_switchable_driver('boat', self.home / 'never-full', own_sandbox=True)
+            self.program(self.home / 'bin/agy', 'import sys\nsys.exit(0)\n')
+            gemini_models = (MODELS % ('Antigravity', 'antigravity')).replace(
+                'synthetic-table-reviewer', 'gemini-4-neon')
+            self.change(lambda w: w.update(fleet_md=w['fleet_md'].replace(MODELS % ('Codex', 'codex'), gemini_models)))
+            self.built(harness='Claude Code')
+            process = self.session()
+            self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+                'launch-fleet: review started ' + HEAD), 'local-to-boat gemini overflow', process)
+            calls = [json.loads(line) for line in self.log.read_text().splitlines() if json.loads(line)['command'] == 'start']
+            self.assertEqual([(c['host'], c['input']['harness']) for c in calls], [('local', 'agy'), ('boat', 'antigravity')])
+            self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+            process.send_signal(signal.SIGINT)
+            self.ended(process, 130)
+
+    def test_roster_overflow_builder_and_reviewer_notes_validate_for_review_and_merge(self):
+        with self.subTest(case='builder-overflow-shipped-full-fixture'):
+            full_fleet = (HERE / 'fixtures/roster/full/fleet.md').read_text() + FLEET_MD[FLEET_MD.index('## CI checks'):]
+            self.change(lambda w: w.update(fleet_md=full_fleet))
+            writer = self.home / 'writer'
+            (writer / 'docs/agents/fleet.md').write_text(full_fleet)
+            for args in (['add', '-A'], ['commit', '-q', '-m', 'full roster'],
+                         ['push', '-q', str(self.home / 'origin.git'), 'trunk']):
+                subprocess.run(['git', '-C', str(writer), *args], check=True, capture_output=True, env=self.env)
+            local_full = self.home / 'local-full'
+            local_full.touch()
+            self.install_switchable_driver('local', local_full, effort=True)
+            self.install_switchable_driver('boat', self.home / 'never-full', effort=True, own_sandbox=True)
+            self.install_switchable_driver('cloudroom', self.home / 'never-full', effort=True, own_sandbox=True)
+            self.tickets(5)
+            self.change(lambda w: w['branches'].update({'5': 'room/5-synthetic'}))
+            process = self.session('--model', 'claude-opus-5-5', '--idle', '10')
+            self.until(lambda: self.records(5) == ['launch-fleet: start checked, branch room/5-synthetic'],
+                       'overflowed builder start', process)
+            self.green(12, 5)
+            self.note(5, 'builder', pr=12, harness='Cloud sandbox via syn-owner', model='Opus 5.5 medium effort')
+            self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+                'launch-fleet: review started ' + HEAD), 'review after builder overflow', process)
+            self.assertEqual(self.records(12)[0].split('\n')[1], 'Driver review: other-family')
+            process.send_signal(signal.SIGINT)
+            self.ended(process, 130)
+
+        with self.subTest(case='builder-overflow-rejects-unselected-entry-label'):
+            self.setUp()
+            full_fleet = (HERE / 'fixtures/roster/full/fleet.md').read_text() + FLEET_MD[FLEET_MD.index('## CI checks'):]
+            self.change(lambda w: w.update(fleet_md=full_fleet))
+            writer = self.home / 'writer'
+            (writer / 'docs/agents/fleet.md').write_text(full_fleet)
+            for args in (['add', '-A'], ['commit', '-q', '-m', 'full roster negative'],
+                         ['push', '-q', str(self.home / 'origin.git'), 'trunk']):
+                subprocess.run(['git', '-C', str(writer), *args], check=True, capture_output=True, env=self.env)
+            local_full = self.home / 'local-full'
+            local_full.touch()
+            self.install_switchable_driver('local', local_full, effort=True)
+            self.install_switchable_driver('boat', self.home / 'never-full', effort=True, own_sandbox=True)
+            self.install_switchable_driver('cloudroom', self.home / 'never-full', effort=True, own_sandbox=True)
+            self.tickets(5)
+            self.change(lambda w: w['branches'].update({'5': 'room/5-synthetic'}))
+            process = self.session('--model', 'claude-opus-5-5', '--idle', '10')
+            self.until(lambda: self.records(5) == ['launch-fleet: start checked, branch room/5-synthetic'],
+                       'overflowed builder start for negative check', process)
+            self.green(12, 5)
+            self.note(5, 'builder', pr=12, harness='Own computer via syn-owner', model='Opus 5.5 medium effort')
+            out = self.ended(process, 3)
+            self.assertIn("builder family is unknown or conflicting (Own computer via syn-owner)", out)
+            self.assertEqual(self.records(12), [])
+
+        with self.subTest(case='reviewer-overflow-validates-winning-note-and-merges'):
+            self.setUp()
+            entries = (
+                '\n## Roster\n\n| Name | Kind | Driver | Roles | Writes as |\n| --- | --- | --- | --- | --- |\n'
+                "| Claude Code | harness | local | orchestrator, builder | syn-owner's App |\n"
+                "| Own reviewer | host | local | reviewer | syn-owner's App |\n"
+                "| Cloud reviewer | host | boat | reviewer | syn-owner's App |\n"
+            )
+            self.roster(entries=entries)
+            local_full = self.home / 'local-full'
+            local_full.touch()
+            self.install_switchable_driver('local', local_full, effort=True)
+            self.install_switchable_driver('boat', self.home / 'never-full', effort=True, own_sandbox=True)
+            self.built()
+            process = self.session('--idle', '10', **self.guard())
+            self.until(lambda: self.records(12)[:1] and self.records(12)[0].startswith(
+                'launch-fleet: review started ' + HEAD), 'overflowed reviewer start', process)
+            self.comment(12, 'VERDICT: APPROVE at ' + HEAD)
+            self.note(5, 'reviewer', pr=12, harness='Cloud reviewer via syn-owner', model='Table high effort')
+            self.ended(process, 0)
+            self.assertEqual([m[0] for m in self.merges()], ['admit', 'merge'])
 
 
 class QueuedReruns(unittest.TestCase):

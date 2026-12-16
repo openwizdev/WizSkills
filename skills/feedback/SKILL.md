@@ -2,7 +2,7 @@
 name: feedback
 description: Help the user report OpenWiz bugs, send public feedback or share an OpenWiz link. Use when they ask, paste the app feedback handoff or you notice an OpenWiz problem.
 metadata:
-  version: 0.6.0
+  version: 0.6.1
 ---
 
 # Feedback

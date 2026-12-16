@@ -29,7 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 FLEET=${FLEET_SH:-$HERE/fleet.sh}
 FIX=$HERE/fixtures
 NOW=1793534400 # 2026-11-01T12:00:00Z, the fixtures' "now"
-CASES=1274
+CASES=1285
 fails=0
 cases=0
 ERR=''         # the exact stderr the next case expects, when not the points line
@@ -83,8 +83,452 @@ else
 fi
 mkdir "$tmp/bin" "$tmp/nojq" || { echo "FAIL setup"; exit 1; }
 PYTHON=$(command -v python3) || { echo "FAIL setup: python3 is missing"; exit 1; }
-printf '#!/bin/sh\nexec "%s" -I -S "%s" "$@"\n' "$PYTHON" "$FIX/gh.py" > "$tmp/bin/gh" && chmod +x "$tmp/bin/gh" \
-  && cp "$tmp/bin/gh" "$tmp/nojq/gh" || { echo "FAIL setup: the fake gh"; exit 1; }
+cat > "$tmp/own-tests.py" <<'OWNTESTS' || { echo "FAIL setup: the ownership proofs"; exit 1; }
+#!/usr/bin/env python3
+"""ownership.py on synthetic private records (#5823), written out by test.sh:
+    own-tests.py OWNERSHIP_PY                    the unit proofs (test.sh's ownership case)
+    own-tests.py OWNERSHIP_PY --scenarios DIR    one answer file per scenario
+    own-tests.py OWNERSHIP_PY --fake-gh FILE ARGS  one `gh api` read answered from FILE
+Every value is synthetic: synthetic-owner, private-records, synthetic paths.
+"""
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+OWNERSHIP_PY = Path(sys.argv[1]).resolve()
+spec = importlib.util.spec_from_file_location('ownership', OWNERSHIP_PY)
+ownership = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ownership)
+
+NOW = 1793534400  # 2026-11-01T12:00:00Z, test.sh's "now"
+TICKET_REPO = 'synthetic-owner/synthetic-repo'
+PRIVATE = 'synthetic-owner/private-records'
+ISSUE, RECORD, CLAIM = 9, 1290, 1301
+POINTER = ('private ownership: [private record](https://github.com/%s/issues/%d#issuecomment-%d)'
+           % (PRIVATE, ISSUE, RECORD))
+SECRET_PATH = 'src/synthetic-hidden/'
+AUTHOR = 'synthetic-factory[bot]'
+
+
+def record_body(scope='- `src/other/`', revision='unedited', expires='2026-11-08T12:00:00Z', ticket=13):
+    return ('Private ownership: %s#%d\nRevision: %s\nExpires: %s\n%s\n'
+            % (TICKET_REPO, ticket, revision, expires, scope))
+
+
+def comment(cid, body, user=AUTHOR, created='2026-11-01T11:40:00Z', updated=None):
+    return {'id': cid, 'body': body, 'user': {'login': user},
+            'issue_url': 'https://api.github.com/repos/%s/issues/%d' % (PRIVATE, ISSUE),
+            'created_at': created, 'updated_at': updated or created}
+
+
+def answers(body=None, **change):
+    """The private repository's answers, keyed by the REST path ownership.py reads."""
+    rec = comment(RECORD, body if body is not None else record_body())
+    a = {'repos/%s' % PRIVATE: {'full_name': PRIVATE, 'private': True},
+         'repos/%s/issues/comments/%d' % (PRIVATE, RECORD): rec,
+         'repos/%s/issues/%d' % (PRIVATE, ISSUE): {'comments': 1},
+         'repos/%s/issues/%d/comments?per_page=100&page=1' % (PRIVATE, ISSUE): [rec]}
+    a.update(change)
+    return a
+
+
+def revoked():
+    a = answers()
+    rev = comment(1295, 'Private ownership revoked: %d\n' % RECORD, created='2026-11-01T11:45:00Z')
+    a['repos/%s/issues/%d' % (PRIVATE, ISSUE)] = {'comments': 2}
+    a['repos/%s/issues/%d/comments?per_page=100&page=1' % (PRIVATE, ISSUE)] = [a['repos/%s/issues/comments/%d' % (PRIVATE, RECORD)], rev]
+    return a
+
+
+SCENARIOS = {
+    'disjoint': answers(),
+    'collide': answers(record_body('- `src/page/a.md`')),
+    'revoked': revoked(),
+}
+
+
+def fake_gh(path_file, args):
+    """One `gh api -H <accept> -- <path>` read from the answer file; HTTP 404 when absent."""
+    if len(args) != 5 or args[:4] != ['api', '-H', 'Accept: application/vnd.github+json', '--']:
+        sys.stderr.write('fake private gh: unexpected call\n')
+        return 1
+    with open(path_file) as f:
+        table = json.load(f)
+    with open(Path(path_file).with_name('calls'), 'a') as log:
+        log.write(args[4] + '\n')
+    got = table.get(args[4])
+    if isinstance(got, dict) and 'sleep' in got:
+        time.sleep(got['sleep'])
+    if got is None:
+        sys.stderr.write('gh: Not Found (HTTP 404)\n')
+        return 1
+    if isinstance(got, dict) and got.get('fail'):
+        sys.stderr.write('gh: synthetic HTTP 502\n')
+        return 1
+    sys.stdout.write(json.dumps(got) + '\n')
+    return 0
+
+
+def say(cid, body, created='2026-11-01T11:00:00Z'):
+    return {'databaseId': cid, 'createdAt': created, 'updatedAt': created, 'body': body}
+
+
+def ticket(number=13, body=None, edited=None, prs=None, repo=None, comments=None):
+    t = {'number': number, 'body': body if body is not None else '## Owned paths\n\n- %s\n\n**Relies on:** nothing\n' % POINTER,
+         'lastEditedAt': edited,
+         'comments': comments if comments is not None else {'pageInfo': {'hasPreviousPage': False}, 'nodes': []},
+         'closedByPullRequestsReferences': prs if prs is not None else {'pageInfo': {'hasNextPage': False}, 'nodes': []}}
+    if repo:
+        t['repository'] = {'nameWithOwner': repo}
+    return t
+
+
+def world(*ts, claim=None):
+    return {'now': NOW, 'repo': TICKET_REPO, 'authors': [AUTHOR, 'synthetic-owner'], 'specs': [],
+            'singles': list(ts), 'active': [], 'claim': claim}
+
+
+class Fake:
+    """A PATH with a `gh` that answers from one table, as the real subprocess call sees it."""
+
+    def __init__(self, table):
+        self.dir = tempfile.TemporaryDirectory()
+        d = Path(self.dir.name)
+        (d / 'answers.json').write_text(json.dumps(table))
+        gh = d / 'gh'
+        gh.write_text('#!/bin/sh\nexec "%s" -I "%s" "%s" --fake-gh "%s" "$@"\n' % (sys.executable, __file__, OWNERSHIP_PY, d / 'answers.json'))
+        gh.chmod(0o755)
+        self.log = d / 'calls'
+
+    def __enter__(self):
+        self.old = os.environ.get('PATH', '')
+        os.environ['PATH'] = self.dir.name + os.pathsep + self.old
+        return self
+
+    def __exit__(self, *exc):
+        os.environ['PATH'] = self.old
+        self.dir.cleanup()
+
+
+def resolve(table, w, **kw):
+    with Fake(table):
+        return ownership.resolve(w, **kw)
+
+
+KEY = '%s#13' % TICKET_REPO
+
+
+class Ownership(unittest.TestCase):
+    def why(self, table, w=None):
+        return resolve(table, w or world(ticket())).get(KEY)
+
+    def test_complete_current_record_resolves(self):
+        # catches: a verified record still read as an unreadable bullet.
+        self.assertEqual(self.why(answers()), {'entries': [{'repo': TICKET_REPO, 'path': 'src/other/', 'shared': False}],
+                                               'record': RECORD})
+
+    def test_scope_shapes(self):
+        # catches: shared flags, other repositories and bare changes/ read unlike fleet.sh's public bullets.
+        body = record_body('- `src/page/` (shared)\n- `docs/x.md` in `synthetic-owner/Other-Repo`\n- `changes/`')
+        self.assertEqual(self.why(answers(body))['entries'],
+                         [{'repo': TICKET_REPO, 'path': 'src/page/', 'shared': True},
+                          {'repo': 'synthetic-owner/other-repo', 'path': 'docs/x.md', 'shared': False},
+                          {'repo': TICKET_REPO, 'path': 'changes/13.md', 'shared': False}])
+
+    def test_refusals(self):
+        # catches: any one piece of evidence missing, stale, untrusted or incomplete still admitted.
+        rec = 'repos/%s/issues/comments/%d' % (PRIVATE, RECORD)
+        listing = 'repos/%s/issues/%d/comments?per_page=100&page=1' % (PRIVATE, ISSUE)
+        cases = {
+            'missing': ({k: v for k, v in answers().items() if k != rec}, 'missing'),
+            'public repository': (answers(**{'repos/%s' % PRIVATE: {'full_name': PRIVATE, 'private': False}}), 'untrusted'),
+            'renamed repository': (answers(**{'repos/%s' % PRIVATE: {'full_name': 'synthetic-owner/moved', 'private': True}}), 'untrusted'),
+            'other author': (answers(**{rec: comment(RECORD, record_body(), user='synthetic-stranger')}), 'untrusted'),
+            'other issue': (answers(**{rec: dict(comment(RECORD, record_body()), issue_url='https://api.github.com/repos/%s/issues/8' % PRIVATE)}), 'untrusted'),
+            'edited': (answers(**{rec: comment(RECORD, record_body(), updated='2026-11-01T11:41:00Z')}), 'edited'),
+            'expired': (answers(record_body(expires='2026-11-01T12:00:00Z')), 'expired'),
+            'stale revision': (answers(record_body(revision='2026-11-01T10:00:00Z')), 'stale'),
+            'other ticket': (answers(record_body(ticket=14)), 'stale'),
+            'malformed header': (answers('Private ownership: nonsense\n'), 'malformed'),
+            'malformed date': (answers(record_body(expires='2026-13-45T99:00:00Z')), 'malformed'),
+            'empty scope': (answers(record_body(scope='')), 'malformed'),
+            'empty body': (answers(''), 'malformed'),
+            'parent path': (answers(record_body('- `src/../etc/`')), 'malformed'),
+            'absolute path': (answers(record_body('- `/etc/`')), 'malformed'),
+            'extra text': (answers(record_body('- `src/other/`\nand more')), 'malformed'),
+            'revoked': (revoked(), 'revoked'),
+            'listing short': (answers(**{'repos/%s/issues/%d' % (PRIVATE, ISSUE): {'comments': 2}}), 'unread'),
+            'listing failed': (answers(**{listing: {'fail': True}}), 'unread'),
+            'listing lacks record': (answers(**{listing: [comment(1291, 'other')]}), 'unread'),
+            'repository read failed': (answers(**{'repos/%s' % PRIVATE: {'fail': True}}), 'unread'),
+        }
+        for name, (table, want) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.why(table), {'why': want})
+
+    def test_revocation_by_stranger_is_discussion(self):
+        # catches: anyone able to comment on the private issue revoking ownership.
+        a = revoked()
+        page = 'repos/%s/issues/%d/comments?per_page=100&page=1' % (PRIVATE, ISSUE)
+        a[page][1]['user'] = {'login': 'synthetic-stranger'}
+        self.assertIn('entries', self.why(a))
+
+    def test_revision_bound_to_ticket_edit(self):
+        # catches: a record written before the ticket's last edit still trusted.
+        edited = '2026-11-01T11:30:00Z'
+        w = world(ticket(edited=edited))
+        self.assertIn('entries', self.why(answers(record_body(revision=edited)), w))
+        self.assertEqual(self.why(answers(record_body()), w), {'why': 'stale'})
+        late = answers(record_body(revision='2026-11-01T11:50:00Z'))
+        self.assertEqual(self.why(late, world(ticket(edited='2026-11-01T11:50:00Z'))), {'why': 'stale'})
+
+    def test_record_newer_than_claim(self):
+        # catches: evidence posted after a claim changing the scope that claim was made against.
+        self.assertIn('entries', self.why(answers(), world(ticket(), claim={'n': 13, 'id': CLAIM, 'repo': None})))
+        self.assertEqual(self.why(answers(), world(ticket(), claim={'n': 13, 'id': RECORD - 1, 'repo': None})), {'why': 'stale'})
+        # Another ticket's claim binds nothing here.
+        self.assertIn('entries', self.why(answers(), world(ticket(), claim={'n': 14, 'id': RECORD - 1, 'repo': None})))
+
+    def test_linked_pull_requests_read_in_full(self):
+        # catches: a ticket whose linked pull requests were not all read trusted anyway.
+        cut = {'pageInfo': {'hasNextPage': True}, 'nodes': []}
+        headless = {'pageInfo': {'hasNextPage': False}, 'nodes': [{'state': 'OPEN', 'headRefOid': None}]}
+        for name, prs in (('truncated', cut), ('no head', headless), ('unread', {})):
+            with self.subTest(name):
+                self.assertEqual(self.why(answers(), world(ticket(prs=prs))), {'why': 'unread'})
+
+    def test_duplicate_and_conflicting_pointers(self):
+        # catches: two records for one ticket, or one ticket read twice differently, picking either.
+        twice = ticket(body='## Owned paths\n\n- %s\n- %s\n' % (POINTER, POINTER))
+        self.assertEqual(self.why(answers(), world(twice))['record'], RECORD)
+        other = POINTER.replace(str(RECORD), '1291')
+        both = ticket(body='## Owned paths\n\n- %s\n- %s\n' % (POINTER, other))
+        self.assertEqual(self.why(answers(), world(both)), {'why': 'conflicting'})
+        w = world(ticket())
+        w['active'] = [ticket(edited='2026-11-01T11:00:00Z')]
+        self.assertEqual(self.why(answers(), w), {'why': 'conflicting'})
+        # The same ticket read twice with the same pull requests is one ticket, whatever extra fields each query read.
+        pr5 = {'number': 5, 'state': 'CLOSED'}
+        w = world(ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': [pr5]}))
+        w['active'] = [ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': [dict(pr5, isDraft=False)]})]
+        self.assertIn('entries', self.why(answers(), w))
+        # ... and one copy with a different linked pull request set disagrees.
+        w = world(ticket())
+        w['active'] = [ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': [pr5]})]
+        self.assertEqual(self.why(answers(), w), {'why': 'conflicting'})
+        # ... and one copy with its pull requests cut short is not read in full.
+        w['active'] = [ticket(prs={'pageInfo': {'hasNextPage': True}, 'nodes': []})]
+        self.assertEqual(self.why(answers(), w), {'why': 'unread'})
+
+    def test_revocation_listing_integrity_and_approval_match(self):
+        # catches: conflicting approval revision in listing or skipped unreadable revocation rows still admitted.
+        listing = 'repos/%s/issues/%d/comments?per_page=100&page=1' % (PRIVATE, ISSUE)
+        total = 'repos/%s/issues/%d' % (PRIVATE, ISSUE)
+        base_rec = comment(RECORD, record_body())
+        mismatch = {
+            'listed body changed': dict(base_rec, body=record_body('- `src/different/`')),
+            'listed updated_at changed': dict(base_rec, updated_at='2026-11-01T11:41:00Z'),
+            'listed created_at changed': dict(base_rec, created_at='2026-11-01T11:39:00Z'),
+            'listed user changed': dict(base_rec, user={'login': 'synthetic-owner'}),
+            'listed issue_url changed': dict(base_rec, issue_url='https://api.github.com/repos/%s/issues/8' % PRIVATE),
+        }
+        for name, row in mismatch.items():
+            with self.subTest(name):
+                self.assertEqual(self.why(answers(**{listing: [row]})), {'why': 'conflicting'})
+        for field in ('created_at', 'updated_at', 'issue_url'):
+            with self.subTest('listed missing ' + field):
+                bad = dict(base_rec)
+                bad.pop(field)
+                self.assertEqual(self.why(answers(**{listing: [bad]})), {'why': 'unread'})
+        bad_rows = {
+            'null user': dict(comment(1295, 'other'), user=None),
+            'empty login': dict(comment(1295, 'other'), user={'login': ''}),
+            'null body': dict(comment(1295, 'other'), body=None),
+            'bool id': dict(comment(1295, 'other'), id=True),
+            'string id': dict(comment(1295, 'other'), id='1295'),
+            'non-dict row': None,
+            'foreign issue_url': dict(comment(1295, 'other'), issue_url='https://api.github.com/repos/%s/issues/8' % PRIVATE),
+        }
+        for name, row in bad_rows.items():
+            with self.subTest(name):
+                self.assertEqual(self.why(answers(**{total: {'comments': 2}, listing: [base_rec, row]})), {'why': 'unread'})
+        self.assertEqual(self.why(answers(**{total: {'comments': True}})), {'why': 'unread'})
+
+    def test_active_ticket_bound_to_own_start_claim(self):
+        # catches: a running or claimed competing ticket updating its private scope after its own start claim.
+        other_claim = {'n': 14, 'id': CLAIM, 'repo': None}
+        stale_cases = {
+            'started before record': ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                                      'nodes': [say(RECORD - 10, 'launch-fleet: started', '2026-11-01T11:00:00Z')]}),
+            'started earlier timestamp with larger synthetic id': ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                                                                   'nodes': [say(7005, 'launch-fleet: started', '2026-11-01T11:00:00Z')]}),
+            'start checked before record': ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                                            'nodes': [say(RECORD - 10, 'launch-fleet: start checked, branch builder/13-x', '2026-11-01T11:00:00Z')]}),
+            'starting claim before record': ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                                             'nodes': [say(RECORD - 5, 'launch-fleet: starting', '2026-11-01T11:30:00Z')]}),
+            'open pull request without start claim': ticket(prs={'pageInfo': {'hasNextPage': False},
+                                                                 'nodes': [{'number': 5, 'state': 'OPEN', 'headRefOid': 'a' * 40}]}),
+        }
+        for name, item in stale_cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.why(answers(), world(item, claim=other_claim)), {'why': 'stale'})
+        for name, comments in (
+            ('truncated comments', {'pageInfo': {'hasPreviousPage': True}, 'nodes': []}),
+            ('missing comments', {}),
+            ('bad comment node', {'pageInfo': {'hasPreviousPage': False}, 'nodes': [{'databaseId': True, 'createdAt': '2026-11-01T11:00:00Z', 'body': ''}]}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.why(answers(), world(ticket(comments=comments), claim=other_claim)), {'why': 'unread'})
+        w = world(ticket(), claim=other_claim)
+        w['active'] = [ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                        'nodes': [say(RECORD + 5, 'launch-fleet: started', '2026-11-01T11:50:00Z')]})]
+        self.assertEqual(self.why(answers(), w), {'why': 'conflicting'})
+        valid_running = ticket(
+            prs={'pageInfo': {'hasNextPage': False}, 'nodes': [{'number': 5, 'state': 'OPEN', 'headRefOid': 'a' * 40}]},
+            comments={'pageInfo': {'hasPreviousPage': False}, 'nodes': [say(RECORD + 5, 'launch-fleet: started', '2026-11-01T11:50:00Z')]},
+        )
+        self.assertIn('entries', self.why(answers(), world(valid_running, claim=other_claim)))
+        refused_start = ticket(comments={'pageInfo': {'hasPreviousPage': False},
+                                         'nodes': [say(RECORD - 10, 'launch-fleet: start refused: busy', '2026-11-01T11:00:00Z')]})
+        self.assertIn('entries', self.why(answers(), world(refused_start, claim=other_claim)))
+
+    def test_changeset_normalization_matches_public_and_overlap(self):
+        # catches: bare .changeset/ in private scope staying directory-wide instead of matching fleet.sh normalization.
+        body = record_body('- `.changeset/`\n- `.changeset` in `synthetic-owner/Other-Repo` (shared)')
+        self.assertEqual(self.why(answers(body))['entries'],
+                         [{'repo': TICKET_REPO, 'path': '.changeset/13-*', 'shared': False},
+                          {'repo': TICKET_REPO, 'path': '.changeset/13.*', 'shared': False},
+                          {'repo': 'synthetic-owner/other-repo', 'path': '.changeset/13-*', 'shared': True},
+                          {'repo': 'synthetic-owner/other-repo', 'path': '.changeset/13.*', 'shared': True}])
+        self.assertEqual(self.why(answers(record_body('- `src//`'))), {'why': 'malformed'})
+        fleet_text = OWNERSHIP_PY.with_name('fleet.sh').read_text()
+        lib = fleet_text.split("\nLIB='\n", 1)[1].split("\n'\n", 1)[0].replace("'\"'\"'", "'")
+        resolved = resolve(answers(record_body('- `.changeset/`')), world(ticket()))
+        probe = {
+            'repo': TICKET_REPO,
+            'ownership': resolved,
+            'priv': {'number': 13, 'body': '## Owned paths\n\n- %s\n' % POINTER},
+            'pub': {'number': 13, 'body': '## Owned paths\n\n- `.changeset/`\n'},
+            'other': {'number': 70, 'body': '## Owned paths\n\n- `.changeset/70-note.md`\n'},
+            'own_dash': {'number': 70, 'body': '## Owned paths\n\n- `.changeset/13-note.md`\n'},
+            'own_dot': {'number': 70, 'body': '## Owned paths\n\n- `.changeset/13.md`\n'},
+        }
+        jq_expr = (
+            '. as $W | ' + lib + ' '
+            '{same: (($W.priv | owned_paths) == ($W.pub | owned_paths)), '
+            'other: paths_clash($W.priv | owned_paths; $W.other | owned_paths), '
+            'own_dash: paths_clash($W.priv | owned_paths; $W.own_dash | owned_paths), '
+            'own_dot: paths_clash($W.priv | owned_paths; $W.own_dot | owned_paths)}'
+        )
+        run = subprocess.run(['jq', '-c', jq_expr], input=json.dumps(probe), capture_output=True, text=True, timeout=30)
+        self.assertEqual((run.returncode, json.loads(run.stdout)),
+                         (0, {'same': True, 'other': False, 'own_dash': True, 'own_dot': True}))
+
+    def test_linked_prs_complete_and_reconciled(self):
+        # catches: missing linked PR arrays or cross-view disagreements admitted for private scope.
+        for name, prs in (
+            ('missing nodes', {'pageInfo': {'hasNextPage': False}}),
+            ('null nodes', {'pageInfo': {'hasNextPage': False}, 'nodes': None}),
+            ('missing number', {'pageInfo': {'hasNextPage': False}, 'nodes': [{'state': 'CLOSED'}]}),
+            ('bool number', {'pageInfo': {'hasNextPage': False}, 'nodes': [{'number': True, 'state': 'CLOSED'}]}),
+            ('missing state', {'pageInfo': {'hasNextPage': False}, 'nodes': [{'number': 5}]}),
+            ('bad repository', {'pageInfo': {'hasNextPage': False}, 'nodes': [{'number': 5, 'state': 'CLOSED', 'repository': 'bad'}]}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.why(answers(), world(ticket(prs=prs))), {'why': 'unread'})
+        pr_open = {'id': 'PR_5', 'number': 5, 'state': 'OPEN', 'headRefOid': 'a' * 40,
+                   'repository': {'nameWithOwner': TICKET_REPO}}
+        started = {'pageInfo': {'hasPreviousPage': False}, 'nodes': [say(RECORD + 5, 'launch-fleet: started', '2026-11-01T11:50:00Z')]}
+        disagree = {
+            'extra open pr': ([], [pr_open]),
+            'state mismatch': ([pr_open], [dict(pr_open, state='CLOSED')]),
+            'head mismatch': ([pr_open], [dict(pr_open, headRefOid='b' * 40)]),
+            'number mismatch': ([pr_open], [dict(pr_open, number=6)]),
+            'repo mismatch': ([pr_open], [dict(pr_open, repository={'nameWithOwner': 'synthetic-owner/other-repo'})]),
+            'id mismatch': ([pr_open], [dict(pr_open, id='PR_9')]),
+        }
+        for name, (left, right) in disagree.items():
+            with self.subTest(name):
+                w = world(ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': left}, comments=started))
+                w['active'] = [ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': right}, comments=started)]
+                self.assertEqual(self.why(answers(), w), {'why': 'conflicting'})
+        pr_closed = {'id': 'PR_4', 'number': 4, 'state': 'CLOSED', 'headRefOid': 'c' * 40,
+                     'repository': {'nameWithOwner': TICKET_REPO}}
+        w = world(ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': [pr_closed, pr_open]}, comments=started))
+        w['active'] = [ticket(prs={'pageInfo': {'hasNextPage': False}, 'nodes': [dict(pr_open, isDraft=False), pr_closed]}, comments=started)]
+        self.assertIn('entries', self.why(answers(), w))
+
+    def test_public_tickets_read_nothing(self):
+        # catches: ordinary public claims paying private reads or changing.
+        w = world(ticket(body='## Owned paths\n\n- `src/page/`\n'), ticket(14, body='No section.'))
+        with Fake({}) as f:
+            self.assertEqual(ownership.resolve(w), {})
+            self.assertFalse(f.log.exists())
+        self.assertEqual(ownership.resolve(world(ticket()), read=False), {KEY: {'why': 'unread'}})
+
+    def test_budgets(self):
+        # catches: a hung read holding the claim past its budget, or a slow run trusted past the whole-run budget.
+        slow = answers(**{'repos/%s' % PRIVATE: {'sleep': 3}})
+        old = ownership.GH_READ_SECONDS
+        ownership.GH_READ_SECONDS = 1
+        try:
+            # The fake answers after 3 seconds: only the 1-second call budget makes this unread.
+            self.assertEqual(self.why(slow), {'why': 'unread'})
+        finally:
+            ownership.GH_READ_SECONDS = old
+        clock = iter([0, ownership.RUN_READ_SECONDS + 1])
+        with Fake(answers()):
+            reader = ownership.Reader(True, now=lambda: next(clock))
+            self.assertEqual(ownership.resolve(world(ticket()), reader=reader), {KEY: {'why': 'unread'}})
+
+    def test_cli_and_privacy(self):
+        # catches: private paths, authors or record text in the output, a zero exit on an unreadable world.
+        table = answers(record_body('- `%s`' % SECRET_PATH))
+        table['repos/%s/issues/comments/%d' % (PRIVATE, RECORD)]['user']['login'] = 'synthetic-stranger'
+        with Fake(table):
+            run = subprocess.run([sys.executable, '-I', str(OWNERSHIP_PY)], input=json.dumps(world(ticket())),
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual((run.returncode, json.loads(run.stdout), run.stderr), (0, {KEY: {'why': 'untrusted'}}, ''))
+        for text in (run.stdout, run.stderr):
+            self.assertNotIn(SECRET_PATH, text)
+            self.assertNotIn('stranger', text)
+        for bad_input in ('', 'not json', '[]', '{"repo": "x"}'):
+            with self.subTest(bad_input):
+                run = subprocess.run([sys.executable, '-I', str(OWNERSHIP_PY)], input=bad_input,
+                                     capture_output=True, text=True, timeout=60)
+                self.assertEqual((run.returncode, run.stdout), (2, ''))
+        run = subprocess.run([sys.executable, '-I', str(OWNERSHIP_PY), '--read'], input='{}',
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual((run.returncode, run.stdout), (2, ''))
+
+    def test_input_world_untouched(self):
+        # catches: resolving rewriting the world fleet.sh keeps using.
+        w = world(ticket())
+        before = copy.deepcopy(w)
+        resolve(answers(), w)
+        self.assertEqual(w, before)
+
+
+if __name__ == '__main__':
+    if sys.argv[2:3] == ['--fake-gh']:
+        sys.exit(fake_gh(sys.argv[3], sys.argv[4:]))
+    if sys.argv[2:3] == ['--scenarios'] and len(sys.argv) == 4:
+        for name, table in SCENARIOS.items():
+            Path(sys.argv[3], name + '.json').write_text(json.dumps(table))
+        sys.exit(0)
+    unittest.main(argv=sys.argv[:1])
+OWNTESTS
+printf '#!/bin/sh\ncase "${OWN_GH:-}:$*" in ?*:"api -H Accept: application/vnd.github+json -- repos/synthetic-owner/private-records"*) exec "%s" -I "%s" "%s" --fake-gh "%s/own/$OWN_GH.json" "$@" ;; esac\nexec "%s" -I -S "%s" "$@"\n' \
+  "$PYTHON" "$tmp/own-tests.py" "$HERE/ownership.py" "$tmp" "$PYTHON" "$FIX/gh.py" > "$tmp/bin/gh" && chmod +x "$tmp/bin/gh" \
+  && cp "$tmp/bin/gh" "$tmp/nojq/gh" && mkdir "$tmp/own" && "$PYTHON" -I "$tmp/own-tests.py" "$HERE/ownership.py" --scenarios "$tmp/own" \
+  || { echo "FAIL setup: the fake gh"; exit 1; }
 # Discovery in the legacy-only fixture harness is deliberately out of reach.
 # Public discovery cases supply their own synthetic endpoint in test-records.py.
 printf '#!/bin/sh\nexit 1\n' > "$tmp/bin/room-cli" && chmod +x "$tmp/bin/room-cli" \
@@ -1832,6 +2276,38 @@ go #13
 EOF
 expect 'F6 claim: a running bare changes/ bullet still withdraws a claim on that ticket'"'"'s own changes file (#5832)' 0 check.json "$OWN13"' claim13 | own(13; "changes/70.md") | own(70; "changes/") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+PRIV='private ownership: [private record](https://github.com/synthetic-owner/private-records/issues/9#issuecomment-1290)'
+PRIV2='private ownership: [private record](https://github.com/synthetic-owner/private-records/issues/9#issuecomment-1291)'
+expect 'F6 claim: private ownership disjoint from a running ticket goes (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'") | own(70; "src/page/") | say(70; 7005; "11:00"; "launch-fleet: started")' OWN_GH=disjoint -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: private ownership colliding with a running ticket still withdraws (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'") | own(70; "src/") | say(70; 7005; "11:00"; "launch-fleet: started")' OWN_GH=collide -- claim 13 1301 <<EOF
+withdraw #13: its owned paths collide with #70, which is running or claimed first
+EOF
+expect 'F6 claim: revoked private ownership withdraws, naming only the reason (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'")' OWN_GH=revoked -- claim 13 1301 <<EOF
+withdraw #13: its owned-path bullet "$PRIV" can't be read: private ownership is revoked
+EOF
+expect 'F6 claim: private ownership with no private read withdraws (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'")' -- claim 13 1301 <<EOF
+withdraw #13: its owned-path bullet "$PRIV" can't be read: private ownership is unread
+EOF
+again 'F6 claim: the same claim retried once the private record reads goes (#5823)' . OWN_GH=disjoint -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: the same private record named twice is one record (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'\n- '"$PRIV"'") | own(70; "src/page/") | say(70; 7005; "11:00"; "launch-fleet: started")' OWN_GH=disjoint -- claim 13 1301 <<EOF
+go #13
+EOF
+expect 'F6 claim: two private records for one ticket withdraw (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'\n- '"$PRIV2"'")' OWN_GH=disjoint -- claim 13 1301 <<EOF
+withdraw #13: its owned-path bullet "$PRIV" can't be read: private ownership is conflicting
+EOF
+expect 'F6 claim: a running ticket with unverified private ownership withdraws (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(70; "'"$PRIV"'") | say(70; 7005; "11:00"; "launch-fleet: started")' OWN_GH=disjoint -- claim 13 1301 <<EOF
+withdraw #13: #70's owned-path bullet "$PRIV" can't be read: private ownership is stale, and #70 is running or claimed first
+EOF
+expect 'F6 claim: private ownership keeps the linked pull request limit before it (#5823)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "'"$PRIV"'") | issue(13; .linkedPrsTruncated = true)' OWN_GH=disjoint -- claim 13 1301 <<EOF
+withdraw #13: more than 5 linked pull requests
+EOF
+expect 'F6 claim: a record newer than the claim withdraws (#5823)' 0 check.json "$OWN13$OWNB"' merge12 | ownb(13; "'"$PRIV"'") | say(13; 1280; "11:55"; "launch-fleet: starting")' OWN_GH=disjoint -- claim 13 1280 <<EOF
+withdraw #13: its owned-path bullet "$PRIV" can't be read: private ownership is stale
 EOF
 expect 'F6 claim: a claim'"'"'s bare changes/ bullet still collides with a running ticket on its own changes file (#5832)' 0 check.json "$OWN13$OWNB"' claim13 | ownb(13; "`src/page/`\n- `changes/`") | own(70; "changes/13.md") | say(70; 7005; "11:00"; "launch-fleet: started")' -- claim 13 1301 <<EOF
 withdraw #13: its owned paths collide with #70, which is running or claimed first
@@ -4977,6 +5453,18 @@ if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = public-records ]; then
     else
       bad public-records 'thread-free records or routing failed'
       cat "$tmp/public-records.log"
+    fi
+  fi
+fi
+
+if [ -z "${TEST_ONLY:-}" ] || [ "$TEST_ONLY" = ownership ]; then
+  if take; then
+    cases=$((cases + 1))
+    if python3 -I "$tmp/own-tests.py" "$HERE/ownership.py" > "$tmp/ownership.log" 2>&1; then
+      echo 'ok   ownership'
+    else
+      bad ownership 'private ownership checks failed'
+      cat "$tmp/ownership.log"
     fi
   fi
 fi

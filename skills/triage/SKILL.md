@@ -2,7 +2,7 @@
 name: triage
 description: Sort reported bugs, ideas and builder questions outside a plan graph. Use when the triage check finds work or the user asks which issues need attention.
 metadata:
-  version: 0.6.0
+  version: 0.6.1
 ---
 
 # Triage

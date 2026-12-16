@@ -2,7 +2,7 @@
 name: handoff
 description: Keep the private orchestrator handoff current. Use when taking over or retiring as orchestrator, or after the user approves a plan graph.
 metadata:
-  version: 0.3.2
+  version: 0.3.3
 ---
 
 # Handoff

@@ -1224,7 +1224,8 @@ BUILD_REQUEST = ('{"repository": "synthetic-owner/synthetic-repo", "ticket": 5, 
                  '"harness": "claude", "model": "synthetic-builder"}')
 REVIEW_REQUEST = ('{"repository": "synthetic-owner/synthetic-repo", "ticket": 12, "skill": "review-ticket", '
                   '"harness": "codex", "model": "synthetic-table-reviewer"}')
-BRIEF_SHA256 = '33735af6601a53051d1b310b9d664ab76ea25bd7943b02ea748361cd30494f33'
+brief_script = load('presence_brief', HERE / 'brief.py')
+BRIEF_SHA256 = '070136f048ddfb138434c248ee4a8b25165de5a83d97aaa5686f5f75f8f41a0b'
 PRESENCE_WORDS = re.compile(r'orchestrated by|run card|run-card|openwiz:run|openwiz \d|presence', re.I)
 HARNESS_BINS = ('claude', 'codex', 'gemini', 'opencode', 'cursor', 'agy')
 HARNESS_RECORDER = (
@@ -1251,6 +1252,14 @@ sys.exit(done.returncode)
 '''
 Harness = type('Harness', (unittest.TestCase,),
                {name: value for name, value in vars(cases.Session).items() if not name.startswith('test_')})
+
+
+def brief_digest(text, version):
+    token = f'--branch v{version} '
+    if text.count(token) != 1:
+        return None
+    normalized = text.replace(token, '--branch v{version} ')
+    return hashlib.sha256(normalized.encode('utf-8')).hexdigest()
 
 
 def contract_block(after, language):
@@ -1855,10 +1864,15 @@ class Cards(Harness):
         brief = seen['on']['claim'].split('\n\n', 1)[1]
         self.assertEqual(seen['on']['claim'].split('\n\n', 1)[0],
                          'launch-fleet: review started %s\nDriver review: other-family' % HEAD)
-        self.assertEqual(hashlib.sha256(brief.encode('utf-8')).hexdigest(), BRIEF_SHA256)
+        version = brief_script.WIZSKILLS_VERSION
+        self.assertEqual(brief_digest(brief, version), BRIEF_SHA256)
+        other = '0.7.0' if version == '0.6.0' else '0.6.0'
+        bumped = brief.replace(f'--branch v{version} ', f'--branch v{other} ', 1)
+        self.assertNotEqual(brief_digest(bumped, version), BRIEF_SHA256)
+        self.assertEqual(brief_digest(bumped, other), BRIEF_SHA256)
         for handed in (build, review, brief):
             self.assertIsNone(PRESENCE_WORDS.search(handed), handed)
-        self.assertNotEqual(hashlib.sha256((brief + ' ').encode('utf-8')).hexdigest(), BRIEF_SHA256)
+        self.assertNotEqual(brief_digest(brief + ' ', version), BRIEF_SHA256)
 
     def tree(self, top):
         found = {}

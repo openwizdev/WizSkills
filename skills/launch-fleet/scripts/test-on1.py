@@ -516,6 +516,27 @@ class On1Proof(unittest.TestCase):
         def malformed_policy(record, snap, sources):
             sources['fleet_md'] = test_grants.PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`\n', '')
 
+        incomplete_fleet = (
+            "# Fleet (incomplete policy without Protected paths)\n\n"
+            "## GitHub identity\n\n"
+            "| Setting | Value |\n"
+            "| --- | --- |\n"
+            "| Record authors | `fleet-app[bot]`, `owner-one` |\n"
+        )
+        explicit_no_protected_fleet = incomplete_fleet + "\n## Protected paths\n\nnone\n"
+
+        def incomplete_policy_in_sources(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources['fleet_md'] = incomplete_fleet
+
+        def incomplete_policy_in_bundle(record, snap, sources):
+            retarget_grant(record, snap, sources, allowlist)
+            sources.pop('fleet_md', None)
+            grant_of(sources)['fleet_md'] = incomplete_fleet
+
+        def explicit_none_policy_in_sources(record, snap, sources):
+            sources['fleet_md'] = explicit_no_protected_fleet
+
         def allowlist_no_comment(record, snap, sources):
             retarget_grant(record, snap, sources, allowlist)
             sources['fleet_md'] = test_grants.PROTECTED_FLEET
@@ -548,6 +569,8 @@ class On1Proof(unittest.TestCase):
             ('absent-fleet-policy', missing_policy),
             ('conflicting-fleet-policy', conflicting_policy),
             ('malformed-fleet-policy', malformed_policy),
+            ('incomplete-fleet-policy-sources', incomplete_policy_in_sources),
+            ('incomplete-fleet-policy-bundle', incomplete_policy_in_bundle),
             ('allowlist-absent-comment', allowlist_no_comment),
             ('allowlist-excluded-comment', allowlist_excluded_comment),
             ('allowlist-edited-after', allowlist_edited_after),
@@ -557,6 +580,10 @@ class On1Proof(unittest.TestCase):
                 out = run(mutator)
                 self.assertFalse(out['evidence_current'], name)
                 self.assertEqual((out['result']['state'], out['result']['reason']), ('refused', 'stale_binding'))
+
+        out_none = run(explicit_none_policy_in_sources)
+        self.assertTrue(out_none['evidence_current'], out_none['detail'])
+        self.assertEqual((out_none['result']['state'], out_none['result']['reason']), ('disabled', 'unfenced_effect'))
 
         for name, mutator in (
             ('bad-sources-fleet-type', lambda r, s, src: src.__setitem__('fleet_md', 123)),

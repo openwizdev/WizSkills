@@ -599,14 +599,33 @@ class ProtectedGrantProof(unittest.TestCase):
         self.assertFalse(on1.grant_valid(with_owner_f4, consumer, record, current))
 
     def test_malformed_protected_paths_or_missing_owner_fails_closed(self):
+        missing_section = (
+            "# Fleet (incomplete policy without Protected paths)\n\n"
+            "## GitHub identity\n\n"
+            "| Setting | Value |\n"
+            "| --- | --- |\n"
+            "| Record authors | `fleet-app[bot]`, `owner-one` |\n"
+        )
         for label, bad_fleet in (
+            ('missing_section', missing_section),
             ('empty', PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`\n', '')),
             ('unbackticked', PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`',
                                                      '- tools/egress-audit/allowed.json')),
             ('duplicate_section', PROTECTED_FLEET + '\n## Protected paths\n\n- `tools/other.json`\n'),
+            ('none_mixed_with_path', PROTECTED_FLEET.replace('- `tools/egress-audit/allowed.json`\n',
+                                                             '- `tools/egress-audit/allowed.json`\n- none\n')),
+            ('duplicate_none', missing_section + '\n## Protected paths\n\n- none\n- none\n'),
+            ('qualified_none', missing_section + '\n## Protected paths\n\n- none (except tools/egress-audit/allowed.json)\n'),
         ):
             with self.subTest(case=label), self.assertRaises(ValueError):
                 g.protected_paths(bad_fleet)
+        for label, explicit_none in (
+            ('bare_none', missing_section + '\n## Protected paths\n\nnone\n'),
+            ('bullet_none', missing_section + '\n## Protected paths\n\n- none\n'),
+            ('backtick_none', missing_section + '\n## Protected paths\n\n- `none`\n'),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(g.protected_paths(explicit_none), [])
         bot_only = PROTECTED_FLEET.replace('`fleet-app[bot]`, `owner-one`', '`fleet-app[bot]`')
         with self.assertRaises(ValueError):
             g.owner_login(bot_only)
@@ -615,6 +634,26 @@ class ProtectedGrantProof(unittest.TestCase):
         self.assertEqual(
             g.check_comment_grants([comment], 'example/project', bot_only, ['tools/egress-audit/allowed.json']),
             {'ok': False, 'admitted': [], 'refused': ['tools/egress-audit/allowed.json']},
+        )
+        no_rx_comment = reaction_comment('IC_no_rx', '**F4 supporting edit granted:** `tools/egress-audit/allowed.json`.')
+        with self.assertRaises(ValueError):
+            g.check_comment_grants([no_rx_comment], 'example/project', missing_section, ['tools/egress-audit/allowed.json'])
+        explicit_none_fleet = missing_section + '\n## Protected paths\n\nnone\n'
+        self.assertEqual(
+            g.check_comment_grants([no_rx_comment], 'example/project', explicit_none_fleet, ['tools/egress-audit/allowed.json']),
+            {'ok': True, 'admitted': ['tools/egress-audit/allowed.json'], 'refused': []},
+        )
+        self.assertEqual(
+            g.check_grant(*fixture(), fleet_md=missing_section),
+            dict(purpose_current=False, diff_current=False, next='end', effects=[]),
+        )
+        self.assertEqual(
+            g.check_grant(*fixture(), protected=[]),
+            dict(purpose_current=False, diff_current=False, next='end', effects=[]),
+        )
+        self.assertEqual(
+            g.check_grant(*fixture(), fleet_md=explicit_none_fleet),
+            dict(purpose_current=True, diff_current=True, next='end', effects=[]),
         )
 
     def test_protected_grant_rejects_excluded_or_ambiguous_text(self):

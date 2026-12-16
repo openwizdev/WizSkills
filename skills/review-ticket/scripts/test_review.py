@@ -653,8 +653,6 @@ class Review(unittest.TestCase):
                 self.assertIn(problem, out.stdout.splitlines())
 
     def test_a_guard_blocker_stays_open_at_a_recheck_and_final_check(self):
-        # catches: a re-check or final check that logs a Class: guard blocker as a follow-up, so a guard that
-        # lets through what it can't recognise merges open; and one that refuses to keep it open for the fresh round.
         guard_full = FULL.replace("  Class: files\n", "  Class: guard\n")
         guard_recheck = RECHECK.replace("  Class: files\n", "  Class: guard\n")
         kept_open = guard_recheck.replace(" Logged as follow-up #61.", "").replace(
@@ -693,7 +691,6 @@ class Review(unittest.TestCase):
                 self.assertIn(expected, out.stdout.splitlines())
 
     def test_a_logged_user_path_blocker_of_every_other_class_passes_as_before(self):
-        # catches: the guard rule spreading to other classes, so a logged files or input blocker is refused.
         for word in ("input", "error-path", "output", "state", "files", "process", "credential", "other: timing"):
             with self.subTest(word):
                 self.world({}, comments=[report(FULL.replace("  Class: files\n", f"  Class: {word}\n"))])
@@ -1334,8 +1331,6 @@ class Review(unittest.TestCase):
                       "so it did not block the merge.", issue["body"])
 
     def test_a_guard_blocker_is_never_logged_as_a_follow_up(self):
-        # catches: follow-up --logged filing a Class: guard blocker, named by --class or by the finding's own
-        # Class: line, so it stops blocking the merge.
         logged = ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost")
         refused = ("refused: a Class: guard blocker is never logged; "
                    "it stays open for a fresh, stronger builder like a Risk: blocker")
@@ -1356,7 +1351,6 @@ class Review(unittest.TestCase):
                 self.assertEqual(self.state()["calls"], [])
 
     def test_a_logged_blocker_of_any_other_class_is_still_filed(self):
-        # catches: --class refusing a logged User path: blocker whose class is not guard.
         logged = ("--logged", "re-check", "--user-path", "a cook exports twice; one is lost")
         for word in ("input", "error-path", "output", "state", "files", "process", "credential", "other: timing"):
             with self.subTest(word):
@@ -1367,7 +1361,6 @@ class Review(unittest.TestCase):
                               self.state()["issues"][PRODUCT][0]["body"])
 
     def test_follow_up_refuses_a_class_it_cannot_use(self):
-        # catches: an unknown --class word, or --class on a polish follow-up, being filed without a check.
         for name, (extra, refused) in {
                 "unknown word": (("--logged", "re-check", "--user-path", "a cook loses work", "--class", "guards"),
                                  "refused: --class 'guards' is not a word from references/verdict.md"),

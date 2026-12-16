@@ -48,6 +48,8 @@ MERGE = re.compile(
 LEFT = re.compile(r'archive #([1-9][0-9]*): ')
 FINISHED = re.compile(r'(?:spec done|close spec) #([1-9][0-9]*): ')
 LANDED = re.compile(r'merged ([0-9a-f]{40})\b')
+PLAN_APPROVAL = ('**Machine plan approval, ', '**Plan graph approved by')
+SPEC_DIGEST = re.compile(r'spec #([1-9][0-9]*) body sha256 ([0-9a-f]{64})')
 ASSIGNED = ('launch-fleet: review started ', 'launch-fleet: re-check sent ')
 BUILT = ('launch-fleet: starting', 'launch-fleet: started', 'launch-fleet: start checked, branch ')
 STARTED = ('launch-fleet: starting', 'launch-fleet: started')
@@ -831,16 +833,39 @@ class Session:
                 setting[cells[0]] = (cells[1], value[1] if value else None)
         return found
 
+    def approved_spec(self):
+        """The spec's body and the digest its latest record-author plan approval records, for brief.py (#6001)."""
+        approvals = [c for c in self.thread(self.spec) if c['body'].lstrip().startswith(PLAN_APPROVAL)]
+        if not approvals or not all(type(c.get('id')) is int for c in approvals):
+            raise NeedsYou('spec #%s has no readable plan approval to take the approved spec from' % self.spec)
+        latest = max(approvals, key=lambda c: c['id'])
+        digests = sorted({m[2] for m in map(SPEC_DIGEST.fullmatch, latest['body'].splitlines())
+                          if m and m[1] == self.spec})
+        if len(digests) != 1:
+            raise NeedsYou('the latest plan approval of spec #%s (comment %s) records %s spec #%s digest%s, so no '
+                           'brief can carry its goal' % (self.spec, latest['id'], len(digests) or 'no', self.spec,
+                                                         '' if len(digests) < 2 else 's'))
+        issue = post.read_json('api', 'repos/%s/issues/%s' % (self.repo, self.spec))
+        if not isinstance(issue, dict) or not isinstance(issue.get('body'), str):
+            raise Unreadable("spec #%s's body could not be read" % self.spec)
+        return issue['body'], digests[0]
+
     def review(self, p, n, head, line=None):
         harness, model, family, row = self.reviewer(p, n, head)
+        target = '%s#%s' % (self.repo, p)
+        body, digest = self.approved_spec()
+        with tempfile.TemporaryDirectory(prefix='openwiz-spec-') as folder:
+            spec = Path(folder) / 'spec.json'
+            spec.write_text(json.dumps({'body': body}), encoding='utf-8')
+            brief = script('brief.py', 'reviewer', target, head, *(['same-family'] if family == 'same-family' else []),
+                           '--spec', spec, '--spec-hash', digest)
+        if brief.returncode:
+            said = (brief.stderr.strip().splitlines() or [''])[-1]
+            raise NeedsYou('brief.py made no reviewer brief for %s%s' % (target, ': ' + said if said else ''))
         claim = self.claim(p, 'launch-fleet: review starting %s' % head, 'launch-fleet: review withdrawn %s' % head,
                            line=line)
         if not claim:
             return False
-        target = '%s#%s' % (self.repo, p)
-        brief = script('brief.py', 'reviewer', target, head, *(['same-family'] if family == 'same-family' else []))
-        if brief.returncode:
-            raise NeedsYou('brief.py made no reviewer brief for %s' % target)
         rest = '\nDriver review: %s\n\n%s' % (family, brief.stdout.strip())
         self.edit(claim, 'launch-fleet: review starting %s%s' % (head, rest))
         since = int(time.time())

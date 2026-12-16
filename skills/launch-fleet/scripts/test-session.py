@@ -140,7 +140,7 @@ with world() as w:
     if rest[0] == 'issues' and rest[2:] == ['comments']:
         for n, items in w.get('on_read', {}).pop(rest[1], {}).items():
             w['comments'].setdefault(n, []).extend(items)
-        page = w['comments'].get(rest[1], []) if 'page=2' not in path else []
+        page = (w.get('spec_records', {}).get(rest[1], []) + w['comments'].get(rest[1], [])) if 'page=2' not in path else []
         if rest[1] in w.get('incomplete_threads', []):
             out([page, None])
         out([page] if '--slurp' in args else page)
@@ -332,7 +332,8 @@ class Session(unittest.TestCase):
                     'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-01T00:00:00Z'}
         self.world.write_text(json.dumps({'repo': REPO, 'me': 'synthetic-owner', 'fleet_md': FLEET_MD,
                                           'issues': {SPEC: {'number': int(SPEC), 'body': SPEC_BODY}},
-                                          'next_id': 100, 'comments': {SPEC: [approval]}, 'tickets': {}, 'prs': {},
+                                          'spec_records': {SPEC: [approval]},
+                                          'next_id': 100, 'comments': {}, 'tickets': {}, 'prs': {},
                                           'branches': {}, 'questions': [], 'spec': SPEC, 'spec_open': True,
                                           'queue': False, 'every_hide': [], 'blocked': {}, 'budget': 5000,
                                           'jobs': [], 'backoff': {}, 'bare': False, 'failing': [],
@@ -516,13 +517,12 @@ class Session(unittest.TestCase):
         review is refused or starts without the goal; or taking the digest from an older or foreign approval."""
         self.comment(SPEC, plan_approval(SPEC_SHA, spec='8'))
         self.comment(SPEC, 'synthetic discussion naming spec #7 body sha256 %s' % STALE_SHA)
-        self.change(lambda w: w['comments'][SPEC].insert(0, {
+        self.change(lambda w: w['spec_records'][SPEC].insert(0, {
             'id': 40, 'body': plan_approval(STALE_SHA), 'user': {'login': 'synthetic-owner'},
             'created_at': '2025-12-31T00:00:00Z', 'updated_at': '2025-12-31T00:00:00Z'}))
         self.change(lambda w: w['comments'][SPEC].append({
             'id': 999, 'body': plan_approval(STALE_SHA), 'user': {'login': 'synthetic-stranger'},
             'created_at': stamp(), 'updated_at': stamp()}))
-        self.change(lambda w: w['comments'][SPEC].sort(key=lambda c: c['id']))
         self.comment(SPEC, plan_approval(SPEC_SHA))
         self.finished_build()
         process = self.session()
@@ -540,12 +540,12 @@ class Session(unittest.TestCase):
         no spec digest or two, or the spec changed after approval; and a refusal that loses the spec's records."""
         cases = (
             ('incomplete', lambda w: w.update(incomplete_threads=[SPEC]), 'could not be read', None),
-            ('no digest', lambda w: w['comments'][SPEC].append({
+            ('no digest', lambda w: w['spec_records'][SPEC].append({
                 'id': 60, 'body': '**Plan graph approved by synthetic-owner, 2026-01-02, revision 2:**\n\n'
                 'Fingerprint: `%s`' % ('e' * 64), 'user': {'login': 'synthetic-owner'},
                 'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
              'records no spec #7 digest', None),
-            ('two digests', lambda w: w['comments'][SPEC].append({
+            ('two digests', lambda w: w['spec_records'][SPEC].append({
                 'id': 60, 'body': plan_approval(SPEC_SHA, STALE_SHA), 'user': {'login': 'synthetic-owner'},
                 'created_at': '2026-01-02T00:00:00Z', 'updated_at': '2026-01-02T00:00:00Z'}),
              'records 2 spec #7 digests', None),
@@ -557,12 +557,14 @@ class Session(unittest.TestCase):
                 self.setUp()
                 self.finished_build()
                 self.change(edit)
-                before = json.loads(self.world.read_text())['comments'][SPEC]
-                out = self.ended(self.session('--idle', '5'), 3 if name != 'incomplete' else 4)
-                self.assertIn(said, out)
+                before = json.loads(self.world.read_text())['spec_records'], self.records(SPEC)
+                process = self.session('--idle', '5')
+                out, err = process.communicate(timeout=30)
+                self.assertEqual(process.returncode, 2 if name == 'incomplete' else 3, out + err)
+                self.assertIn(said, out + err)
                 self.assertEqual(self.starts(), [])
                 self.assertEqual(self.records(12), [])
-                self.assertEqual(json.loads(self.world.read_text())['comments'][SPEC], before)
+                self.assertEqual((json.loads(self.world.read_text())['spec_records'], self.records(SPEC)), before)
 
     def test_an_inherited_gh_repo_never_names_another_repository_in_the_review_claim(self):
         self.tickets(5)

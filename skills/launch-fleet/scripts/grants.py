@@ -166,11 +166,12 @@ def check_grant(grant, envelope, intent, snapshot, sources, assessment, changes,
                 require(event['status'] not in TERMINAL and event['supersedes'] is None, 'ended or replaced grant')
                 require(event == grant, 'contradictory grant decision')
         if fleet_md is not None:
+            require(type(fleet_md) is str, 'invalid fleet policy')
             protected = protected_paths(fleet_md)
             authors = record_authors(fleet_md)
             owner = owner_login(fleet_md) if protected else None
-        elif protected is None:
-            protected = DEFAULT_PROTECTED_PATHS
+        else:
+            require(protected is not None, 'missing protected-path policy')
         if protected:
             touched = [p['path'] for p in grant['paths']]
             if type(changes) is list:
@@ -185,7 +186,7 @@ def check_grant(grant, envelope, intent, snapshot, sources, assessment, changes,
                 bots = {a.lower() for a in (authors or ()) if type(a) is str and a.lower().endswith('[bot]')}
                 require(grant_comment is not None and is_trusted_bot(grant_comment, bots)
                         and has_owner_thumbs_up(grant_comment, owner), 'protected grant requires owner thumbs-up')
-                f4 = _f4_grant_paths(grant_comment.get('body') or '', grant['repository'].lower())
+                f4 = _protected_f4_grant_paths(grant_comment.get('body') or '', grant['repository'].lower())
                 require(all(any(exact_path(r, p) for r in f4) for p in touched_protected),
                         'protected grant comment must explicitly name each protected path')
         result['purpose_current'] = True
@@ -220,10 +221,17 @@ def authored(author, authors):
 
 REPO_NAME = re.compile(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+')
 GRANT = re.compile(r'F4 supporting edits? granted', re.I)
+PROTECTED_F4_LINE = re.compile(
+    r'^\s*(?:\*\*)?F4 supporting edits? granted(?:\s*\([^)]*\))?(?:\*\*)?:(?:\*\*)?\s*(.*?)\s*$', re.I)
+PROTECTED_F4_BULLET = re.compile(r'^\s*[-*]\s+(.*?)\s*$')
+PROTECTED_F4_NEGATION = re.compile(
+    r'\b(?:exclud(?:e[sd]?|ing)|not|except|without|never|no|none|deny|denied|'
+    r'refus(?:e[sd]?|ing)|revok(?:e[sd]?|ing)|outside|unrelated|instead|rather|'
+    r'omit(?:ted|ting)?|reject(?:ed|ing)?|skip(?:ped|ping)?|other\s+than)\b', re.I)
+PROTECTED_F4_RESIDUAL = re.compile(r'[\s,;:.]*(?:and[\s,;:.]*)*', re.I)
 STANDALONE_APPROVAL = re.compile(r'^\s*\*\*Approved on its own by\b', re.I)
 OWNED_PATHS_LINE = re.compile(r'^\s*Owned paths:\s*(.+)$', re.I)
 REPO_IN = re.compile(r'\bin\s+(`?)([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)\1(?=$|[\s,;.)])')
-DEFAULT_PROTECTED_PATHS = ('tools/egress-audit/allowed.json',)
 ISO_TIMESTAMP = re.compile(
     r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6})\d*)?(Z|[+-]\d{2}:\d{2})$')
 
@@ -385,6 +393,75 @@ def _f4_grant_paths(body, repo):
     return paths if (not repos or repo in repos) else []
 
 
+def _parse_protected_f4_entry(text, owner, repos, paths):
+    pos = 0
+    residual_parts = []
+    for t in re.finditer(r'`([^`]*)`', text):
+        prefix = text[pos:t.start()]
+        token = t.group(1)
+        in_repo = re.search(r'\bin\s+$', prefix, re.I)
+        if (in_repo and REPO_NAME.fullmatch(token)
+                and (token.split('/')[0].lower() == owner or '.' not in token.split('/')[1])):
+            repos.add(token.lower())
+            residual_parts.append(prefix[:in_repo.start()])
+        elif _is_path(token):
+            paths.append(token)
+            residual_parts.append(prefix)
+        else:
+            return False
+        pos = t.end()
+    residual_parts.append(text[pos:])
+    residual = ''.join(residual_parts)
+    if '`' in residual:
+        return False
+    return PROTECTED_F4_RESIDUAL.fullmatch(residual) is not None
+
+
+def _protected_f4_grant_paths(body, repo):
+    if not body or len(GRANT.findall(body)) != 1:
+        return []
+    lines = body.splitlines()
+    owner = repo.split('/')[0]
+    in_fence = False
+    decl_idx = None
+    decl_rest = ''
+    for idx, line in enumerate(lines):
+        if re.match(r'^\s*(```|~~~)', line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = PROTECTED_F4_LINE.match(line)
+        if m:
+            decl_idx = idx
+            decl_rest = m.group(1)
+            break
+    if decl_idx is None:
+        return []
+    decl_lines = {decl_idx}
+    repos, paths = set(), []
+    if decl_rest and not _parse_protected_f4_entry(decl_rest, owner, repos, paths):
+        return []
+    idx = decl_idx + 1
+    while idx < len(lines):
+        bm = PROTECTED_F4_BULLET.match(lines[idx])
+        if not bm:
+            break
+        decl_lines.add(idx)
+        if not _parse_protected_f4_entry(bm.group(1), owner, repos, paths):
+            return []
+        idx += 1
+    if not paths or len(repos) > 1 or (repos and repo not in repos):
+        return []
+    for idx, line in enumerate(lines):
+        if idx in decl_lines or not PROTECTED_F4_NEGATION.search(line):
+            continue
+        mentioned = [t.group(1) for t in re.finditer(r'`([^`]*)`', line) if _is_path(t.group(1))]
+        if not mentioned or any(covers(m, p) or covers(p, m) for p in paths for m in mentioned):
+            return []
+    return paths
+
+
 def grant_paths(body, repo):
     return _f4_grant_paths(body, repo) + _standalone_owned_paths(body, repo)
 
@@ -448,7 +525,7 @@ def check_comment_grants(comments, repo, fleet_md, files):
         if comment_author_logins(c) & trusted:
             granted += grant_paths(body, repo)
         if is_trusted_bot(c, bots):
-            f4 = _f4_grant_paths(body, repo)
+            f4 = _protected_f4_grant_paths(body, repo)
             if f4 and has_owner_thumbs_up(c, owner):
                 protected_granted += f4
     admitted, refused = [], []

@@ -30,6 +30,8 @@ TYPES = {
 }
 SOURCES = dict(producer=dict, consumers=list, cutoff=dict, hold=dict, revision=dict, rule=str, labels=dict,
                claims=list, evidence=list)
+OPTIONAL_SOURCES = dict(fleet_md=str)
+OPTIONAL_GRANT = dict(fleet_md=str, grant_comment=(dict, type(None)))
 
 
 class Refusal(Exception):
@@ -50,20 +52,24 @@ def checked(value, kind):
     return record
 
 
-def shape(value, what, types=None):
+def shape(value, what, types=None, optional=None):
     types = TYPES[what] if types is None else types
-    if type(value) is not dict or set(value) != set(types):
+    optional = {} if optional is None else optional
+    if type(value) is not dict or not (set(types) <= set(value) <= (set(types) | set(optional))):
         raise ValueError(f'incomplete {what} source')
     for key, kind in types.items():
         if type(value[key]) not in (kind if type(kind) is tuple else (kind,)):
             raise ValueError(f'malformed {what} source: {key}')
+    for key, kind in optional.items():
+        if key in value and type(value[key]) not in (kind if type(kind) is tuple else (kind,)):
+            raise ValueError(f'malformed {what} source: {key}')
     return value
 
 
-def listed(values, what, kind=None):
+def listed(values, what, kind=None, optional=None):
     for value in values:
         if kind is None:
-            shape(value, what)
+            shape(value, what, optional=optional)
         elif type(value) is not kind:
             raise ValueError(f'malformed {what} source')
     return values
@@ -79,13 +85,13 @@ def require(condition, detail, state='refused', reason='stale_binding'):
 
 
 def read_sources(sources):
-    shape(sources, 'ON1', SOURCES)
+    shape(sources, 'ON1', SOURCES, OPTIONAL_SOURCES)
     for what in ('producer', 'cutoff', 'hold', 'revision', 'labels'):
         shape(sources[what], what)
     for consumer in listed(sources['consumers'], 'consumer'):
         for what, kind in (('paths', str), ('relies', str), ('links', str)):
             listed(consumer[what], what, kind)
-        listed(consumer['grants'], 'grant')
+        listed(consumer['grants'], 'grant', optional=OPTIONAL_GRANT)
     for change in listed(sources['cutoff']['changes'], 'change'):
         listed(change['consumer_tickets'], 'change consumer', int)
     listed(sources['hold']['history'], 'hold history')
@@ -108,12 +114,20 @@ def bound_intent(record, snapshot):
     return checked(intents[0], 'intent')
 
 
-def grant_valid(bundle, consumer, record, current):
+def grant_valid(bundle, consumer, record, current, fleet_md=None):
     grant, snap = bundle['grant'], bundle['snapshot']
+    if 'fleet_md' in bundle and fleet_md is not None and bundle['fleet_md'] != fleet_md:
+        return False
+    effective_fleet = bundle['fleet_md'] if 'fleet_md' in bundle else fleet_md
+    if type(effective_fleet) is not str:
+        return False
+    call = {k: copy.deepcopy(bundle[k]) for k in TYPES['grant']}
+    call['fleet_md'] = effective_fleet
+    call['grant_comment'] = copy.deepcopy(bundle.get('grant_comment'))
     return (type(grant) is dict and grant.get('ticket') == consumer['ticket'] == snap.get('ticket')
             and all(grant.get(k) == snap.get(k) == record[k] for k in ('repository', 'spec'))
             and grant.get('approval') == current
-            and grants.check_grant(**copy.deepcopy(bundle))['purpose_current'])
+            and grants.check_grant(**call)['purpose_current'])
 
 
 def assess(record, snapshot, sources, intent):
@@ -175,7 +189,7 @@ def assess(record, snapshot, sources, intent):
         require(consumer['approval'] == current, f"consumer #{consumer['ticket']} is not on the current approval")
         ids = []
         for bundle in consumer['grants']:
-            require(grant_valid(bundle, consumer, record, current),
+            require(grant_valid(bundle, consumer, record, current, sources.get('fleet_md')),
                     f"a grant is not valid for consumer #{consumer['ticket']}")
             ids.append(bundle['grant']['grant_id'])
         expected.append(dict(ticket=consumer['ticket'], approval=consumer['approval'],

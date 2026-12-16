@@ -58,7 +58,7 @@ def fixture():
                       fingerprint_now=approval['fingerprint'], table_complete=True, relies_ok=True, links_ok=True),
         rule=RULE_TEXT,
         labels=dict(held=True, ready=False, events=[dict(name='held', action='added', created_at=19)]),
-        claims=[], evidence=[copy.deepcopy(EVIDENCE)])
+        claims=[], evidence=[copy.deepcopy(EVIDENCE)], fleet_md=test_grants.PROTECTED_FLEET)
     consumer = dict(ticket=9001, approval=copy.deepcopy(approval), scope_digest=digest(consumer_src['scope']),
                     paths_digest=digest(consumer_src['paths']), grants=[grant['grant_id']],
                     relies_digest=digest(consumer_src['relies']), links_digest=digest(consumer_src['links']))

@@ -68,7 +68,7 @@ def audit(*args):
 
 class GrantProof(unittest.TestCase):
     def check(self, args):
-        return g.check_grant(*args)
+        return g.check_grant(*args, fleet_md=PROTECTED_FLEET)
 
     def test_exact_same_intent_grant_and_unchanged_plan(self):
         args = fixture()
@@ -587,7 +587,8 @@ class ProtectedGrantProof(unittest.TestCase):
         self.assertEqual(g.check_grant(**copy.deepcopy(prot)),
                          dict(purpose_current=False, diff_current=False, next='end', effects=[]))
         unprot = bundle_for('tests/refusal.py')
-        self.assertTrue(on1.grant_valid(unprot, consumer, record, current))
+        self.assertFalse(on1.grant_valid(unprot, consumer, record, current))
+        self.assertTrue(on1.grant_valid(unprot, consumer, record, current, PROTECTED_FLEET))
         with_valid_rx = dict(copy.deepcopy(prot), fleet_md=PROTECTED_FLEET,
                              grant_comment=reaction_comment('IC_on1_ok', f'**F4 supporting edit granted:** `{path}`.',
                                                             nodes=[rx()]))

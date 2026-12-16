@@ -23,10 +23,10 @@ Send a public-safe metadata object on stdin to
   Use a repository-unique request ID, the qualified risk, the issue number,
   and the exact displayed summary and headline.
 - For plan approval, also supply `tickets` from the complete issue read-back,
-  capture the complete current draft graph with
-  `sh "<to-tickets>/check-links.sh" --read <spec> > graph.json` and
-  `jq '[.tickets[] | {number, state, blockers: [.blocked_by[].number], body}]' graph.json > drafts.json`,
-  and pass `--revision revision.txt --drafts drafts.json`, where `revision.txt`
+  capture a fresh complete current graph with
+  `sh "<to-tickets>/check-links.sh" --read <spec> > graph.json` (read within
+  15 minutes of UTC now; stale or future `read_at` timestamps are refused),
+  and pass `--revision revision.txt --graph graph.json`, where `revision.txt`
   comes from a successful current `revision.sh` run (below the project's
   buildable floor, also pass `--width-override "<one-line reason>"`). Copy the
   summary from the latest spec confirmation. Each ticket row supplies `number`,

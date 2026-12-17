@@ -1,0 +1,10 @@
+---
+name: wiz-hunt
+description: "Bug hunting is not available yet. Use only for an explicit /wiz-hunt request."
+metadata:
+  version: 0.1.0
+---
+
+Not built yet: say so and stop.
+
+**Source:** new, original to OpenWiz. Not adapted from Matt Pocock's skills.

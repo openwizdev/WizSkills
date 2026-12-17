@@ -1,0 +1,3 @@
+interface:
+  display_name: "Wiz Review"
+  short_description: "Cross-model pull request review (not available yet)"

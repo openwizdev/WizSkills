@@ -203,6 +203,10 @@ SOURCE_LINES = {
     'settings': ORIGINAL,
     'son-of-anton': ORIGINAL,
     'wiz': ORIGINAL,
+    'wiz-ci': ORIGINAL,
+    'wiz-hunt': ORIGINAL,
+    'wiz-review': ORIGINAL,
+    'wiz-ship': ORIGINAL,
     'write-driver': ORIGINAL,
     'where-are-we': "**Source:** dot-context's written plan. Not adapted from Matt Pocock's skills.",
 }

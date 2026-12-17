@@ -34,7 +34,9 @@ def reap(repo, ticket, target, number):
     closes = [f'Closes {repo}#{ticket}']
     if repo == target:
         closes.append(f'Closes #{ticket}')
-    links = [x for x in active_lines(pr['body']) if x.startswith('Closes ')]
+    body = pr['body']
+    require(body is None or isinstance(body, str), 'wrong ticket link')
+    links = [x for x in active_lines(body or '') if x.startswith('Closes ')]
     require(len(links) == 1 and links[0] in closes, 'wrong ticket link')
     head = pr['head']['sha']
     require(re.fullmatch('[0-9a-f]{40}', head), 'bad head')

@@ -4,9 +4,8 @@ import unittest
 
 class StubTest(unittest.TestCase):
     def test_stub(self):
-        """catches: an absent stub, extra metadata or instructions that start work."""
         skill = Path(__file__).resolve().parents[1] / "SKILL.md"
-        self.assertTrue(skill.is_file(), "wiz-hunt needs SKILL.md")
+        self.assertTrue(skill.is_file(), "catches: missing stub. wiz-hunt needs SKILL.md")
         text = skill.read_text(encoding="utf-8")
         self.assertRegex(text, (
             r"\A---\nname: wiz-hunt\ndescription: [^\n]+\n"

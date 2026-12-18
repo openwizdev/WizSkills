@@ -1,7 +1,6 @@
 import json
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
 import tempfile
@@ -31,25 +30,14 @@ def make_run(run_id, duration_s, passed, workflow="CI", status="completed", conc
     }
 
 
-def run_cli(args, env=None, stdin_text=None):
-    merged = os.environ.copy()
-    if env:
-        merged.update(env)
+def run_cli(args, stdin_text=None):
     return subprocess.run(
         [sys.executable, "-I", str(SCRIPT), *args],
         input=stdin_text,
         capture_output=True,
         text=True,
-        env=merged,
         timeout=15,
     )
-
-
-def write_fake_gh(directory, body):
-    path = Path(directory) / "gh"
-    path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR)
-    return path
 
 
 class WizCiTest(unittest.TestCase):
@@ -195,8 +183,9 @@ class WizCiTest(unittest.TestCase):
                 ("skip_test", "diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -1 +1,2 @@\n+@unittest.skip('slow')\n def test_x(): pass\n", "test_disabled"),
                 ("delete_test", "diff --git a/tests/test_old.py b/tests/test_old.py\ndeleted file mode 100644\n--- a/tests/test_old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-def test_old(): pass\n", "test_deleted"),
                 ("raise_timeout", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1 @@\n-    timeout-minutes: 10\n+    timeout-minutes: 25\n", "timeout_raised"),
+                ("remove_timeout", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +0,0 @@\n-    timeout-minutes: 10\n", "timeout_raised"),
                 ("protected_path", "diff --git a/tools/egress-audit/allowed.json b/tools/egress-audit/allowed.json\n--- a/tools/egress-audit/allowed.json\n+++ b/tools/egress-audit/allowed.json\n@@ -1 +1 @@\n-{}\n+{\"a\":1}\n", "protected_path"),
-                ("secret_path", "diff --git a/.env.local b/.env.local\n--- /dev/null\n+++ b/.env.local\n@@ -0,0 +1 @@\n+FOO=1\n", "secret_file"),
+                ("secret_path", "diff --git \"a/my dir/.env.local\" \"b/my dir/.env.local\"\n--- /dev/null\n+++ \"b/my dir/.env.local\"\n@@ -0,0 +1 @@\n+FOO=1\n", "secret_file"),
             ]
             for label, diff_text, expect_code in bad_diffs:
                 diff_file = Path(tmp) / f"{label}.diff"
@@ -218,18 +207,8 @@ class WizCiTest(unittest.TestCase):
 
     def test_draft_pr_requires_exact_yes_and_preserves_selected_record(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fake_bin = Path(tmp) / "bin with space"
-            fake_bin.mkdir()
-            calls_log = Path(tmp) / "gh_calls.jsonl"
-            write_fake_gh(
-                fake_bin,
-                f"import json, sys\n"
-                f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as fh:\n"
-                f"    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-                f"print('https://github.com/example/repo/pull/42')\n",
-            )
-            env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
             ledger = Path(tmp) / "ledger.json"
+            body_out = Path(tmp) / "pr body.md"
             ledger.write_text(json.dumps({
                 "workflow": "CI",
                 "base_branch": "main",
@@ -251,85 +230,69 @@ class WizCiTest(unittest.TestCase):
                 ],
             }), encoding="utf-8")
 
-            preview = run_cli(["draft-pr", "--ledger", str(ledger)], env=env)
+            preview = run_cli(["draft-pr", "--ledger", str(ledger), "--body-out", str(body_out)])
             self.assertEqual(preview.returncode, 0, f"catches: draft-pr preview failed: {preview.stderr}")
             pdata = json.loads(preview.stdout)
-            self.assertFalse(pdata["pr_created"], "catches: PR created without consent")
+            self.assertFalse(pdata["approved"], "catches: PR approved without consent")
+            self.assertIsNone(pdata["gh_argv"], "catches: gh_argv emitted during read-only preview")
+            self.assertFalse(body_out.exists(), "catches: body file written without consent")
             self.assertEqual(pdata["selected"]["id"], "exp-2", "catches: wrong fastest experiment selected")
-            self.assertFalse(calls_log.exists(), "catches: gh invoked during read-only preview")
             self.assertRegex(pdata["receipt"], r"^wiz-ci: .+ · .+ · .+$", "catches: invalid one-line receipt")
 
             for bad_confirm in ("YES", "y", "true", "yes!", ""):
-                refused = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", bad_confirm], env=env)
+                refused = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", bad_confirm, "--body-out", str(body_out)])
                 self.assertEqual(refused.returncode, 2, f"catches: non-exact confirmation {bad_confirm!r} accepted")
-            self.assertFalse(calls_log.exists(), "catches: gh invoked after refused confirmation")
+            self.assertFalse(body_out.exists(), "catches: body file written on refused confirmation")
 
-            opened = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes"], env=env)
-            self.assertEqual(opened.returncode, 0, f"catches: exact yes failed to open draft PR: {opened.stderr}")
+            opened = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--body-out", str(body_out), "--repo", "example/repo"])
+            self.assertEqual(opened.returncode, 0, f"catches: exact yes failed to approve draft PR: {opened.stderr}")
             odata = json.loads(opened.stdout)
-            self.assertTrue(odata["pr_created"], "catches: pr_created false after exact yes")
-            self.assertEqual(odata["pr_url"], "https://github.com/example/repo/pull/42")
-            calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(calls), 1, "catches: unexpected number of gh calls")
-            self.assertIn("--draft", calls[0], "catches: PR opened ready instead of --draft")
-            self.assertIn("ci/shard-tests", calls[0], "catches: wrong branch sent to gh pr create")
+            self.assertTrue(odata["approved"], "catches: approved false after exact yes")
+            self.assertIn("--draft", odata["gh_argv"], "catches: PR argv missing --draft")
+            self.assertIn("ci/shard-tests", odata["gh_argv"], "catches: wrong winning branch in gh_argv")
+            self.assertTrue(body_out.is_file(), "catches: body file not written on exact yes")
+            self.assertIn("Test parity: 2 identical tests passed", body_out.read_text(encoding="utf-8"))
 
             dup_ledger = Path(tmp) / "dup_ledger.json"
             dup_data = json.loads(ledger.read_text(encoding="utf-8"))
             dup_data["experiments"][1]["id"] = "exp-1"
             dup_ledger.write_text(json.dumps(dup_data), encoding="utf-8")
-            dup_res = run_cli(["draft-pr", "--ledger", str(dup_ledger), "--confirm", "yes"], env=env)
+            dup_res = run_cli(["draft-pr", "--ledger", str(dup_ledger), "--confirm", "yes"])
             self.assertEqual(dup_res.returncode, 2, "catches: duplicate experiment ids allowed through to draft PR")
 
-    def test_cli_boundaries_quoting_timeouts_and_safe_retry_on_failure(self):
+    def test_cli_boundaries_quoting_existing_ledger_and_safe_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
-            fake_bin = Path(tmp) / "bin"
-            fake_bin.mkdir()
-            write_fake_gh(
-                fake_bin,
-                "import json, sys, time\n"
-                "if '--sleep' in sys.argv or 'slow' in sys.argv:\n"
-                "    time.sleep(2.0)\n"
-                "if 'fail' in sys.argv:\n"
-                "    sys.stderr.write('simulated gh error\\n')\n"
-                "    sys.exit(1)\n"
-                "print(json.dumps([\n"
-                "  {'databaseId':1,'workflowName':\"CI 'quoted'\",'status':'completed','conclusion':'success',\n"
-                "   'startedAt':'2026-12-01T00:00:00Z','updatedAt':'2026-12-01T00:01:40Z'},\n"
-                "  {'databaseId':2,'workflowName':\"CI 'quoted'\",'status':'completed','conclusion':'success',\n"
-                "   'startedAt':'2026-12-01T00:00:00Z','updatedAt':'2026-12-01T00:01:50Z'},\n"
-                "  {'databaseId':3,'workflowName':\"CI 'quoted'\",'status':'completed','conclusion':'success',\n"
-                "   'startedAt':'2026-12-01T00:00:00Z','updatedAt':'2026-12-01T00:01:30Z'}\n"
-                "]))\n",
-            )
-            env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
-            ledger = Path(tmp) / "state.json"
-
-            first = run_cli([
-                "baseline", "--workflow", "CI 'quoted'", "--limit", "3",
-                "--ledger", str(ledger), "--timeout", "2",
-            ], env=env)
-            self.assertEqual(first.returncode, 0, f"catches: quoted workflow baseline failed: {first.stderr}")
-            before_bytes = ledger.read_bytes()
+            ledger = Path(tmp) / "dir with space" / "state.json"
+            runs_json = json.dumps([
+                make_run(1, 100, ["t1", "t2"], workflow="CI 'quoted'"),
+                make_run(2, 110, ["t1", "t2"], workflow="CI 'quoted'"),
+                make_run(3, 90, ["t1", "t2"], workflow="CI 'quoted'"),
+            ])
+            first = run_cli(["baseline", "--workflow", "CI 'quoted'", "--limit", "3", "--input", "-", "--ledger", str(ledger)], stdin_text=runs_json)
+            self.assertEqual(first.returncode, 0, f"catches: quoted workflow stdin baseline failed: {first.stderr}")
             self.assertNotIn("error", json.loads(first.stdout), "catches: error envelope on exit 0")
+            before_bytes = ledger.read_bytes()
 
-            timed = run_cli([
-                "baseline", "--workflow", "slow", "--limit", "3",
-                "--ledger", str(ledger), "--timeout", "0.2",
-            ], env=env)
-            self.assertEqual(timed.returncode, 1, "catches: timeout did not fail cleanly with exit 1")
-            self.assertEqual(ledger.read_bytes(), before_bytes, "catches: failed timeout overwrote existing ledger")
-
-            failed = run_cli([
-                "baseline", "--workflow", "fail", "--limit", "3",
-                "--ledger", str(ledger), "--timeout", "2",
-            ], env=env)
-            self.assertEqual(failed.returncode, 1, "catches: gh read error did not exit 1")
+            bad_read = run_cli(["baseline", "--workflow", "CI 'quoted'", "--limit", "3", "--input", "-", "--ledger", str(ledger)], stdin_text="{corrupt")
+            self.assertEqual(bad_read.returncode, 1, "catches: corrupt stdin did not fail with exit 1")
             self.assertEqual(ledger.read_bytes(), before_bytes, "catches: failed read corrupted existing ledger")
 
-            retry = run_cli([
-                "baseline", "--workflow", "CI 'quoted'", "--limit", "3",
-                "--ledger", str(ledger), "--timeout", "2",
-            ], env=env)
-            self.assertEqual(retry.returncode, 0, f"catches: safe retry after failure did not succeed: {retry.stderr}")
-            self.assertEqual(json.loads(retry.stdout)["median_seconds"], 100.0)
+            dup_key = run_cli(["baseline", "--workflow", "CI", "--limit", "1", "--input", "-"], stdin_text='[{"databaseId":1,"databaseId":2}]')
+            self.assertEqual(dup_key.returncode, 1, "catches: duplicate JSON key silently accepted")
+
+            cand = Path(tmp) / "cand.json"
+            base = Path(tmp) / "base.json"
+            base.write_text(first.stdout, encoding="utf-8")
+            cand.write_text(json.dumps({
+                "id": "exp-1", "branch": "ci/cache-v1", "strategy": "caching",
+                "runs": [make_run(i, 80, ["t1", "t2"], workflow="CI 'quoted'") for i in range(10, 13)],
+            }), encoding="utf-8")
+            rec = run_cli(["evaluate", "--baseline", str(base), "--candidate", str(cand), "--ledger", str(ledger)])
+            self.assertEqual(rec.returncode, 0, f"catches: updating existing ledger failed: {rec.stderr}")
+            saved = json.loads(ledger.read_text(encoding="utf-8"))
+            self.assertEqual(saved["workflow"], "CI 'quoted'", "catches: existing workflow lost on ledger update")
+            self.assertEqual(len(saved["experiments"]), 1, "catches: experiment not persisted to ledger")
+
+            dup_rec = run_cli(["evaluate", "--baseline", str(base), "--candidate", str(cand), "--ledger", str(ledger)])
+            self.assertEqual(dup_rec.returncode, 2, "catches: duplicate experiment overwrite allowed")
+            self.assertEqual(len(json.loads(ledger.read_text(encoding="utf-8"))["experiments"]), 1, "catches: ledger mutated on duplicate refusal")

@@ -1,0 +1,485 @@
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "merge_findings.py"
+
+
+def run_cli(args, stdin_text=None):
+    return subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), *args],
+        input=stdin_text,
+        text=True,
+        capture_output=True,
+    )
+
+
+def models_list_payload(harnesses, state_kind="offered"):
+    state = {"kind": "offered"} if state_kind == "offered" else {
+        "kind": "no_options",
+        "reason": "not_ready",
+        "text": "no local harness ready",
+    }
+    return {
+        "schema": "openwiz.models-list.v1",
+        "offered": {
+            "schema": "openwiz.models-offered.v1",
+            "read_at": 1700000000,
+            "label": "Installed local harnesses with OpenWiz's current choices",
+            "state": state,
+            "harnesses": harnesses,
+            "unavailable": [],
+            "recommended": {
+                "orchestrator": {"choice": None, "source": "default", "offered": False},
+                "builder": {"choice": None, "source": "default", "offered": False},
+                "reviewer": {"choice": None, "source": "default", "offered": False},
+            },
+        },
+        "saved": None,
+    }
+
+
+def make_fake_cli(bin_dir, name):
+    path = Path(bin_dir) / name
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(stat.S_IRWXU)
+    return path
+
+
+class WizReviewMergeTest(unittest.TestCase):
+    def test_dedupes_duplicate_findings_and_preserves_distinct(self):
+        self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/merge_findings.py implementation")
+        with tempfile.TemporaryDirectory() as tmp:
+            r1 = Path(tmp) / "r1.json"
+            r2 = Path(tmp) / "r2.json"
+            r1.write_text(json.dumps({
+                "reviewer": "gpt-6.3-astra",
+                "family": "gpt",
+                "findings": [
+                    {
+                        "severity": "medium",
+                        "file": "./src/auth.py",
+                        "line": 42,
+                        "claim": "Missing signature check on webhook payload",
+                        "why": "Unverified requests can trigger state changes.",
+                        "repro": "pytest tests/test_webhook.py -k unsigned",
+                    },
+                    {
+                        "severity": "low",
+                        "file": "src/auth.py",
+                        "line": 42,
+                        "claim": "Error message leaks internal stack trace",
+                        "why": "Returning raw exceptions exposes file paths.",
+                    },
+                    {
+                        "severity": "high",
+                        "file": "src/db.py",
+                        "start_line": 10,
+                        "end_line": 12,
+                        "claim": "Missing timeout on database connection",
+                        "why": "Connections can hang indefinitely under packet loss.",
+                    },
+                ],
+            }), encoding="utf-8")
+            r2.write_text(json.dumps({
+                "reviewer": "gemini-4-neon",
+                "family": "gemini",
+                "findings": [
+                    {
+                        "severity": "blocking",
+                        "file": "src//auth.py",
+                        "start_line": 40,
+                        "end_line": 45,
+                        "claim": "Webhook payload missing signature check",
+                        "why": "Attackers can forge events without HMAC verification.",
+                    },
+                    {
+                        "severity": "high",
+                        "file": "src/db.py",
+                        "line": 120,
+                        "claim": "Missing timeout on database connection",
+                        "why": "Secondary pool also omits connect_timeout.",
+                    },
+                ],
+            }), encoding="utf-8")
+
+            res_a = run_cli(["merge", "--target", "PR #42", "--input", str(r1), "--input", str(r2)])
+            self.assertEqual(res_a.returncode, 0, f"catches: merge failed on valid inputs: {res_a.stderr}")
+            data_a = json.loads(res_a.stdout)
+
+            res_b = run_cli(["merge", "--target", "PR #42", "--input", str(r2), "--input", str(r1)])
+            self.assertEqual(res_b.returncode, 0, f"catches: reversed merge failed: {res_b.stderr}")
+            data_b = json.loads(res_b.stdout)
+
+            self.assertEqual(
+                data_a,
+                data_b,
+                "catches: merge output depends on reviewer completion order",
+            )
+            self.assertEqual(
+                len(data_a["findings"]),
+                4,
+                "catches: duplicate findings failed to merge or distinct findings over-merged",
+            )
+            self.assertEqual(
+                data_a["summary"]["duplicates_merged"],
+                1,
+                "catches: duplicate merge count wrong",
+            )
+            merged = data_a["findings"][0]
+            self.assertEqual(merged["severity"], "blocking", "catches: duplicate merge failed to promote highest severity")
+            self.assertEqual(merged["location"], "src/auth.py:40-45", "catches: merged line range or path normalization wrong")
+            self.assertEqual(
+                merged["reviewers"],
+                ["gemini-4-neon", "gpt-6.3-astra"],
+                "catches: merged finding dropped reviewer attribution",
+            )
+            self.assertEqual(
+                merged["repro"],
+                "pytest tests/test_webhook.py -k unsigned",
+                "catches: merged finding dropped repro command from one reviewer",
+            )
+            self.assertIn("HMAC verification", merged["why"], "catches: merged finding dropped second reviewer reasoning")
+            self.assertIn("Unverified requests", merged["why"], "catches: merged finding dropped first reviewer reasoning")
+
+            low_finding = [f for f in data_a["findings"] if f["severity"] == "low"]
+            self.assertEqual(len(low_finding), 1, "catches: distinct claim at same file:line was wrongly merged")
+            self.assertIsNone(low_finding[0]["repro"], "catches: absent repro command was not null")
+
+            db_findings = [f for f in data_a["findings"] if f["file"] == "src/db.py"]
+            self.assertEqual(len(db_findings), 2, "catches: same claim at far-apart lines was wrongly merged")
+
+            md = data_a["markdown"]
+            self.assertNotIn("same-family review", md.lower(), "catches: cross-family merge falsely labelled same-family")
+            self.assertIn("**[blocking]** `src/auth.py:40-45`", md, "catches: markdown report missing severity and file:line")
+            self.assertIn("Repro: `pytest tests/test_webhook.py -k unsigned`", md, "catches: markdown missing repro command")
+            self.assertTrue(
+                data_a["receipt"].startswith("wiz-review: PR #42 · "),
+                f"catches: receipt missing required wiz-review prefix: {data_a['receipt']}",
+            )
+            self.assertEqual(
+                md.splitlines()[-1],
+                data_a["receipt"],
+                "catches: markdown report does not end with one-line receipt",
+            )
+
+    def test_select_reviewers_cross_family_and_same_family_fallback(self):
+        self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/merge_findings.py implementation")
+        three_families = models_list_payload([
+            {"harness": "Claude Code", "provider": "claude-code", "models": [{"model": "claude-opus-5-5", "efforts": ["high"]}]},
+            {"harness": "Codex", "provider": "codex", "models": [{"model": "gpt-6.3-astra", "efforts": ["medium", "high"]}]},
+            {"harness": "Antigravity", "provider": "antigravity", "models": [{"model": "gemini-4-neon", "efforts": ["high"]}]},
+        ])
+        res3 = run_cli(
+            ["select-reviewers", "--author-family", "claude", "--models", "-", "--path", ""],
+            stdin_text=json.dumps(three_families),
+        )
+        self.assertEqual(res3.returncode, 0, f"catches: 3-family selection failed: {res3.stderr}")
+        out3 = json.loads(res3.stdout)
+        self.assertFalse(out3["same_family"], "catches: 3-family selection wrongly marked same_family")
+        self.assertIsNone(out3["label"], "catches: 3-family selection set same-family label")
+        self.assertEqual(
+            [r["family"] for r in out3["reviewers"]],
+            ["gpt", "gemini"],
+            "catches: did not pick two other model families distinct from author family",
+        )
+
+        two_families = models_list_payload([
+            {"harness": "Claude Code", "provider": "claude-code", "models": [{"model": "claude-opus-5-5", "efforts": ["high"]}]},
+            {"harness": "Codex", "provider": "codex", "models": [
+                {"model": "gpt-6.3-astra", "efforts": ["high"]},
+                {"model": "gpt-6.2-sol", "efforts": ["medium"]},
+            ]},
+        ])
+        res2 = run_cli(
+            ["select-reviewers", "--author-family", "claude", "--models", "-", "--path", ""],
+            stdin_text=json.dumps(two_families),
+        )
+        self.assertEqual(res2.returncode, 0, f"catches: 2-family selection failed: {res2.stderr}")
+        out2 = json.loads(res2.stdout)
+        self.assertFalse(out2["same_family"], "catches: cross-family reviewer from other installed family marked same_family")
+        self.assertEqual(len(out2["reviewers"]), 2, "catches: did not select two reviewer passes")
+        self.assertTrue(
+            all(r["family"] == "gpt" for r in out2["reviewers"]),
+            "catches: leaked author family into reviewers when other family existed",
+        )
+
+        with tempfile.TemporaryDirectory() as bin_dir:
+            make_fake_cli(bin_dir, "codex")
+            make_fake_cli(bin_dir, "gemini")
+            no_opts = models_list_payload([], state_kind="no_options")
+            res_cli = run_cli(
+                ["select-reviewers", "--author-family", "claude", "--models", "-", "--path", bin_dir],
+                stdin_text=json.dumps(no_opts),
+            )
+            self.assertEqual(res_cli.returncode, 0, f"catches: PATH CLI discovery failed: {res_cli.stderr}")
+            out_cli = json.loads(res_cli.stdout)
+            self.assertFalse(out_cli["same_family"], "catches: PATH other-family CLIs marked same_family")
+            self.assertEqual(
+                {r["family"] for r in out_cli["reviewers"]},
+                {"gpt", "gemini"},
+                "catches: PATH CLIs did not supply other model families",
+            )
+
+        one_family = models_list_payload([
+            {"harness": "Claude Code", "provider": "claude-code", "models": [{"model": "claude-opus-5-5", "efforts": ["high"]}]},
+        ])
+        res1 = run_cli(
+            ["select-reviewers", "--author-family", "claude", "--models", "-", "--path", ""],
+            stdin_text=json.dumps(one_family),
+        )
+        self.assertEqual(res1.returncode, 0, f"catches: single-family fallback failed: {res1.stderr}")
+        out1 = json.loads(res1.stdout)
+        self.assertTrue(out1["same_family"], "catches: single-family fallback missing same_family=true")
+        self.assertEqual(
+            out1["label"],
+            "same-family review",
+            "catches: single-family fallback missing plain 'same-family review' label",
+        )
+
+        same_merge = run_cli(
+            ["merge", "--target", "branch feat/x", "--author-family", "claude", "--input", "-"],
+            stdin_text=json.dumps({
+                "reviewers": [
+                    {
+                        "reviewer": "claude-opus-5-5",
+                        "family": "claude",
+                        "findings": [
+                            {
+                                "severity": "high",
+                                "file": "src/main.py",
+                                "line": 7,
+                                "claim": "Unhandled empty payload",
+                                "why": "Crashes when body is empty.",
+                            }
+                        ],
+                    }
+                ]
+            }),
+        )
+        self.assertEqual(same_merge.returncode, 0, f"catches: same-family merge failed: {same_merge.stderr}")
+        sm = json.loads(same_merge.stdout)
+        self.assertTrue(sm["same_family"], "catches: merge missed same-family detection against author family")
+        self.assertEqual(sm["label"], "same-family review", "catches: merge missing same-family label")
+        self.assertIn("same-family review", sm["markdown"], "catches: markdown report missing same-family review banner")
+        self.assertIn("same-family review", sm["receipt"], "catches: receipt missing same-family review label")
+
+        empty = models_list_payload([], state_kind="no_options")
+        res0 = run_cli(
+            ["select-reviewers", "--author-family", "claude", "--models", "-", "--path", ""],
+            stdin_text=json.dumps(empty),
+        )
+        self.assertEqual(res0.returncode, 2, "catches: zero available reviewers did not fail closed")
+
+    def test_post_gate_requires_exact_yes_and_matching_digest(self):
+        self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/merge_findings.py implementation")
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "merged.json"
+            merged_res = run_cli(
+                ["merge", "--target", "PR #42", "--input", "-", "--output", str(report_path)],
+                stdin_text=json.dumps({
+                    "reviewers": [
+                        {
+                            "reviewer": "gpt-6.3-astra",
+                            "family": "gpt",
+                            "findings": [
+                                {
+                                    "severity": "medium",
+                                    "file": "app.py",
+                                    "line": 12,
+                                    "claim": "Unclosed file descriptor",
+                                    "why": "Use a context manager so the descriptor closes on error.",
+                                }
+                            ],
+                        }
+                    ]
+                }),
+            )
+            self.assertEqual(merged_res.returncode, 0, f"catches: merge setup failed: {merged_res.stderr}")
+            digest = json.loads(merged_res.stdout)["report_digest"]
+
+            preview = run_cli([
+                "post-gate", "--report", str(report_path), "--repo", "openwizdev/OpenWiz", "--pr", "42",
+            ])
+            self.assertEqual(preview.returncode, 0, f"catches: post-gate preview failed: {preview.stderr}")
+            pdata = json.loads(preview.stdout)
+            self.assertFalse(pdata["allowed"], "catches: preview allowed posting without yes")
+            self.assertIsNone(pdata["command"], "catches: preview emitted a gh command without yes")
+            self.assertEqual(pdata["report_digest"], digest, "catches: preview digest mismatch")
+
+            body_out = Path(tmp) / "comment.md"
+            for bad in ("", "y", "Y", "YES", "Yes", "yes ", " yes", "yes please", "no"):
+                refused = run_cli([
+                    "post-gate",
+                    "--report", str(report_path),
+                    "--repo", "openwizdev/OpenWiz",
+                    "--pr", "42",
+                    "--confirm", bad,
+                    "--digest", digest,
+                    "--body-out", str(body_out),
+                ])
+                self.assertEqual(
+                    refused.returncode,
+                    3,
+                    f"catches: non-exact confirmation {bad!r} was not refused",
+                )
+                rdata = json.loads(refused.stdout)
+                self.assertFalse(rdata["allowed"], f"catches: non-exact confirmation {bad!r} set allowed=true")
+                self.assertIsNone(rdata["command"], f"catches: non-exact confirmation {bad!r} emitted command")
+                self.assertFalse(body_out.exists(), f"catches: refused confirmation {bad!r} wrote body-out")
+
+            for label, extra in (
+                ("missing_digest", []),
+                ("stale_digest", ["--digest", "0" * 64]),
+            ):
+                reconf = run_cli([
+                    "post-gate",
+                    "--report", str(report_path),
+                    "--repo", "openwizdev/OpenWiz",
+                    "--pr", "42",
+                    "--confirm", "yes",
+                    "--body-out", str(body_out),
+                    *extra,
+                ])
+                self.assertEqual(reconf.returncode, 3, f"catches: {label} was not refused for reconfirmation")
+                self.assertEqual(json.loads(reconf.stdout)["outcome"], "reconfirm", f"catches: wrong outcome for {label}")
+                self.assertFalse(body_out.exists(), f"catches: {label} wrote body-out")
+
+            sentinel = Path(tmp) / "existing.md"
+            sentinel.write_text("do not overwrite", encoding="utf-8")
+            clash = run_cli([
+                "post-gate",
+                "--report", str(report_path),
+                "--repo", "openwizdev/OpenWiz",
+                "--pr", "42",
+                "--confirm", "yes",
+                "--digest", digest,
+                "--body-out", str(sentinel),
+            ])
+            self.assertEqual(clash.returncode, 2, "catches: --body-out overwrote existing file")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do not overwrite", "catches: existing file mutated")
+
+            bad_repo = run_cli([
+                "post-gate", "--report", str(report_path), "--repo", "--evil", "--pr", "42",
+                "--confirm", "yes", "--digest", digest, "--body-out", str(body_out),
+            ])
+            self.assertEqual(bad_repo.returncode, 2, "catches: flag-like --repo accepted")
+
+            approved = run_cli([
+                "post-gate",
+                "--report", str(report_path),
+                "--repo", "openwizdev/OpenWiz",
+                "--pr", "42",
+                "--confirm", "yes",
+                "--digest", digest,
+                "--body-out", str(body_out),
+            ])
+            self.assertEqual(approved.returncode, 0, f"catches: exact yes failed: {approved.stderr}")
+            adata = json.loads(approved.stdout)
+            self.assertTrue(adata["allowed"], "catches: exact yes did not allow posting")
+            self.assertEqual(
+                adata["command"],
+                ["gh", "pr", "comment", "42", "--repo", "openwizdev/OpenWiz", "--body-file", str(body_out)],
+                "catches: emitted command drifted from single gh pr comment argv",
+            )
+            self.assertEqual(
+                body_out.read_text(encoding="utf-8"),
+                pdata["comment_body"],
+                "catches: written comment body differs from previewed comment body",
+            )
+
+    def test_secret_exclusions_and_secret_path_refusal(self):
+        self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/merge_findings.py implementation")
+        paths = [
+            "src/app.py",
+            "tests/test_app.py",
+            ".env",
+            ".env.local",
+            ".envrc",
+            "config/.env-prod",
+            "auth/credentials.json",
+            "ci/api_token.txt",
+            "secrets/tls.key",
+            "certs/ca.pem",
+            ".npmrc",
+            ".netrc",
+            "config/hosts.yml",
+        ]
+        res = run_cli(["filter-files", "--input", "-"], stdin_text="\n".join(paths) + "\n")
+        self.assertEqual(res.returncode, 0, f"catches: filter-files failed: {res.stderr}")
+        out = json.loads(res.stdout)
+        self.assertEqual(out["files"], ["src/app.py", "tests/test_app.py"], "catches: secret files leaked into review list")
+        self.assertEqual(len(out["excluded_secrets"]), 11, "catches: secret files missing from excluded_secrets")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            secret = Path(tmp) / ".env.local"
+            secret.write_text('{"reviewers":[]}', encoding="utf-8")
+            link = Path(tmp) / "innocent.json"
+            os.symlink(secret, link)
+            for p in (secret, link):
+                r_in = run_cli(["merge", "--target", "PR #1", "--input", str(p)])
+                self.assertEqual(r_in.returncode, 2, f"catches: secret input path {p.name} was not refused")
+                self.assertEqual(r_in.stdout.strip(), "", "catches: refused secret read emitted stdout payload")
+
+            r_out = run_cli(
+                ["merge", "--target", "PR #1", "--input", "-", "--output", str(secret)],
+                stdin_text='{"reviewers":[]}',
+            )
+            self.assertEqual(r_out.returncode, 2, "catches: secret --output path was not refused")
+            self.assertEqual(secret.read_text(encoding="utf-8"), '{"reviewers":[]}', "catches: secret file was overwritten")
+
+    def test_error_paths_atomic_output_and_zero_findings(self):
+        self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/merge_findings.py implementation")
+        zero = run_cli(
+            ["merge", "--target", "PR #99", "--input", "-"],
+            stdin_text=json.dumps({"reviewers": [{"reviewer": "gpt-6.3-astra", "family": "gpt", "findings": []}]}),
+        )
+        self.assertEqual(zero.returncode, 0, f"catches: valid zero-findings review failed: {zero.stderr}")
+        zdata = json.loads(zero.stdout)
+        self.assertEqual(zdata["findings"], [], "catches: zero findings returned non-empty list")
+        self.assertIn("No findings.", zdata["markdown"], "catches: zero findings missing No findings marker")
+        self.assertIn("0 findings", zdata["receipt"], "catches: zero findings receipt count wrong")
+
+        bad_cases = [
+            ("malformed_json", "{not json"),
+            ("duplicate_keys", '{"reviewers": [], "reviewers": []}'),
+            ("unknown_severity", json.dumps({"reviewers": [{"reviewer": "a", "family": "gpt", "findings": [
+                {"severity": "urgent", "file": "a.py", "line": 1, "claim": "c", "why": "w"}
+            ]}]})),
+            ("bool_line", json.dumps({"reviewers": [{"reviewer": "a", "family": "gpt", "findings": [
+                {"severity": "high", "file": "a.py", "line": True, "claim": "c", "why": "w"}
+            ]}]})),
+            ("inverted_range", json.dumps({"reviewers": [{"reviewer": "a", "family": "gpt", "findings": [
+                {"severity": "high", "file": "a.py", "start_line": 10, "end_line": 5, "claim": "c", "why": "w"}
+            ]}]})),
+            ("path_traversal", json.dumps({"reviewers": [{"reviewer": "a", "family": "gpt", "findings": [
+                {"severity": "high", "file": "../secret.py", "line": 1, "claim": "c", "why": "w"}
+            ]}]})),
+            ("empty_claim", json.dumps({"reviewers": [{"reviewer": "a", "family": "gpt", "findings": [
+                {"severity": "high", "file": "a.py", "line": 1, "claim": "   ", "why": "w"}
+            ]}]})),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "merged.json"
+            out_file.write_text('{"preserved": true}', encoding="utf-8")
+            for label, payload in bad_cases:
+                res = run_cli(["merge", "--target", "PR #99", "--input", "-", "--output", str(out_file)], stdin_text=payload)
+                self.assertNotEqual(res.returncode, 0, f"catches: invalid input {label} exited 0")
+                self.assertEqual(
+                    out_file.read_text(encoding="utf-8"),
+                    '{"preserved": true}',
+                    f"catches: failed run {label} corrupted existing --output",
+                )
+
+            retry = run_cli(
+                ["merge", "--target", "PR #99", "--input", "-", "--output", str(out_file)],
+                stdin_text=json.dumps({"reviewers": [{"reviewer": "gpt-6.3-astra", "family": "gpt", "findings": []}]}),
+            )
+            self.assertEqual(retry.returncode, 0, f"catches: valid retry after failure did not succeed: {retry.stderr}")
+            self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["target"], "PR #99", "catches: retry did not update output")

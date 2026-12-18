@@ -85,6 +85,28 @@ SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_FAMILY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
 DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+UNICODE_OP_TABLE = str.maketrans({
+    "\u2264": "<=",
+    "\u2266": "<=",
+    "\u2a7d": "<=",
+    "\u2265": ">=",
+    "\u2267": ">=",
+    "\u2a7e": ">=",
+    "\u2260": "!=",
+    "\u2261": "===",
+    "\u2262": "!==",
+    "\uff1c": "<",
+    "\uff1e": ">",
+    "\u226e": ">=",
+    "\u226f": "<=",
+    "\u2270": ">",
+    "\u2271": "<",
+    "\uff1d": "=",
+    "\u00ac": "!",
+    "\u2227": "&&",
+    "\u2228": "||",
+    "\u2212": "-",
+})
 CLAIM_PART_RE = re.compile(r"===|!==|<=|>=|==|!=|&&|\|\||!(?=[a-z_(])|[<>]|(?<![a-z0-9_])-[0-9]+(?:\.[0-9]+)?|[a-z0-9_]+")
 WORD_RE = re.compile(r"[a-z0-9_]+")
 SYM_OP_RE = re.compile(r"===|!==|<=|>=|==|!=|&&|\|\||!(?=[a-z_(])|[<>]")
@@ -142,19 +164,32 @@ def refuse_io_collision(input_sources, dest_path, input_label, dest_label):
     if not dest_path:
         return
     dest_real = os.path.realpath(dest_path)
-    dest_exists = os.path.exists(dest_path)
+    try:
+        dest_stat = os.stat(dest_path)
+    except OSError:
+        dest_stat = None
     for src in input_sources:
-        if not src or src == "-":
+        if not src:
+            continue
+        if src == "-":
+            if dest_stat is not None:
+                try:
+                    stdin_stat = os.fstat(sys.stdin.fileno())
+                except (OSError, ValueError, AttributeError):
+                    stdin_stat = None
+                if stdin_stat is not None and stat.S_ISREG(stdin_stat.st_mode) and os.path.samestat(stdin_stat, dest_stat):
+                    raise Refusal(f"{dest_label} path collides with redirected stdin {input_label} file: {dest_path}")
             continue
         src_real = os.path.realpath(src)
         if src_real == dest_real:
             raise Refusal(f"{dest_label} path collides with {input_label} path: {dest_path}")
-        if dest_exists and os.path.exists(src):
+        if dest_stat is not None:
             try:
-                if os.path.samefile(src, dest_path):
-                    raise Refusal(f"{dest_label} path collides with {input_label} file: {dest_path}")
+                src_stat = os.stat(src)
             except OSError:
-                pass
+                src_stat = None
+            if src_stat is not None and os.path.samestat(src_stat, dest_stat):
+                raise Refusal(f"{dest_label} path collides with {input_label} file: {dest_path}")
 
 
 def normalize_rel_path(raw_path, allow_empty=False):
@@ -509,18 +544,22 @@ def clean_single_line(value, label):
     return collapsed
 
 
+def normalize_claim_text(claim):
+    return claim.translate(UNICODE_OP_TABLE).lower()
+
+
 def canonical_claim(claim):
-    return " ".join(CLAIM_PART_RE.findall(claim.lower()))
+    return " ".join(CLAIM_PART_RE.findall(normalize_claim_text(claim)))
 
 
 def claim_tokens(claim):
-    parts = CLAIM_PART_RE.findall(claim.lower())
+    parts = CLAIM_PART_RE.findall(normalize_claim_text(claim))
     tokens = [t for t in parts if t not in STOP_WORDS]
     return set(tokens) if tokens else set(parts)
 
 
 def claim_operators(claim):
-    low = claim.lower()
+    low = normalize_claim_text(claim)
     ops = set(SYM_OP_RE.findall(low))
     for pattern, symbol in WORD_OPS:
         if pattern.search(low):
@@ -530,11 +569,11 @@ def claim_operators(claim):
 
 
 def claim_comparisons(claim):
-    return frozenset(CMP_TRIPLE_RE.findall(claim.lower()))
+    return frozenset(CMP_TRIPLE_RE.findall(normalize_claim_text(claim)))
 
 
 def claim_numbers(claim):
-    return frozenset(NUM_RE.findall(claim.lower()))
+    return frozenset(NUM_RE.findall(normalize_claim_text(claim)))
 
 
 def has_opposing_terms(words_a, words_b):
@@ -619,7 +658,7 @@ def parse_finding(raw, reviewer_name):
         "claim": claim,
         "canonical_claim": canonical_claim(claim),
         "tokens": claim_tokens(claim),
-        "words": frozenset(WORD_RE.findall(claim.lower())),
+        "words": frozenset(WORD_RE.findall(normalize_claim_text(claim))),
         "operators": claim_operators(claim),
         "comparisons": claim_comparisons(claim),
         "numbers": claim_numbers(claim),

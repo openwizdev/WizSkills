@@ -158,7 +158,7 @@ class WizReviewMergeTest(unittest.TestCase):
             md = data_a["markdown"]
             self.assertNotIn("same-family review", md.lower(), "catches: cross-family merge falsely labelled same-family")
             self.assertIn("**[blocking]** `src/auth.py:40-45`", md, "catches: markdown report missing severity and file:line")
-            self.assertIn("Repro: `pytest tests/test_webhook.py -k unsigned`", md, "catches: markdown missing repro command")
+            self.assertIn("  - Repro:\n    ```sh\n    pytest tests/test_webhook.py -k unsigned\n    ```", md, "catches: R4 markdown missing whitespace-preserving fenced repro block")
             self.assertTrue(
                 data_a["receipt"].startswith("wiz-review: PR #42 · "),
                 f"catches: receipt missing required wiz-review prefix: {data_a['receipt']}",
@@ -168,6 +168,143 @@ class WizReviewMergeTest(unittest.TestCase):
                 data_a["receipt"],
                 "catches: markdown report does not end with one-line receipt",
             )
+
+    def test_preserves_opposite_comparisons_and_verbatim_repro_whitespace(self):
+        self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/merge_findings.py implementation")
+        with tempfile.TemporaryDirectory() as tmp:
+            r1 = Path(tmp) / "r1.json"
+            r2 = Path(tmp) / "r2.json"
+            r1.write_text(json.dumps({
+                "reviewer": "claude-opus-5-5",
+                "family": "claude",
+                "findings": [
+                    {
+                        "severity": "high",
+                        "file": "a.py",
+                        "line": 5,
+                        "claim": "Parser accepts values < 0",
+                        "why": "Negative inputs should fail validation.",
+                        "repro": "verify 'a  b'",
+                    },
+                    {
+                        "severity": "medium",
+                        "file": "a.py",
+                        "line": 20,
+                        "claim": "Handler accepts values <= 10",
+                        "why": "Lower boundary is off by one.",
+                    },
+                    {
+                        "severity": "medium",
+                        "file": "a.py",
+                        "line": 30,
+                        "claim": "Status check uses == 200",
+                        "why": "Only checks equality against 200.",
+                    },
+                    {
+                        "severity": "medium",
+                        "file": "a.py",
+                        "line": 40,
+                        "claim": "Parser accepts values below 0",
+                        "why": "Negative numbers bypass guard.",
+                    },
+                    {
+                        "severity": "medium",
+                        "file": "a.py",
+                        "line": 50,
+                        "claim": "Handler allows empty token",
+                        "why": "Empty bearer header passes auth.",
+                    },
+                    {
+                        "severity": "medium",
+                        "file": "a.py",
+                        "line": 60,
+                        "claim": "Returns status 401 on expired key",
+                        "why": "Client expects 403.",
+                    },
+                    {
+                        "severity": "low",
+                        "file": "a.py",
+                        "line": 70,
+                        "claim": "Missing signature check on hook",
+                        "why": "Hook accepts unsigned bodies.",
+                        "repro": "printf 'x   y\tz'\necho ```done```",
+                    },
+                ],
+            }), encoding="utf-8")
+            r2.write_text(json.dumps({
+                "reviewer": "gemini-4-neon",
+                "family": "gemini",
+                "findings": [
+                    {
+                        "severity": "high",
+                        "file": "a.py",
+                        "line": 5,
+                        "claim": "Parser accepts values > 0",
+                        "why": "Positive inputs above limit should fail validation.",
+                    },
+                    {
+                        "severity": "high",
+                        "file": "a.py",
+                        "line": 5,
+                        "claim": "Values < 0 accepted by parser",
+                        "why": "Duplicate of negative-input acceptance.",
+                    },
+                    {
+                        "severity": "medium",
+                        "file": "a.py",
+                        "line": 20,
+                        "claim": "Handler accepts values >= 10",
+                        "why": "Upper boundary is off by one.",
+                    },
+                    {
+                        "severity": "medium",
+                        "file": "a.py",
+                        "line": 30,
+                        "claim": "Status check uses != 200",
+                        "why": "Inverts success condition.",
+                    },
+                    {
+                        "severity": "medium",
+                        "file": "a.py",
+                        "line": 40,
+                        "claim": "Parser accepts values above 0",
+                        "why": "Positive numbers bypass guard.",
+                    },
+                    {
+                        "severity": "medium",
+                        "file": "a.py",
+                        "line": 50,
+                        "claim": "Handler rejects empty token",
+                        "why": "Health check sends no token.",
+                    },
+                    {
+                        "severity": "medium",
+                        "file": "a.py",
+                        "line": 60,
+                        "claim": "Returns status 500 on expired key",
+                        "why": "Unhandled exception turns into 500.",
+                    },
+                ],
+            }), encoding="utf-8")
+
+            res = run_cli(["merge", "--target", "PR #1", "--author-family", "gpt", "--input", str(r1), "--input", str(r2)])
+            self.assertEqual(res.returncode, 0, f"catches: R3/R4 merge failed: {res.stderr}")
+            data = json.loads(res.stdout)
+            self.assertEqual(
+                data["summary"]["duplicates_merged"],
+                1,
+                "catches: R3 opposite comparison/operator/polarity/numeric claims wrongly merged or genuine < 0 duplicate failed to merge",
+            )
+            self.assertEqual(len(data["findings"]), 13, "catches: R3 dropped opposite claims at same line")
+            line5 = [f for f in data["findings"] if f["start_line"] == 5]
+            self.assertEqual(len(line5), 2, "catches: R3 merged '< 0' and '> 0' claims at a.py:5")
+            lt_finding = [f for f in line5 if "< 0" in f["claim"]][0]
+            self.assertEqual(lt_finding["duplicate_count"], 1, "catches: R3 genuine '< 0' duplicate did not merge")
+            self.assertEqual(lt_finding["repro"], "verify 'a  b'", "catches: R4 collapsed repeated spaces in quoted repro")
+            self.assertIn("    verify 'a  b'\n", data["markdown"], "catches: R4 markdown collapsed repeated spaces in repro")
+            line70 = [f for f in data["findings"] if f["start_line"] == 70][0]
+            self.assertEqual(line70["repro"], "printf 'x   y\tz'\necho ```done```", "catches: R4 mangled tabs/newlines/backticks in repro")
+            self.assertIn("    ````sh\n    printf 'x   y\tz'\n    echo ```done```\n    ````", data["markdown"], "catches: R4 unsafe fence for backticks/multiline repro")
 
     def test_select_reviewers_cross_family_and_same_family_fallback(self):
         self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/merge_findings.py implementation")
@@ -302,7 +439,7 @@ class WizReviewMergeTest(unittest.TestCase):
                 }),
             )
             self.assertEqual(merged_res.returncode, 0, f"catches: merge setup failed: {merged_res.stderr}")
-            digest = json.loads(merged_res.stdout)["report_digest"]
+            body_only_digest = json.loads(merged_res.stdout)["report_digest"]
 
             preview = run_cli([
                 "post-gate", "--report", str(report_path), "--repo", "openwizdev/OpenWiz", "--pr", "42",
@@ -311,7 +448,9 @@ class WizReviewMergeTest(unittest.TestCase):
             pdata = json.loads(preview.stdout)
             self.assertFalse(pdata["allowed"], "catches: preview allowed posting without yes")
             self.assertIsNone(pdata["command"], "catches: preview emitted a gh command without yes")
-            self.assertEqual(pdata["report_digest"], digest, "catches: preview digest mismatch")
+            self.assertIn("preview_digest", pdata, "catches: R2 preview missing destination-bound preview_digest")
+            digest = pdata["preview_digest"]
+            self.assertNotEqual(digest, body_only_digest, "catches: R2 preview digest equals body-only digest without destination binding")
 
             body_out = Path(tmp) / "comment.md"
             for bad in ("", "y", "Y", "YES", "Yes", "yes ", " yes", "yes please", "no"):
@@ -337,6 +476,7 @@ class WizReviewMergeTest(unittest.TestCase):
             for label, extra in (
                 ("missing_digest", []),
                 ("stale_digest", ["--digest", "0" * 64]),
+                ("body_only_digest", ["--digest", body_only_digest]),
             ):
                 reconf = run_cli([
                     "post-gate",
@@ -347,9 +487,58 @@ class WizReviewMergeTest(unittest.TestCase):
                     "--body-out", str(body_out),
                     *extra,
                 ])
-                self.assertEqual(reconf.returncode, 3, f"catches: {label} was not refused for reconfirmation")
+                self.assertEqual(reconf.returncode, 3, f"catches: R2 {label} was not refused for reconfirmation")
                 self.assertEqual(json.loads(reconf.stdout)["outcome"], "reconfirm", f"catches: wrong outcome for {label}")
                 self.assertFalse(body_out.exists(), f"catches: {label} wrote body-out")
+
+            wrong_pr = run_cli([
+                "post-gate",
+                "--report", str(report_path),
+                "--repo", "openwizdev/OpenWiz",
+                "--pr", "43",
+                "--confirm", "yes",
+                "--digest", digest,
+                "--body-out", str(body_out),
+            ])
+            self.assertNotEqual(wrong_pr.returncode, 0, "catches: R2 PR #42 preview digest accepted for PR #43")
+            self.assertFalse(body_out.exists(), "catches: R2 wrong --pr wrote body-out")
+
+            wrong_repo = run_cli([
+                "post-gate",
+                "--report", str(report_path),
+                "--repo", "openwizdev/WizSkills",
+                "--pr", "42",
+                "--confirm", "yes",
+                "--digest", digest,
+                "--body-out", str(body_out),
+            ])
+            self.assertEqual(wrong_repo.returncode, 3, "catches: R2 preview digest accepted for different --repo")
+            self.assertFalse(body_out.exists(), "catches: R2 wrong --repo wrote body-out")
+
+            branch_report = Path(tmp) / "branch_merged.json"
+            br_merge = run_cli(
+                ["merge", "--target", "branch feat/x", "--input", "-", "--output", str(branch_report)],
+                stdin_text=json.dumps({"reviewers": [{"reviewer": "gpt-6.3-astra", "family": "gpt", "findings": []}]}),
+            )
+            self.assertEqual(br_merge.returncode, 0, f"catches: branch merge setup failed: {br_merge.stderr}")
+            br_prev = run_cli(["post-gate", "--report", str(branch_report), "--repo", "openwizdev/WizSkills", "--pr", "1"])
+            self.assertEqual(br_prev.returncode, 0, f"catches: branch post-gate preview failed: {br_prev.stderr}")
+            br_digest = json.loads(br_prev.stdout)["preview_digest"]
+            br_replay = run_cli([
+                "post-gate", "--report", str(branch_report), "--repo", "openwizdev/WizSkills", "--pr", "2",
+                "--confirm", "yes", "--digest", br_digest, "--body-out", str(body_out),
+            ])
+            self.assertEqual(br_replay.returncode, 3, "catches: R2 branch report preview digest replayed to another --pr")
+            self.assertFalse(body_out.exists(), "catches: R2 branch replay wrote body-out")
+
+            repo_target_report = Path(tmp) / "repo_target.json"
+            rt_merge = run_cli(
+                ["merge", "--target", "openwizdev/OpenWiz#42", "--input", "-", "--output", str(repo_target_report)],
+                stdin_text=json.dumps({"reviewers": [{"reviewer": "gpt-6.3-astra", "family": "gpt", "findings": []}]}),
+            )
+            self.assertEqual(rt_merge.returncode, 0, f"catches: repo-target merge setup failed: {rt_merge.stderr}")
+            rt_mismatch = run_cli(["post-gate", "--report", str(repo_target_report), "--repo", "openwizdev/WizSkills", "--pr", "42"])
+            self.assertEqual(rt_mismatch.returncode, 2, "catches: R2 report targeting openwizdev/OpenWiz#42 allowed preview for openwizdev/WizSkills")
 
             sentinel = Path(tmp) / "existing.md"
             sentinel.write_text("do not overwrite", encoding="utf-8")
@@ -425,7 +614,10 @@ class WizReviewMergeTest(unittest.TestCase):
             ".env",
             ".env.local",
             ".envrc",
+            ".envprod",
             "config/.env-prod",
+            "config/.env_backup",
+            ".envdir/notes.txt",
             "auth/credentials.json",
             "ci/api_token.txt",
             "secrets/tls.key",
@@ -437,25 +629,35 @@ class WizReviewMergeTest(unittest.TestCase):
         res = run_cli(["filter-files", "--input", "-"], stdin_text="\n".join(paths) + "\n")
         self.assertEqual(res.returncode, 0, f"catches: filter-files failed: {res.stderr}")
         out = json.loads(res.stdout)
-        self.assertEqual(out["files"], ["src/app.py", "tests/test_app.py"], "catches: secret files leaked into review list")
-        self.assertEqual(len(out["excluded_secrets"]), 11, "catches: secret files missing from excluded_secrets")
+        self.assertEqual(out["files"], ["src/app.py", "tests/test_app.py"], "catches: R1 secret files (.env*) leaked into review list")
+        self.assertEqual(len(out["excluded_secrets"]), 14, "catches: R1 secret files missing from excluded_secrets")
 
         with tempfile.TemporaryDirectory() as tmp:
             secret = Path(tmp) / ".env.local"
             secret.write_text('{"reviewers":[]}', encoding="utf-8")
+            envprod = Path(tmp) / ".envprod"
+            envprod.write_text('{"reviewers":[]}', encoding="utf-8")
+            nested_dir = Path(tmp) / "config"
+            nested_dir.mkdir()
+            env_backup = nested_dir / ".env_backup"
+            env_backup.write_text('{"reviewers":[]}', encoding="utf-8")
             link = Path(tmp) / "innocent.json"
-            os.symlink(secret, link)
-            for p in (secret, link):
+            os.symlink(env_backup, link)
+            for p in (secret, envprod, env_backup, link):
                 r_in = run_cli(["merge", "--target", "PR #1", "--input", str(p)])
-                self.assertEqual(r_in.returncode, 2, f"catches: secret input path {p.name} was not refused")
+                self.assertEqual(r_in.returncode, 2, f"catches: R1 secret input path {p} was not refused")
                 self.assertEqual(r_in.stdout.strip(), "", "catches: refused secret read emitted stdout payload")
+                r_mod = run_cli(["select-reviewers", "--author-family", "claude", "--models", str(p), "--path", ""])
+                self.assertEqual(r_mod.returncode, 2, f"catches: R1 secret --models path {p} was not refused")
+                r_rep = run_cli(["post-gate", "--report", str(p), "--repo", "openwizdev/WizSkills", "--pr", "1"])
+                self.assertEqual(r_rep.returncode, 2, f"catches: R1 secret --report path {p} was not refused")
 
             r_out = run_cli(
-                ["merge", "--target", "PR #1", "--input", "-", "--output", str(secret)],
-                stdin_text='{"reviewers":[]}',
+                ["merge", "--target", "PR #1", "--input", "-", "--output", str(envprod)],
+                stdin_text='{"reviewers":[{"reviewer":"gpt-6.3-astra","family":"gpt","findings":[]}]}',
             )
-            self.assertEqual(r_out.returncode, 2, "catches: secret --output path was not refused")
-            self.assertEqual(secret.read_text(encoding="utf-8"), '{"reviewers":[]}', "catches: secret file was overwritten")
+            self.assertEqual(r_out.returncode, 2, "catches: R1 secret --output .envprod path was not refused")
+            self.assertEqual(envprod.read_text(encoding="utf-8"), '{"reviewers":[]}', "catches: R1 secret file was overwritten")
 
     def test_error_paths_atomic_output_and_zero_findings(self):
         self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/merge_findings.py implementation")
@@ -510,3 +712,14 @@ class WizReviewMergeTest(unittest.TestCase):
             )
             self.assertEqual(retry.returncode, 0, f"catches: valid retry after failure did not succeed: {retry.stderr}")
             self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["target"], "PR #99", "catches: retry did not update output")
+
+            src_r1 = Path(tmp) / "r1.json"
+            original_r1 = json.dumps({"reviewer": "gpt-6.3-astra", "family": "gpt", "findings": []})
+            src_r1.write_text(original_r1, encoding="utf-8")
+            hardlink_r1 = Path(tmp) / "r1_alias.json"
+            os.link(src_r1, hardlink_r1)
+            rel_r1 = os.path.join(tmp, ".", "r1.json")
+            for label, target_out in (("same_path", str(src_r1)), ("dot_alias", rel_r1), ("hardlink", str(hardlink_r1))):
+                coll = run_cli(["merge", "--target", "PR #99", "--input", str(src_r1), "--output", target_out])
+                self.assertEqual(coll.returncode, 2, f"catches: R5 input/output collision ({label}) was not refused")
+                self.assertEqual(src_r1.read_text(encoding="utf-8"), original_r1, f"catches: R5 collision ({label}) destroyed reviewer input")

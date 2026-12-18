@@ -34,6 +34,7 @@ class WizReviewFrontmatterTest(unittest.TestCase):
             "select-reviewers",
             "filter-files",
             "post-gate",
+            "preview_digest",
             "yes",
             ".env*",
             "*credentials*",

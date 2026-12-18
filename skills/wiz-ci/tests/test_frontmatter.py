@@ -27,7 +27,7 @@ class WizCiFrontmatterTest(unittest.TestCase):
         self.assertNotIn("Not built yet", body, "catches: stub placeholder left in SKILL.md")
         self.assertIn(SOURCE_LINE, body.splitlines(), "catches: missing required OpenWiz source line")
         for needle in (
-            "../hill-climb/SKILL.md",
+            "[`hill-climb`]",
             "gh run list --json",
             "10%",
             "at least 3 runs",

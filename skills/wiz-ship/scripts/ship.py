@@ -74,6 +74,16 @@ PASSTHROUGH_ENV = (
     'GH_REPO',
 )
 
+TEMPO_PATH_ENV_KEYS = (
+    'XDG_STATE_HOME',
+    'OPENWIZ_STATE_DIR',
+    'LAUNCH_FLEET_STATE_DIR',
+    'LAUNCH_FLEET_RUNS',
+    'LAUNCH_FLEET_COSTS',
+    'LAUNCH_FLEET_FLEET_MD',
+    'LAUNCH_FLEET_HOME',
+)
+
 
 def strict_json_loads(text):
     def no_dups(pairs):
@@ -286,8 +296,10 @@ def load_tickets(path_arg):
         raw = read_regular_text(path_arg, 'tickets')
     data = strict_json_loads(raw)
     spec_num = None
+    plan_meta = {}
     if isinstance(data, dict):
         spec_num = extract_spec_number(data)
+        plan_meta = {k: v for k, v in data.items() if k != 'tickets'}
         rows = data.get('tickets')
     elif isinstance(data, list):
         rows = data
@@ -321,6 +333,7 @@ def load_tickets(path_arg):
             'title': title,
             'state': state.upper(),
             'blocked_by': blockers,
+            'raw': entry,
         })
 
     by_number = {t['number']: t['state'] for t in tickets}
@@ -336,7 +349,7 @@ def load_tickets(path_arg):
         t for t in tickets
         if t['state'] != 'CLOSED' and not any(blocker_is_open(b) for b in t['blocked_by'])
     ]
-    return spec_num, tickets, ready
+    return spec_num, tickets, ready, plan_meta
 
 
 def resolve_host(host_arg, state_file_arg):
@@ -391,40 +404,73 @@ def real_tempo_state_dir(env):
     return Path.home() / '.local' / 'state' / 'launch-fleet'
 
 
+def validate_tempo_env_paths(base_env, gate_script):
+    if is_secret_path(gate_script):
+        raise PermissionError('tempo: secret path refused')
+    for key in TEMPO_PATH_ENV_KEYS:
+        raw = base_env.get(key, '')
+        if not raw:
+            continue
+        target = Path(raw)
+        if is_secret_path(target):
+            raise PermissionError(f'tempo: secret path refused ({key})')
+        if target.is_symlink():
+            raise PermissionError(f'tempo: symlink path refused ({key})')
+    src_state = real_tempo_state_dir(base_env)
+    if is_secret_path(src_state) or src_state.is_symlink():
+        raise PermissionError('tempo: secret path refused')
+    if src_state.is_dir():
+        candidates = [
+            src_state / 'runs.json',
+            src_state / 'costs.jsonl',
+            src_state / 'tempo',
+            src_state / 'tempo' / 'events.jsonl',
+        ]
+        candidates.extend(sorted(src_state.glob('runs-*.json')))
+        for candidate in candidates:
+            if candidate.is_symlink() or is_secret_path(candidate):
+                raise PermissionError('tempo: secret path refused')
+
+
 def stage_isolated_tempo_env(base_env, tmp_dir):
     isolated = dict(base_env)
     src_state = real_tempo_state_dir(base_env)
     dst_state = Path(tmp_dir) / 'state'
     dst_state.mkdir(parents=True, exist_ok=True)
-    if src_state.is_dir():
+    if src_state.is_dir() and not src_state.is_symlink() and not is_secret_path(src_state):
         for name in ('runs.json', 'costs.jsonl'):
             src = src_state / name
-            if src.is_file() and not src.is_symlink():
+            if src.is_file() and not src.is_symlink() and not is_secret_path(src):
                 shutil.copy2(src, dst_state / name)
         for extra in sorted(src_state.glob('runs-*.json')):
-            if extra.is_file() and not extra.is_symlink():
+            if extra.is_file() and not extra.is_symlink() and not is_secret_path(extra):
                 shutil.copy2(extra, dst_state / extra.name)
         src_events = src_state / 'tempo' / 'events.jsonl'
-        if src_events.is_file() and not src_events.is_symlink():
+        if src_events.is_file() and not src_events.is_symlink() and not is_secret_path(src_events):
             (dst_state / 'tempo').mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_events, dst_state / 'tempo' / 'events.jsonl')
     isolated['LAUNCH_FLEET_STATE_DIR'] = str(dst_state)
     if 'LAUNCH_FLEET_RUNS' in base_env:
         src_runs = Path(base_env['LAUNCH_FLEET_RUNS'])
         dst_runs = dst_state / 'explicit-runs.json'
-        if src_runs.is_file() and not src_runs.is_symlink():
+        if src_runs.is_file() and not src_runs.is_symlink() and not is_secret_path(src_runs):
             shutil.copy2(src_runs, dst_runs)
             isolated['LAUNCH_FLEET_RUNS'] = str(dst_runs)
     if 'LAUNCH_FLEET_COSTS' in base_env:
         src_costs = Path(base_env['LAUNCH_FLEET_COSTS'])
         dst_costs = dst_state / 'explicit-costs.jsonl'
-        if src_costs.is_file() and not src_costs.is_symlink():
+        if src_costs.is_file() and not src_costs.is_symlink() and not is_secret_path(src_costs):
             shutil.copy2(src_costs, dst_costs)
             isolated['LAUNCH_FLEET_COSTS'] = str(dst_costs)
     return isolated
 
 
 def run_tempo_gate(candidate_tickets, spec_num, fleet_path, gate_script, timeout, mutate_state=False):
+    base_env = {k: os.environ[k] for k in PASSTHROUGH_ENV if k in os.environ}
+    if fleet_path is not None and 'LAUNCH_FLEET_FLEET_MD' not in base_env:
+        base_env['LAUNCH_FLEET_FLEET_MD'] = str(fleet_path.resolve())
+    validate_tempo_env_paths(base_env, gate_script)
+
     if not candidate_tickets:
         return [], []
     lines = []
@@ -432,10 +478,6 @@ def run_tempo_gate(candidate_tickets, spec_num, fleet_path, gate_script, timeout
     for ticket in candidate_tickets:
         lines.append(f"start #{ticket['number']}: {ticket['title']}{suffix}\n")
     stdin_payload = ''.join(lines)
-
-    base_env = {k: os.environ[k] for k in PASSTHROUGH_ENV if k in os.environ}
-    if fleet_path is not None and 'LAUNCH_FLEET_FLEET_MD' not in base_env:
-        base_env['LAUNCH_FLEET_FLEET_MD'] = str(fleet_path.resolve())
 
     def invoke(run_env):
         try:
@@ -496,14 +538,16 @@ def format_one_line_receipt(what, counts, models):
     return f'wiz-ship: {what} · {counts} · {models_text}'
 
 
-def compute_plan_digest(spec_num, tickets, ready_numbers, admitted_tickets, host, review_family, agent_limit, tempo_held, tempo_holds):
+def compute_plan_digest(spec_num, plan_meta, tickets, ready_numbers, admitted_tickets, host, review_family, models, agent_limit, tempo_held, tempo_holds):
     canonical = {
         'spec': spec_num,
-        'tickets': [[t['number'], t['state']] for t in sorted(tickets, key=lambda x: x['number'])],
+        'meta': plan_meta,
+        'tickets': [t['raw'] for t in sorted(tickets, key=lambda x: x['number'])],
         'ready_tickets': ready_numbers,
         'admitted_tickets': admitted_tickets,
         'host': host,
         'review_family': review_family,
+        'models': models,
         'agent_limit': agent_limit,
         'tempo_held': tempo_held,
         'tempo_holds': tempo_holds,
@@ -513,7 +557,7 @@ def compute_plan_digest(spec_num, tickets, ready_numbers, admitted_tickets, host
 
 
 def build_plan(args, mutate_state=False):
-    spec_num, tickets, ready = load_tickets(args.tickets)
+    spec_num, tickets, ready, plan_meta = load_tickets(args.tickets)
     if args.spec is not None:
         if not SPEC_RE.fullmatch(args.spec):
             raise argparse.ArgumentTypeError('spec must be a positive integer')
@@ -554,8 +598,8 @@ def build_plan(args, mutate_state=False):
     counts = f'{ticket_count} tickets, {agent_count} agents'
     receipt = format_one_line_receipt(what, counts, fleet_info['models'])
     plan_digest = compute_plan_digest(
-        spec_num, tickets, ready_numbers, admitted_tickets, host,
-        review_family, agent_limit, tempo_held, tempo_holds,
+        spec_num, plan_meta, tickets, ready_numbers, admitted_tickets, host,
+        review_family, fleet_info['models'], agent_limit, tempo_held, tempo_holds,
     )
 
     return {
@@ -715,7 +759,7 @@ def cmd_consent(args):
             print(out['receipt'])
         return 3
 
-    if args.plan_digest is not None and args.plan_digest != preview['plan_digest']:
+    if not args.plan_digest or args.plan_digest != preview['plan_digest']:
         out = {
             **preview,
             'outcome': 'reconfirm',
@@ -728,17 +772,20 @@ def cmd_consent(args):
         else:
             print(out['card'])
             print(f"Plan digest: {out['plan_digest']}")
-            print('Reconfirm: plan changed since preview; nothing started.')
+            print('Reconfirm: plan digest required and must match preview; nothing started.')
             print(out['receipt'])
         return 3
 
     try:
         plan = build_plan(args, mutate_state=True)
+    except PermissionError as err:
+        print(f'wiz-ship: {err}', file=sys.stderr)
+        return 2
     except (ValueError, OSError) as err:
         print(f'wiz-ship: {err}', file=sys.stderr)
         return 1
 
-    if args.plan_digest is not None and args.plan_digest != plan['plan_digest']:
+    if args.plan_digest != plan['plan_digest']:
         out = {
             **plan,
             'outcome': 'reconfirm',

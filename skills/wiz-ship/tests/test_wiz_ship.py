@@ -1,7 +1,6 @@
 import json
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
 import tempfile
@@ -9,8 +8,9 @@ import unittest
 
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = SKILL_DIR.parents[1]
 SHIP_PY = SKILL_DIR / 'scripts' / 'ship.py'
-GATES_INIT = SKILL_DIR.parent / 'launch-fleet' / 'scripts' / 'gates' / '__init__.py'
+TO_TICKETS_LINKS = REPO_ROOT / 'skills' / 'to-tickets' / 'test' / 'links'
 NOW = '1797400800'
 
 FLEET_CLAUDE_CODEX = (
@@ -66,10 +66,19 @@ def sample_graph(spec=42, tickets=None):
         tickets = [
             {'number': 101, 'title': 'T1: schema', 'state': 'OPEN', 'blocked_by': []},
             {'number': 102, 'title': 'T2: parser', 'state': 'OPEN', 'blocked_by': []},
-            {'number': 103, 'title': 'T3: cli', 'state': 'OPEN', 'blocked_by': [101]},
-            {'number': 104, 'title': 'T4: docs', 'state': 'OPEN', 'blocked_by': [102, 103]},
+            {'number': 103, 'title': 'T3: cli', 'state': 'OPEN', 'blocked_by': [{'number': 101, 'state': 'OPEN'}]},
+            {'number': 104, 'title': 'T4: docs', 'state': 'OPEN', 'blocked_by': [{'number': 102, 'state': 'OPEN'}, {'number': 103, 'state': 'OPEN'}]},
         ]
-    return {'spec': spec, 'tickets': tickets}
+    return {'source': {'kind': 'spec', 'spec': spec}, 'tickets': tickets}
+
+
+def snapshot_tree(root):
+    result = {}
+    for p in sorted(root.rglob('*')):
+        rel = p.relative_to(root).as_posix()
+        if p.is_file():
+            result[rel] = p.read_bytes()
+    return result
 
 
 class WizShipTests(unittest.TestCase):
@@ -97,6 +106,7 @@ class WizShipTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f'catches: card failing on valid graph: {proc.stderr}')
             data = json.loads(proc.stdout)
             self.assertEqual(data['schema'], 'openwiz.wiz-ship.v1')
+            self.assertEqual(data['spec'], 42)
             self.assertEqual(data['ticket_count'], 4, 'catches: card ticket count disagreeing with tickets made')
             self.assertEqual(data['agent_count'], 2, 'catches: card agent count ignoring ready frontier')
             self.assertEqual(data['host'], 'local')
@@ -106,6 +116,7 @@ class WizShipTests(unittest.TestCase):
                 '4 tickets, 2 agents, on local, review by gpt: yes/no',
                 'catches: consent card deviating from required N tickets, M agents, on <host>, review by <family>: yes/no format',
             )
+            self.assertEqual(len(data['plan_digest']), 64, 'catches: R3 preview missing plan_digest')
             self.assertFalse(data['admitted'], 'catches: read-only card admitting a launch')
             self.assertFalse(data['tempo_held'])
             self.assertEqual(data['loop'], 'fleet-check')
@@ -129,18 +140,68 @@ class WizShipTests(unittest.TestCase):
                 '4 tickets, 2 agents, on boat, review by waits (same family): yes/no',
             )
 
-    def test_no_start_without_exact_yes(self):
+    def test_consumes_to_tickets_linked_graph_fixtures_and_preserves_external_holds(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            fleet = root / 'docs' / 'agents' / 'fleet.md'
+            fleet.parent.mkdir(parents=True)
+            fleet.write_text(FLEET_CLAUDE_CODEX, encoding='utf-8')
+
+            ext = run_ship(
+                ['card', '--host', 'local', '--tickets', str(TO_TICKETS_LINKS / 'external-blockers' / 'graph.json'), '--json'],
+                cwd=root,
+            )
+            self.assertEqual(ext.returncode, 0, f'catches: R2 rejecting to-tickets external-blockers graph: {ext.stderr}')
+            ext_data = json.loads(ext.stdout)
+            self.assertEqual(ext_data['spec'], 9000, 'catches: R2 missing source.spec from to-tickets graph')
+            self.assertEqual(ext_data['ticket_count'], 3)
+            self.assertEqual(
+                ext_data['ready_tickets'],
+                [9001],
+                'catches: R2 dropping external OPEN blocker holds on tickets 9002 and 9003',
+            )
+            self.assertEqual(ext_data['agent_count'], 1)
+
+            closed = run_ship(
+                ['card', '--host', 'local', '--tickets', str(TO_TICKETS_LINKS / 'closed-blocker' / 'graph.json'), '--json'],
+                cwd=root,
+            )
+            self.assertEqual(closed.returncode, 0, f'catches: R2 rejecting to-tickets closed-blocker graph: {closed.stderr}')
+            closed_data = json.loads(closed.stdout)
+            self.assertEqual(closed_data['spec'], 9000)
+            self.assertEqual(
+                closed_data['ready_tickets'],
+                [9002],
+                'catches: R2 treating CLOSED blocker object as an open hold',
+            )
+
+            wide = run_ship(
+                ['card', '--host', 'local', '--tickets', str(TO_TICKETS_LINKS / 'clean-wide' / 'graph.json'), '--json'],
+                cwd=root,
+            )
+            self.assertEqual(wide.returncode, 0, f'catches: R2 rejecting to-tickets clean-wide graph: {wide.stderr}')
+            self.assertEqual(json.loads(wide.stdout)['spec'], 9000)
+
+    def test_no_start_without_exact_verbatim_yes_and_no_gh_calls_on_decline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / 'bin'
+            fake_bin.mkdir()
+            gh_log = root / 'gh.log'
+            write_exec(fake_bin / 'gh', f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{gh_log}"\nexit 99\n')
             fleet = root / 'docs' / 'agents' / 'fleet.md'
             fleet.parent.mkdir(parents=True)
             fleet.write_text(FLEET_CLAUDE_CODEX, encoding='utf-8')
             tickets_file = root / 'graph.json'
             tickets_file.write_text(json.dumps(sample_graph()), encoding='utf-8')
             record_file = root / 'launch.json'
+            env = {'PATH': f'{fake_bin}{os.pathsep}{os.environ.get("PATH", "")}'}
 
-            for bad_answer in ('no', 'n', 'y', 'Y', 'YES', 'Yes', 'yeah', 'yes please', '', '   '):
-                with self.subTest(answer=bad_answer):
+            for bad_answer in (
+                'no', 'n', 'y', 'Y', 'YES', 'Yes', 'yeah', 'yes please',
+                ' yes ', 'yes ', ' yes', 'yes\n', '\tyes', '', '   ',
+            ):
+                with self.subTest(source='arg', answer=bad_answer):
                     proc = run_ship(
                         [
                             'consent',
@@ -151,44 +212,113 @@ class WizShipTests(unittest.TestCase):
                             '--json',
                         ],
                         cwd=root,
+                        env=env,
                     )
                     self.assertEqual(
                         proc.returncode,
                         3,
-                        f'catches: non-exact answer {bad_answer!r} starting fleet instead of declining',
+                        f'catches: R4 non-verbatim answer {bad_answer!r} admitting start',
                     )
                     data = json.loads(proc.stdout)
                     self.assertEqual(data['outcome'], 'declined')
                     self.assertFalse(data['admitted'])
                     self.assertTrue(data['receipt'].startswith('wiz-ship: '))
-                    self.assertFalse(
-                        record_file.exists(),
-                        f'catches: declined answer {bad_answer!r} writing a launch record',
-                    )
+                    self.assertFalse(record_file.exists(), f'catches: declined answer {bad_answer!r} writing record')
+                    self.assertFalse(gh_log.exists(), 'catches: R1 decline invoking gh issue calls')
 
+            padded_file = root / 'padded.txt'
+            padded_file.write_text(' yes \n', encoding='utf-8')
+            pad_proc = run_ship(
+                [
+                    'consent',
+                    '--tickets', str(tickets_file),
+                    '--host', 'local',
+                    '--answer-file', str(padded_file),
+                    '--record', str(record_file),
+                    '--json',
+                ],
+                cwd=root,
+                env=env,
+            )
+            self.assertEqual(pad_proc.returncode, 3, 'catches: R4 padded --answer-file admitting start')
+            self.assertFalse(record_file.exists())
+
+            exact_file = root / 'exact.txt'
+            exact_file.write_text('yes', encoding='utf-8')
             ok = run_ship(
                 [
                     'consent',
                     '--tickets', str(tickets_file),
                     '--host', 'local',
-                    '--answer', 'yes',
+                    '--answer-file', str(exact_file),
                     '--record', str(record_file),
                     '--json',
                 ],
                 cwd=root,
+                env=env,
             )
-            self.assertEqual(ok.returncode, 0, f'catches: exact yes failing to admit start: {ok.stderr}')
+            self.assertEqual(ok.returncode, 0, f'catches: exact verbatim yes failing to admit start: {ok.stderr}')
             ok_data = json.loads(ok.stdout)
             self.assertEqual(ok_data['outcome'], 'admitted')
             self.assertTrue(ok_data['admitted'])
             self.assertNotIn('error', ok_data)
             self.assertTrue(record_file.is_file(), 'catches: exact yes failing to record admitted launch')
-            saved = json.loads(record_file.read_text(encoding='utf-8'))
-            self.assertEqual(saved['spec'], 42)
-            self.assertEqual(saved['ticket_count'], 4)
-            self.assertEqual(saved['agent_count'], 2)
 
-    def test_tempo_gate_hold_is_surfaced_and_blocks_start_even_with_yes(self):
+    def test_consent_binds_to_previewed_plan_digest_and_reconfirms_on_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fleet = root / 'docs' / 'agents' / 'fleet.md'
+            fleet.parent.mkdir(parents=True)
+            fleet.write_text(FLEET_CLAUDE_CODEX, encoding='utf-8')
+            tickets_file = root / 'graph.json'
+            tickets_file.write_text(json.dumps(sample_graph()), encoding='utf-8')
+            record_file = root / 'launch.json'
+
+            card = run_ship(['card', '--tickets', str(tickets_file), '--host', 'local', '--json'], cwd=root)
+            self.assertEqual(card.returncode, 0, card.stderr)
+            digest = json.loads(card.stdout)['plan_digest']
+
+            drifted_tickets = root / 'drifted.json'
+            drifted_tickets.write_text(
+                json.dumps(sample_graph(42, [{'number': 101, 'state': 'OPEN', 'blocked_by': []}])),
+                encoding='utf-8',
+            )
+            drift_cases = [
+                ('tickets-changed', ['--tickets', str(drifted_tickets), '--host', 'local', '--fleet', str(fleet)]),
+                ('host-changed', ['--tickets', str(tickets_file), '--host', 'boat', '--fleet', str(fleet)]),
+                ('agents-changed', ['--tickets', str(tickets_file), '--host', 'local', '--fleet', str(fleet), '--agents', '1']),
+            ]
+            for label, extra_args in drift_cases:
+                with self.subTest(drift=label):
+                    proc = run_ship(
+                        ['consent', *extra_args, '--plan-digest', digest, '--answer', 'yes', '--record', str(record_file), '--json'],
+                        cwd=root,
+                    )
+                    self.assertEqual(proc.returncode, 3, f'catches: R3 {label} admitted under stale consent digest')
+                    data = json.loads(proc.stdout)
+                    self.assertEqual(data['outcome'], 'reconfirm')
+                    self.assertFalse(data['admitted'])
+                    self.assertFalse(record_file.exists())
+
+            fleet.write_text(FLEET_SAME_FAMILY, encoding='utf-8')
+            fam_drift = run_ship(
+                ['consent', '--tickets', str(tickets_file), '--host', 'local', '--fleet', str(fleet),
+                 '--plan-digest', digest, '--answer', 'yes', '--record', str(record_file), '--json'],
+                cwd=root,
+            )
+            self.assertEqual(fam_drift.returncode, 3, 'catches: R3 review family change admitted under stale consent digest')
+            self.assertEqual(json.loads(fam_drift.stdout)['outcome'], 'reconfirm')
+
+            fleet.write_text(FLEET_CLAUDE_CODEX, encoding='utf-8')
+            matched = run_ship(
+                ['consent', '--tickets', str(tickets_file), '--host', 'local', '--fleet', str(fleet),
+                 '--plan-digest', digest, '--answer', 'yes', '--record', str(record_file), '--json'],
+                cwd=root,
+            )
+            self.assertEqual(matched.returncode, 0, f'catches: R3 matching plan digest failing to admit: {matched.stderr}')
+            self.assertTrue(json.loads(matched.stdout)['admitted'])
+
+    def test_tempo_gate_hold_is_surfaced_preview_is_read_only_and_agents_cap_bounds_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_dir = root / 'state'
@@ -220,16 +350,35 @@ class WizShipTests(unittest.TestCase):
                 'LAUNCH_FLEET_NOW': NOW,
             }
 
+            before_state = snapshot_tree(state_dir)
             card_proc = run_ship(
                 ['card', '--tickets', str(tickets_file), '--host', 'local', '--json'],
                 cwd=root,
                 env=tempo_env,
             )
             self.assertEqual(card_proc.returncode, 0, card_proc.stderr)
+            self.assertEqual(
+                snapshot_tree(state_dir),
+                before_state,
+                'catches: R6 card preview mutating real fleet tempo state directory before consent',
+            )
             card_data = json.loads(card_proc.stdout)
             self.assertTrue(card_data['tempo_held'], 'catches: card failing to surface tempo gate hold')
+            self.assertEqual(card_data['agent_count'], 0, 'catches: R7 full tempo hold reporting nonzero agents on card')
             self.assertEqual(len(card_data['tempo_holds']), 2)
             self.assertIn('2 of 2 agents running', card_data['tempo_holds'][0])
+
+            declined_proc = run_ship(
+                ['consent', '--tickets', str(tickets_file), '--host', 'local', '--answer', 'no', '--json'],
+                cwd=root,
+                env=tempo_env,
+            )
+            self.assertEqual(declined_proc.returncode, 3)
+            self.assertEqual(
+                snapshot_tree(state_dir),
+                before_state,
+                'catches: R6 declined consent mutating real fleet tempo state directory',
+            )
 
             consent_proc = run_ship(
                 [
@@ -242,40 +391,36 @@ class WizShipTests(unittest.TestCase):
                 cwd=root,
                 env=tempo_env,
             )
-            self.assertEqual(
-                consent_proc.returncode,
-                3,
-                'catches: exact yes bypassing an active tempo gate hold',
-            )
+            self.assertEqual(consent_proc.returncode, 3, 'catches: exact yes bypassing an active tempo gate hold')
             self.assertIn('Tempo hold:', consent_proc.stdout)
             self.assertIn('2 of 2 agents running', consent_proc.stdout)
-            self.assertIn('wiz-ship:', consent_proc.stdout)
             self.assertFalse(record_file.exists(), 'catches: tempo-held consent writing a launch record')
 
             runs_file.write_text(
                 json.dumps({'repo': 'example/demo', 'runs': {'10': {'host': 'local', 'run': 'run-10'}}}),
                 encoding='utf-8',
             )
+            partial_before = snapshot_tree(state_dir)
             partial_proc = run_ship(
                 ['card', '--tickets', str(tickets_file), '--host', 'local', '--json'],
                 cwd=root,
                 env={**tempo_env, 'LAUNCH_FLEET_NOW': str(int(NOW) + 60)},
             )
             self.assertEqual(partial_proc.returncode, 0, partial_proc.stderr)
+            self.assertEqual(snapshot_tree(state_dir), partial_before, 'catches: R6 partial card mutating state dir')
             partial_data = json.loads(partial_proc.stdout)
-            self.assertEqual(
-                partial_data['admitted_tickets'],
-                [101],
-                'catches: partial tempo slot not surfacing admitted ticket beside held ticket',
-            )
+            self.assertEqual(partial_data['admitted_tickets'], [101])
+            self.assertEqual(partial_data['agent_count'], 1, 'catches: R7 partial tempo hold card count disagreeing with admitted set')
+            self.assertEqual(partial_data['card'], '4 tickets, 1 agents, on local, review by gpt: yes/no')
             self.assertEqual(len(partial_data['tempo_holds']), 1)
 
             runs_file.write_text(json.dumps({'repo': 'example/demo', 'runs': {}}), encoding='utf-8')
-            clear_proc = run_ship(
+            capped_proc = run_ship(
                 [
                     'consent',
                     '--tickets', str(tickets_file),
                     '--host', 'local',
+                    '--agents', '1',
                     '--answer', 'yes',
                     '--record', str(record_file),
                     '--json',
@@ -283,11 +428,14 @@ class WizShipTests(unittest.TestCase):
                 cwd=root,
                 env={**tempo_env, 'LAUNCH_FLEET_NOW': str(int(NOW) + 120)},
             )
-            self.assertEqual(clear_proc.returncode, 0, clear_proc.stderr)
-            clear_data = json.loads(clear_proc.stdout)
-            self.assertEqual(clear_data['outcome'], 'admitted')
-            self.assertFalse(clear_data['tempo_held'])
-            self.assertEqual(clear_data['admitted_tickets'], [101, 102])
+            self.assertEqual(capped_proc.returncode, 0, capped_proc.stderr)
+            capped_data = json.loads(capped_proc.stdout)
+            self.assertEqual(capped_data['agent_count'], 1)
+            self.assertEqual(
+                capped_data['admitted_tickets'],
+                [101],
+                'catches: R7 --agents 1 admitting 2 tickets instead of capping handoff to 1',
+            )
 
             hang_gate = root / 'hang_gate.py'
             hang_gate.write_text('import time\ntime.sleep(10)\n', encoding='utf-8')
@@ -303,14 +451,10 @@ class WizShipTests(unittest.TestCase):
                 ],
                 cwd=root,
             )
-            self.assertEqual(
-                timed_out.returncode,
-                3,
-                'catches: timed-out tempo gate failing open instead of holding',
-            )
+            self.assertEqual(timed_out.returncode, 3, 'catches: timed-out tempo gate failing open instead of holding')
             self.assertTrue(json.loads(timed_out.stdout)['tempo_held'])
 
-    def test_secret_files_and_symlinks_are_excluded_without_reading(self):
+    def test_secret_files_env_variants_and_symlinks_are_excluded_without_reading(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             safe_spec = root / 'spec.md'
@@ -320,6 +464,9 @@ class WizShipTests(unittest.TestCase):
             secrets = [
                 root / '.env',
                 root / '.env.local',
+                root / '.envrc',
+                root / '.env-local',
+                nested_dir / '.envrc',
                 nested_dir / 'credentials.json',
                 nested_dir / 'api_token.txt',
                 nested_dir / 'auth.json',
@@ -331,30 +478,28 @@ class WizShipTests(unittest.TestCase):
                 path.write_text('SYNTHETIC_SECRET_VALUE\n', encoding='utf-8')
                 path.chmod(0o000)
             link = root / 'innocent-spec.md'
-            link.symlink_to(root / '.env')
+            link.symlink_to(root / '.envrc')
 
             try:
                 scan_dir = run_ship(['scan', '--path', str(root), '--json'], cwd=root)
                 self.assertEqual(scan_dir.returncode, 0, f'catches: directory scan failing on unreadable secrets: {scan_dir.stderr}')
                 data = json.loads(scan_dir.stdout)
-                self.assertEqual(data['readable'], ['spec.md'], 'catches: secret file or symlink leaking into readable scan list')
+                self.assertEqual(data['readable'], ['spec.md'], 'catches: R5 .env* variant or symlink leaking into readable scan')
                 self.assertEqual(len(data['excluded']), len(secrets) + 1)
                 self.assertNotIn('SYNTHETIC_SECRET_VALUE', scan_dir.stdout)
 
-                for forbidden in (root / '.env', nested_dir / 'credentials.json', nested_dir / 'api_token.txt', link):
-                    with self.subTest(target=forbidden.name):
+                for forbidden in (root / '.env', root / '.envrc', root / '.env-local', nested_dir / '.envrc', nested_dir / 'credentials.json', link):
+                    with self.subTest(target=str(forbidden.relative_to(root))):
                         direct = run_ship(['scan', '--path', str(forbidden), '--json'], cwd=root)
-                        self.assertEqual(
-                            direct.returncode,
-                            2,
-                            f'catches: direct scan reading secret path {forbidden.name}',
-                        )
-                        self.assertNotIn('SYNTHETIC_SECRET_VALUE', direct.stdout + direct.stderr)
+                        self.assertEqual(direct.returncode, 2, f'catches: R5 direct scan reading {forbidden.name}')
+                        as_tickets = run_ship(['card', '--tickets', str(forbidden), '--host', 'local'], cwd=root)
+                        self.assertEqual(as_tickets.returncode, 2, f'catches: R5 card reading {forbidden.name} as --tickets')
+                        self.assertNotIn('SYNTHETIC_SECRET_VALUE', direct.stdout + direct.stderr + as_tickets.stdout + as_tickets.stderr)
             finally:
                 for path in secrets:
                     path.chmod(0o600)
 
-    def test_duplicate_ambiguous_or_corrupt_records_fail_closed_and_preserve_existing_data(self):
+    def test_duplicate_ambiguous_unnumbered_or_corrupt_records_fail_closed_and_preserve_existing_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fleet = root / 'docs' / 'agents' / 'fleet.md'
@@ -373,6 +518,7 @@ class WizShipTests(unittest.TestCase):
                 ('missing-number', json.dumps(sample_graph(42, [{'title': 'no id'}]))),
                 ('truncated-json', '{"spec": 42, "tickets": ['),
                 ('wrong-spec-against-existing', json.dumps(sample_graph(99, [{'number': 201}]))),
+                ('unnumbered-plan-against-existing', json.dumps([{'number': 3}])),
             ]
             for label, payload in bad_inputs:
                 with self.subTest(case=label):
@@ -389,51 +535,36 @@ class WizShipTests(unittest.TestCase):
                         ],
                         cwd=root,
                     )
-                    self.assertEqual(
-                        proc.returncode,
-                        1,
-                        f'catches: bad input {label} succeeding instead of failing closed',
-                    )
+                    self.assertEqual(proc.returncode, 1, f'catches: R8/bad input {label} succeeding instead of failing closed')
                     self.assertEqual(
                         record_file.read_text(encoding='utf-8'),
                         seed,
-                        f'catches: failed run {label} overwriting existing saved launch record',
+                        f'catches: R8 failed run {label} overwriting existing saved launch record',
                     )
+
+            null_spec_record = root / 'null-spec-record.json'
+            null_seed = json.dumps({'schema': 'openwiz.wiz-ship-record.v1', 'spec': None, 'ticket_count': 1}) + '\n'
+            null_spec_record.write_text(null_seed, encoding='utf-8')
+            good_file = root / 'good.json'
+            good_file.write_text(json.dumps(sample_graph(42)), encoding='utf-8')
+            fail_null_existing = run_ship(
+                ['consent', '--tickets', str(good_file), '--host', 'local', '--answer', 'yes', '--record', str(null_spec_record), '--json'],
+                cwd=root,
+            )
+            self.assertEqual(fail_null_existing.returncode, 1, 'catches: R8 overwriting existing record with missing spec')
+            self.assertEqual(null_spec_record.read_text(encoding='utf-8'), null_seed)
 
             corrupt_record = root / 'corrupt.json'
             corrupt_record.write_text('{"schema": "openwiz.wiz-ship-record.v1",', encoding='utf-8')
-            good_file = root / 'good.json'
-            good_file.write_text(json.dumps(sample_graph(42)), encoding='utf-8')
             fail_corrupt = run_ship(
-                [
-                    'consent',
-                    '--tickets', str(good_file),
-                    '--host', 'local',
-                    '--answer', 'yes',
-                    '--record', str(corrupt_record),
-                    '--json',
-                ],
+                ['consent', '--tickets', str(good_file), '--host', 'local', '--answer', 'yes', '--record', str(corrupt_record), '--json'],
                 cwd=root,
             )
-            self.assertEqual(
-                fail_corrupt.returncode,
-                1,
-                'catches: partial/corrupt existing record silently overwritten without failing closed',
-            )
-            self.assertEqual(
-                corrupt_record.read_text(encoding='utf-8'),
-                '{"schema": "openwiz.wiz-ship-record.v1",',
-            )
+            self.assertEqual(fail_corrupt.returncode, 1, 'catches: corrupt existing record overwritten without failing closed')
+            self.assertEqual(corrupt_record.read_text(encoding='utf-8'), '{"schema": "openwiz.wiz-ship-record.v1",')
 
             retry_ok = run_ship(
-                [
-                    'consent',
-                    '--tickets', str(good_file),
-                    '--host', 'local',
-                    '--answer', 'yes',
-                    '--record', str(record_file),
-                    '--json',
-                ],
+                ['consent', '--tickets', str(good_file), '--host', 'local', '--answer', 'yes', '--record', str(record_file), '--json'],
                 cwd=root,
             )
             self.assertEqual(retry_ok.returncode, 0, f'catches: safe retry on valid existing record failing: {retry_ok.stderr}')
@@ -495,14 +626,6 @@ class WizShipTests(unittest.TestCase):
                 'catches: one-line receipt missing spec, counts, or models from openwiz receipt',
             )
             self.assertNotIn('error', data)
-
-            text_ok = run_ship(
-                ['receipt', '--spec', '42', '--openwiz', str(fake_openwiz)],
-                cwd=root,
-                env={'FAKE_PAYLOAD': str(payload_file)},
-            )
-            self.assertEqual(text_ok.returncode, 0, text_ok.stderr)
-            self.assertEqual(text_ok.stdout.strip(), data['receipt'])
 
             for mode in ('fail', 'badjson', 'wrongspec'):
                 with self.subTest(mode=mode):

@@ -64,6 +64,43 @@ class WizShipMetadataTests(unittest.TestCase):
                 f'catches: wiz-ship SKILL.md omitting required rule or composition reference {required!r}',
             )
 
+    def test_skill_shows_one_card_before_any_issue_writes_and_binds_consent_inputs(self):
+        body = SKILL_MD.read_text(encoding='utf-8').split('\n---\n', 1)[1]
+        self.assertNotIn(
+            'after explicit `yes` before any issue write',
+            body,
+            'catches: R1 separate pre-card yes for to-spec before the single consent card',
+        )
+        self.assertIn(
+            'proposed graph',
+            body.lower(),
+            'catches: R1 invoking to-tickets issue creation before showing the consent card',
+        )
+        card_pos = body.index('scripts/ship.py" card')
+        to_tickets_pos = body.index('../to-tickets/SKILL.md')
+        self.assertLess(
+            card_pos,
+            to_tickets_pos,
+            'catches: R1 running to-tickets writes before the consent card step',
+        )
+        self.assertIn(
+            '--plan-digest',
+            body,
+            'catches: R3 consent command failing to bind consent to the previewed plan',
+        )
+        consent_lines = [line for line in body.splitlines() if 'ship.py" consent' in line or 'ship.py consent' in line]
+        self.assertEqual(len(consent_lines), 1, 'catches: R3 missing documented consent command')
+        self.assertIn(
+            '--host',
+            consent_lines[0],
+            'catches: R3 documented consent command dropping required host/state-file flags',
+        )
+        self.assertIn(
+            '--fleet',
+            consent_lines[0],
+            'catches: R3 documented consent command dropping custom fleet path',
+        )
+
     def test_openai_yaml_has_valid_codex_interface_without_stub_text(self):
         text = OPENAI_YAML.read_text(encoding='utf-8')
         lines = [line for line in text.splitlines() if line.strip()]

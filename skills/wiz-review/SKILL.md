@@ -32,6 +32,6 @@ Run a read-only cross-model review on a pull request (by PR number or the curren
 5. **Preview, then post one PR comment only on `yes`.** Show the merged report (severity, `file:line`, why, repro command where one exists, and `same-family review` banner when applicable) and run the preview gate:
    `python3 -I <this skill's folder>/scripts/merge_findings.py post-gate --report <merged.json> --repo <owner/repo> --pr <N>`
    Only after the user answers exact `yes`, approve with the matching `--digest` and run the single emitted `gh pr comment` command:
-   `python3 -I <this skill's folder>/scripts/merge_findings.py post-gate --report <merged.json> --repo <owner/repo> --pr <N> --confirm yes --digest <report_digest> --body-out <new-comment.md>`
+   `python3 -I <this skill's folder>/scripts/merge_findings.py post-gate --report <merged.json> --repo <owner/repo> --pr <N> --confirm yes --digest <preview_digest> --body-out <new-comment.md>`
 6. **Receipt.** End every result with one line:
    `wiz-review: <what> · <counts> · <models>`

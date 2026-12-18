@@ -38,10 +38,7 @@ CLI_SPECS = {
 }
 
 SECRET_PATTERNS = (
-    ".env",
-    ".env.*",
-    ".env-*",
-    ".envrc",
+    ".env*",
     "*credentials*",
     "*secret*",
     "*token*",
@@ -65,12 +62,46 @@ STOP_WORDS = frozenset((
 NEGATION_WORDS = frozenset((
     "no", "not", "never", "none", "without", "missing", "lacks", "lack", "absent", "unverified", "unhandled", "unclosed",
 ))
+OPPOSING_PAIRS = (
+    (
+        frozenset(("less", "below", "under", "smaller", "lower", "min", "minimum", "before", "decrease", "decreases", "decreased", "reduce", "reduces", "reduced")),
+        frozenset(("greater", "above", "over", "larger", "higher", "max", "maximum", "after", "increase", "increases", "increased", "raise", "raises", "raised")),
+    ),
+    (
+        frozenset(("allow", "allows", "allowed", "accept", "accepts", "accepted", "enable", "enables", "enabled", "permit", "permits", "permitted", "true")),
+        frozenset(("deny", "denies", "denied", "reject", "rejects", "rejected", "disable", "disables", "disabled", "forbid", "forbids", "forbidden", "refuse", "refuses", "refused", "false")),
+    ),
+    (
+        frozenset(("missing", "absent", "empty")),
+        frozenset(("present", "exists", "existing", "nonempty", "non_empty")),
+    ),
+    (
+        frozenset(("read", "reads", "reading", "input", "get", "load")),
+        frozenset(("write", "writes", "writing", "output", "set", "save", "delete", "deletes")),
+    ),
+)
 
 SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_FAMILY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
 DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
-TOKEN_RE = re.compile(r"[a-z0-9_]+")
+CLAIM_PART_RE = re.compile(r"===|!==|<=|>=|==|!=|&&|\|\||!(?=[a-z_(])|[<>]|(?<![a-z0-9_])-[0-9]+(?:\.[0-9]+)?|[a-z0-9_]+")
+WORD_RE = re.compile(r"[a-z0-9_]+")
+SYM_OP_RE = re.compile(r"===|!==|<=|>=|==|!=|&&|\|\||!(?=[a-z_(])|[<>]")
+CMP_TRIPLE_RE = re.compile(r"([a-z0-9_]+)\s*(<=|>=|<|>)\s*(-?[a-z0-9_]+)")
+NUM_RE = re.compile(r"(?<![a-z0-9_])-?[0-9]+(?:\.[0-9]+)?\b")
+WORD_OPS = (
+    (re.compile(r"\bless\s+than\s+or\s+equal(?:\s+to)?\b|\bat\s+most\b|\bno\s+more\s+than\b"), "<="),
+    (re.compile(r"\bgreater\s+than\s+or\s+equal(?:\s+to)?\b|\bat\s+least\b|\bno\s+less\s+than\b"), ">="),
+    (re.compile(r"\bnot\s+equal(?:\s+to)?\b"), "!="),
+    (re.compile(r"\bless\s+than\b|\bbelow\b|\bunder\b"), "<"),
+    (re.compile(r"\bgreater\s+than\b|\babove\b|\bover\b"), ">"),
+    (re.compile(r"\bequal(?:\s+to)?\b"), "=="),
+)
+TARGET_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)\b", re.I)
+TARGET_REPO_PR_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)\b")
+TARGET_PR_WORD_RE = re.compile(r"\bpr\s*#?([1-9][0-9]*)\b", re.I)
+TARGET_HASH_RE = re.compile(r"^#([1-9][0-9]*)\b")
 SAME_FAMILY_LABEL = "same-family review"
 
 
@@ -97,11 +128,33 @@ def has_unsafe_control_chars(text):
     return any((ord(ch) < 32 and ch not in "\t\n\r") or ord(ch) == 127 for ch in text)
 
 
-def md_code_span(text):
-    runs = re.findall(r"`+", text)
-    fence = "`" * (max((len(r) for r in runs), default=0) + 1)
-    padded = f" {text} " if text.startswith("`") or text.endswith("`") else text
-    return f"{fence}{padded}{fence}"
+def render_repro_lines(repro):
+    runs = re.findall(r"`+", repro)
+    fence = "`" * max(3, max((len(r) for r in runs), default=0) + 1)
+    out = ["  - Repro:", f"    {fence}sh"]
+    for line in repro.splitlines():
+        out.append(f"    {line}" if line else "")
+    out.append(f"    {fence}")
+    return out
+
+
+def refuse_io_collision(input_sources, dest_path, input_label, dest_label):
+    if not dest_path:
+        return
+    dest_real = os.path.realpath(dest_path)
+    dest_exists = os.path.exists(dest_path)
+    for src in input_sources:
+        if not src or src == "-":
+            continue
+        src_real = os.path.realpath(src)
+        if src_real == dest_real:
+            raise Refusal(f"{dest_label} path collides with {input_label} path: {dest_path}")
+        if dest_exists and os.path.exists(src):
+            try:
+                if os.path.samefile(src, dest_path):
+                    raise Refusal(f"{dest_label} path collides with {input_label} file: {dest_path}")
+            except OSError:
+                pass
 
 
 def normalize_rel_path(raw_path, allow_empty=False):
@@ -457,21 +510,57 @@ def clean_single_line(value, label):
 
 
 def canonical_claim(claim):
-    return " ".join(TOKEN_RE.findall(claim.lower()))
+    return " ".join(CLAIM_PART_RE.findall(claim.lower()))
 
 
 def claim_tokens(claim):
-    tokens = [t for t in TOKEN_RE.findall(claim.lower()) if t not in STOP_WORDS]
-    return set(tokens) if tokens else set(TOKEN_RE.findall(claim.lower()))
+    parts = CLAIM_PART_RE.findall(claim.lower())
+    tokens = [t for t in parts if t not in STOP_WORDS]
+    return set(tokens) if tokens else set(parts)
+
+
+def claim_operators(claim):
+    low = claim.lower()
+    ops = set(SYM_OP_RE.findall(low))
+    for pattern, symbol in WORD_OPS:
+        if pattern.search(low):
+            ops.add(symbol)
+            low = pattern.sub(" ", low)
+    return frozenset(ops)
+
+
+def claim_comparisons(claim):
+    return frozenset(CMP_TRIPLE_RE.findall(claim.lower()))
+
+
+def claim_numbers(claim):
+    return frozenset(NUM_RE.findall(claim.lower()))
+
+
+def has_opposing_terms(words_a, words_b):
+    for side_a, side_b in OPPOSING_PAIRS:
+        if (words_a & side_a) and (words_b & side_b) and not (words_a & side_b) and not (words_b & side_a):
+            return True
+        if (words_a & side_b) and (words_b & side_a) and not (words_a & side_a) and not (words_b & side_b):
+            return True
+    return False
 
 
 def claims_match(cand_a, cand_b):
+    if cand_a["operators"] != cand_b["operators"]:
+        return False
+    if cand_a["comparisons"] != cand_b["comparisons"]:
+        return False
+    if cand_a["numbers"] != cand_b["numbers"]:
+        return False
+    if has_opposing_terms(cand_a["words"], cand_b["words"]):
+        return False
+    if (len(cand_a["words"] & NEGATION_WORDS) % 2) != (len(cand_b["words"] & NEGATION_WORDS) % 2):
+        return False
     if cand_a["canonical_claim"] == cand_b["canonical_claim"]:
         return True
     ta, tb = cand_a["tokens"], cand_b["tokens"]
     if not ta or not tb:
-        return False
-    if bool(ta & NEGATION_WORDS) != bool(tb & NEGATION_WORDS):
         return False
     inter = len(ta & tb)
     if inter == 0:
@@ -516,7 +605,8 @@ def parse_finding(raw, reviewer_name):
     elif isinstance(raw_repro, str):
         if has_unsafe_control_chars(raw_repro):
             raise Refusal("repro contains control characters")
-        repro = " ".join(raw_repro.split()) or None
+        normalized_nl = raw_repro.replace("\r\n", "\n").replace("\r", "\n")
+        repro = normalized_nl.strip("\n") if normalized_nl.strip() else None
     else:
         raise Refusal("repro must be a string or null")
 
@@ -529,6 +619,10 @@ def parse_finding(raw, reviewer_name):
         "claim": claim,
         "canonical_claim": canonical_claim(claim),
         "tokens": claim_tokens(claim),
+        "words": frozenset(WORD_RE.findall(claim.lower())),
+        "operators": claim_operators(claim),
+        "comparisons": claim_comparisons(claim),
+        "numbers": claim_numbers(claim),
         "why": why,
         "repro": repro,
         "reviewer": reviewer_name,
@@ -711,7 +805,7 @@ def merge_findings(payloads, target_arg, author_family_arg, force_same_family, l
             lines.append(f"- **[{f['severity']}]** `{f['location']}` — {f['claim']} (reviewers: {rev_list})")
             lines.append(f"  - Why: {f['why']}")
             if f["repro"]:
-                lines.append(f"  - Repro: {md_code_span(f['repro'])}")
+                lines.extend(render_repro_lines(f["repro"]))
     lines.append("")
     lines.append(receipt)
     markdown = "\n".join(lines) + "\n"
@@ -768,18 +862,57 @@ def validate_pr_number(raw_pr):
     return int(raw_pr)
 
 
-def run_post_gate(report, repo_raw, pr_raw, confirm, digest_arg, body_out):
+def extract_target_destination(target):
+    repos = set()
+    prs = set()
+    for m in TARGET_URL_RE.finditer(target):
+        repos.add(m.group(1))
+        prs.add(int(m.group(2)))
+    for m in TARGET_REPO_PR_RE.finditer(target):
+        repos.add(m.group(1))
+        prs.add(int(m.group(2)))
+    for m in TARGET_PR_WORD_RE.finditer(target):
+        prs.add(int(m.group(1)))
+    m_hash = TARGET_HASH_RE.match(target.strip())
+    if m_hash:
+        prs.add(int(m_hash.group(1)))
+    if len(repos) > 1 or len(prs) > 1:
+        raise Refusal(f"ambiguous report target destination: {target!r}")
+    return (next(iter(repos), None), next(iter(prs), None))
+
+
+def compute_preview_digest(repo, pr_num, markdown):
+    payload = json.dumps(
+        {
+            "schema": "openwiz.wiz-review-post.v1",
+            "repo": repo,
+            "pr": pr_num,
+            "markdown": markdown,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def run_post_gate(report, repo_raw, pr_raw, confirm, digest_arg, body_out, report_source=None):
     if not isinstance(report, dict) or report.get("schema") != "openwiz.wiz-review.v1":
         raise Refusal("invalid wiz-review report schema")
+    target = report.get("target")
     markdown = report.get("markdown")
     receipt = report.get("receipt")
     stored_digest = report.get("report_digest")
     same_family = report.get("same_family")
+    if not isinstance(target, str) or not target.strip():
+        raise Refusal("report missing target")
     if not isinstance(same_family, bool):
         raise Refusal("report same_family must be a boolean")
     if not isinstance(markdown, str) or not markdown.strip() or not isinstance(receipt, str) or not receipt.strip():
         raise Refusal("report missing markdown or receipt")
-    if markdown.splitlines()[-1] != receipt:
+    md_lines = markdown.splitlines()
+    if md_lines[0] != f"## Wiz Review: {target}":
+        raise Refusal("report markdown header target mismatch")
+    if md_lines[-1] != receipt:
         raise Refusal("report markdown receipt line mismatch")
     actual_digest = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
     if stored_digest != actual_digest:
@@ -787,6 +920,13 @@ def run_post_gate(report, repo_raw, pr_raw, confirm, digest_arg, body_out):
 
     repo = validate_repo(repo_raw)
     pr_num = validate_pr_number(pr_raw)
+    target_repo, target_pr = extract_target_destination(target)
+    if target_repo is not None and target_repo.lower() != repo.lower():
+        raise Refusal(f"report target repo {target_repo} does not match --repo {repo}")
+    if target_pr is not None and target_pr != pr_num:
+        raise Refusal(f"report target PR #{target_pr} does not match --pr {pr_num}")
+
+    preview_digest = compute_preview_digest(repo, pr_num, markdown)
 
     if confirm is None:
         return 0, {
@@ -794,8 +934,9 @@ def run_post_gate(report, repo_raw, pr_raw, confirm, digest_arg, body_out):
             "outcome": "preview",
             "repo": repo,
             "pr": pr_num,
-            "same_family": bool(report.get("same_family")),
+            "same_family": same_family,
             "label": report.get("label"),
+            "preview_digest": preview_digest,
             "report_digest": actual_digest,
             "comment_body": markdown,
             "command": None,
@@ -809,18 +950,20 @@ def run_post_gate(report, repo_raw, pr_raw, confirm, digest_arg, body_out):
             "reason": "exact 'yes' required to post PR comment",
             "repo": repo,
             "pr": pr_num,
+            "preview_digest": preview_digest,
             "report_digest": actual_digest,
             "command": None,
             "receipt": receipt,
         }
 
-    if not isinstance(digest_arg, str) or not DIGEST_RE.fullmatch(digest_arg) or digest_arg != actual_digest:
+    if not isinstance(digest_arg, str) or not DIGEST_RE.fullmatch(digest_arg) or digest_arg != preview_digest:
         return 3, {
             "allowed": False,
             "outcome": "reconfirm",
-            "reason": "report digest missing or changed; preview again before confirming",
+            "reason": "preview digest missing or changed for this destination; preview again before confirming",
             "repo": repo,
             "pr": pr_num,
+            "preview_digest": preview_digest,
             "report_digest": actual_digest,
             "command": None,
             "receipt": receipt,
@@ -829,12 +972,14 @@ def run_post_gate(report, repo_raw, pr_raw, confirm, digest_arg, body_out):
     if not body_out:
         raise Refusal("--body-out is required when posting is confirmed")
 
+    refuse_io_collision([report_source], body_out, "report", "body-out")
     exclusive_write_text(body_out, markdown, "body-out")
     return 0, {
         "allowed": True,
         "outcome": "approved",
         "repo": repo,
         "pr": pr_num,
+        "preview_digest": preview_digest,
         "report_digest": actual_digest,
         "body_file": body_out,
         "command": ["gh", "pr", "comment", str(pr_num), "--repo", repo, "--body-file", body_out],
@@ -904,6 +1049,7 @@ def main(argv=None):
         if args.command == "merge":
             if args.output:
                 refuse_secret_fs_path(args.output, "output")
+                refuse_io_collision(args.input, args.output, "input", "output")
             payloads = []
             for src in args.input:
                 raw = read_text_source(src, "input", stdin_cache)
@@ -917,6 +1063,7 @@ def main(argv=None):
             )
             rendered = result["markdown"] if args.format == "markdown" else json.dumps(result, indent=2, ensure_ascii=False) + "\n"
             if args.output:
+                refuse_io_collision(args.input, args.output, "input", "output")
                 atomic_write_text(args.output, rendered, "output")
             sys.stdout.write(rendered)
             return 0
@@ -931,6 +1078,7 @@ def main(argv=None):
                 confirm=args.confirm,
                 digest_arg=args.digest,
                 body_out=args.body_out,
+                report_source=args.report,
             )
             print(json.dumps(payload, indent=2, ensure_ascii=False))
             return code

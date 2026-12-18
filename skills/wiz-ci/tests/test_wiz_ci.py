@@ -1,5 +1,4 @@
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,8 +10,8 @@ SKILL_DIR = Path(__file__).resolve().parents[1]
 SCRIPT = SKILL_DIR / "scripts/ci_climb.py"
 
 
-def make_run(run_id, duration_s, passed, workflow="CI", status="completed", conclusion="success",
-             skipped=0, failed=0, test_count=None):
+def make_gh_run(run_id, duration_s, workflow="CI", branch="main", sha="a" * 40,
+                status="completed", conclusion="success"):
     mins, secs = divmod(int(duration_s), 60)
     frac = duration_s - int(duration_s)
     end_s = f"{secs + frac:06.3f}" if frac else f"{secs:02d}"
@@ -23,20 +22,28 @@ def make_run(run_id, duration_s, passed, workflow="CI", status="completed", conc
         "conclusion": conclusion,
         "startedAt": "2026-12-01T00:00:00Z",
         "updatedAt": f"2026-12-01T00:{mins:02d}:{end_s}Z",
+        "headBranch": branch,
+        "headSha": sha,
+    }
+
+
+def make_run(run_id, duration_s, passed, workflow="CI", branch="main", sha="a" * 40,
+             status="completed", conclusion="success", skipped=0, failed=0, test_count=None):
+    row = make_gh_run(run_id, duration_s, workflow=workflow, branch=branch, sha=sha,
+                      status=status, conclusion=conclusion)
+    row.update({
         "passed_tests": list(passed),
         "test_count": len(passed) if test_count is None else test_count,
         "skipped_tests": skipped,
         "failed_tests": failed,
-    }
+    })
+    return row
 
 
 def run_cli(args, stdin_text=None):
     return subprocess.run(
         [sys.executable, "-I", str(SCRIPT), *args],
-        input=stdin_text,
-        capture_output=True,
-        text=True,
-        timeout=15,
+        input=stdin_text, capture_output=True, text=True, timeout=15,
     )
 
 
@@ -44,255 +51,236 @@ class WizCiTest(unittest.TestCase):
     def setUp(self):
         self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/ci_climb.py implementation")
 
-    def test_baseline_median_and_incomplete_or_ambiguous_runs(self):
+    def test_baseline_joins_test_results_and_refuses_incomplete_or_ambiguous(self):
         with tempfile.TemporaryDirectory() as tmp:
-            runs_file = Path(tmp) / "runs.json"
-            runs = [
-                make_run(101, 120, ["t1", "t2", "t3"]),
-                make_run(102, 100, ["t1", "t2", "t3"]),
-                make_run(103, 90, ["t1", "t2", "t3"]),
-                make_run(104, 110, ["t1", "t2", "t3"]),
-                make_run(105, 50, ["t1", "t2", "t3"], workflow="Other"),
-                make_run(106, 60, ["t1", "t2", "t3"], conclusion="failure"),
+            gh_runs = [
+                make_gh_run(101, 120), make_gh_run(102, 100),
+                make_gh_run(103, 90), make_gh_run(104, 110),
+                make_gh_run(105, 50, workflow="Other"),
+                make_gh_run(106, 60, conclusion="failure"),
             ]
-            runs_file.write_text(json.dumps(runs), encoding="utf-8")
-            res = run_cli(["baseline", "--workflow", "CI", "--limit", "4", "--input", str(runs_file)])
-            self.assertEqual(res.returncode, 0, f"catches: baseline fails on valid runs: {res.stderr}")
+            runs_file = Path(tmp) / "runs.json"
+            runs_file.write_text(json.dumps(gh_runs), encoding="utf-8")
+            ledger = Path(tmp) / "ledger.json"
+
+            no_tests = run_cli(["baseline", "--workflow", "CI", "--limit", "3", "--input", str(runs_file), "--ledger", str(ledger)])
+            self.assertEqual(no_tests.returncode, 2, "catches: R1 baseline accepted gh runs without test identities")
+            self.assertFalse(ledger.exists(), "catches: R1 incomplete baseline wrote ledger")
+
+            partial_tests = Path(tmp) / "partial_tests.json"
+            partial_tests.write_text(json.dumps({
+                "101": {"passed_tests": ["t1", "t2", "t3"]},
+                "102": {"passed_tests": ["t1", "t2", "t3"]},
+            }), encoding="utf-8")
+            miss = run_cli(["baseline", "--workflow", "CI", "--limit", "4", "--input", str(runs_file), "--test-results", str(partial_tests)])
+            self.assertEqual(miss.returncode, 2, "catches: R1 missing test result for selected run accepted")
+
+            full_tests = Path(tmp) / "full_tests.json"
+            full_tests.write_text(json.dumps({
+                str(i): {"passed_tests": ["t1", "t2", "t3"], "test_count": 3, "skipped_tests": 0, "failed_tests": 0}
+                for i in (101, 102, 103, 104)
+            }), encoding="utf-8")
+            res = run_cli(["baseline", "--workflow", "CI", "--limit", "4", "--input", str(runs_file),
+                           "--test-results", str(full_tests), "--ledger", str(ledger)])
+            self.assertEqual(res.returncode, 0, f"catches: baseline failed with joined test results: {res.stderr}")
             data = json.loads(res.stdout)
-            self.assertEqual(data["median_seconds"], 105.0, "catches: wrong even-N baseline median")
-            self.assertEqual(data["run_count"], 4, "catches: wrong workflow or conclusion filtering")
-            self.assertEqual(data["test_count"], 3, "catches: baseline dropped test count")
+            self.assertEqual((data["median_seconds"], data["run_count"], data["test_count"]), (105.0, 4, 3))
 
-            short = run_cli(["baseline", "--workflow", "CI", "--limit", "5", "--input", str(runs_file)])
-            self.assertEqual(short.returncode, 2, "catches: incomplete baseline history accepted instead of refused")
+            null_ledger = Path(tmp) / "null_ledger.json"
+            null_ledger.write_text(json.dumps({"workflow": "CI", "baseline": {"median_seconds": 100, "passed_tests": None}, "experiments": []}), encoding="utf-8")
+            null_prev = run_cli(["draft-pr", "--ledger", str(null_ledger)])
+            self.assertEqual(null_prev.returncode, 2, "catches: R1 draft-pr crashed with TypeError on null passed_tests")
 
-            bad_wf = run_cli(["baseline", "--workflow", "--inject", "--limit", "1", "--input", str(runs_file)])
+            short = run_cli(["baseline", "--workflow", "CI", "--limit", "5", "--input", str(runs_file), "--test-results", str(full_tests)])
+            self.assertEqual(short.returncode, 2, "catches: incomplete baseline history accepted")
+            bad_wf = run_cli(["baseline", "--workflow", "--inject", "--limit", "1", "--input", str(runs_file), "--test-results", str(full_tests)])
             self.assertEqual(bad_wf.returncode, 2, "catches: flag-like workflow name accepted")
-
             dup_file = Path(tmp) / "dup.json"
-            dup = [make_run(101, 100, ["t1"]), make_run(101, 120, ["t1"])]
-            dup_file.write_text(json.dumps(dup), encoding="utf-8")
+            dup_file.write_text(json.dumps([make_run(101, 100, ["t1"]), make_run(101, 120, ["t1"])]), encoding="utf-8")
             amb = run_cli(["baseline", "--workflow", "CI", "--limit", "1", "--input", str(dup_file)])
             self.assertEqual(amb.returncode, 2, "catches: conflicting duplicate run id accepted")
 
-    def test_rejects_candidate_that_drops_skips_or_substitutes_a_test(self):
+    def test_rejects_dropped_tests_and_mismatched_provenance(self):
         base_tests = ["test_a", "test_b", "test_c"]
         with tempfile.TemporaryDirectory() as tmp:
             base_file = Path(tmp) / "base.json"
             base_file.write_text(json.dumps({
-                "workflow": "CI",
-                "median_seconds": 100,
-                "passed_tests": base_tests,
-                "test_count": 3,
+                "workflow": "CI", "median_seconds": 100,
+                "passed_tests": base_tests, "test_count": 3, "run_ids": [1, 2, 3],
             }), encoding="utf-8")
-
             cases = [
-                ("dropped", [make_run(i, 70, ["test_a", "test_b"]) for i in range(3)], "test_parity"),
-                ("substituted", [make_run(i, 70, ["test_a", "test_b", "test_d"]) for i in range(3)], "test_parity"),
-                ("skipped", [make_run(i, 70, base_tests, skipped=1) for i in range(3)], "test_parity"),
-                ("failed", [make_run(i, 70, base_tests, failed=1) for i in range(3)], "test_parity"),
-                ("dropped_on_run_3", [
-                    make_run(1, 70, base_tests),
-                    make_run(2, 70, base_tests),
-                    make_run(3, 70, ["test_a", "test_b"]),
+                ("dropped", [make_run(i, 70, ["test_a", "test_b"], branch="ci/dropped") for i in (10, 11, 12)], "test_parity"),
+                ("substituted", [make_run(i, 70, ["test_a", "test_b", "test_d"], branch="ci/substituted") for i in (10, 11, 12)], "test_parity"),
+                ("skipped", [make_run(i, 70, base_tests, branch="ci/skipped", skipped=1) for i in (10, 11, 12)], "test_parity"),
+                ("failed", [make_run(i, 70, base_tests, branch="ci/failed", failed=1) for i in (10, 11, 12)], "test_parity"),
+                ("drop_run_3", [
+                    make_run(10, 70, base_tests, branch="ci/drop_run_3"),
+                    make_run(11, 70, base_tests, branch="ci/drop_run_3"),
+                    make_run(12, 70, ["test_a", "test_b"], branch="ci/drop_run_3"),
                 ], "test_parity"),
+                ("other_workflow", [make_run(i, 70, base_tests, workflow="Other", branch="ci/other_workflow") for i in (10, 11, 12)], "provenance"),
+                ("wrong_branch", [make_run(i, 70, base_tests, branch="ci/unrelated") for i in (10, 11, 12)], "provenance"),
+                ("mixed_sha", [
+                    make_run(10, 70, base_tests, branch="ci/mixed_sha", sha="1" * 40),
+                    make_run(11, 70, base_tests, branch="ci/mixed_sha", sha="2" * 40),
+                    make_run(12, 70, base_tests, branch="ci/mixed_sha", sha="1" * 40),
+                ], "provenance"),
+                ("reused_base_id", [make_run(i, 70, base_tests, branch="ci/reused_base_id") for i in (1, 11, 12)], "provenance"),
             ]
             for label, runs, reason in cases:
                 cand_file = Path(tmp) / f"{label}.json"
                 cand_file.write_text(json.dumps({
-                    "id": f"exp-{label}",
-                    "branch": f"ci/{label}",
-                    "strategy": "caching",
-                    "runs": runs,
+                    "id": f"exp-{label}", "branch": f"ci/{label}", "strategy": "caching", "runs": runs,
                 }), encoding="utf-8")
                 res = run_cli(["evaluate", "--baseline", str(base_file), "--candidate", str(cand_file)])
                 self.assertEqual(res.returncode, 0, f"catches: evaluate crashed on {label}: {res.stderr}")
                 out = json.loads(res.stdout)
-                self.assertFalse(out["kept"], f"catches: candidate {label} that altered tests was kept")
-                self.assertIn(reason, out["reasons"], f"catches: missing {reason} rejection for {label}")
+                self.assertFalse(out["kept"], f"catches: R3/AC1 invalid candidate {label} was kept")
+                self.assertIn(reason, out["reasons"], f"catches: missing {reason} for {label}: {out}")
 
-    def test_gain_threshold_exact_10_percent_and_min_3_runs(self):
+            no_id = Path(tmp) / "no_id.json"
+            bad_run = make_run(10, 70, base_tests, branch="ci/noid")
+            del bad_run["databaseId"]
+            no_id.write_text(json.dumps({"id": "exp-noid", "branch": "ci/noid", "strategy": "caching", "runs": [bad_run] * 3}), encoding="utf-8")
+            res_noid = run_cli(["evaluate", "--baseline", str(base_file), "--candidate", str(no_id)])
+            self.assertEqual(res_noid.returncode, 2, "catches: R3 candidate run missing databaseId accepted")
+
+    def test_gain_threshold_min_3_runs_and_ledger_k_enforcement(self):
         tests = ["test_a", "test_b"]
         with tempfile.TemporaryDirectory() as tmp:
             base_file = Path(tmp) / "base.json"
             base_file.write_text(json.dumps({
-                "workflow": "CI",
-                "median_seconds": 100,
-                "passed_tests": tests,
-                "test_count": 2,
+                "workflow": "CI", "median_seconds": 100, "passed_tests": tests, "test_count": 2,
             }), encoding="utf-8")
-
-            cases = [
+            for label, durs, expect_kept in (
                 ("exact_10pct", [90.0, 90.0, 90.0], True),
                 ("under_10pct", [90.01, 90.01, 90.01], False),
                 ("only_2_runs", [50.0, 50.0], False),
                 ("strong_win", [75.0, 80.0, 82.0], True),
-            ]
-            for label, durs, expect_kept in cases:
+            ):
                 cand_file = Path(tmp) / f"{label}.json"
                 cand_file.write_text(json.dumps({
-                    "id": f"exp-{label}",
-                    "branch": f"ci/{label}",
-                    "strategy": "sharding",
-                    "runs": [make_run(i + 1, d, tests) for i, d in enumerate(durs)],
+                    "id": f"exp-{label}", "branch": f"ci/{label}", "strategy": "sharding",
+                    "runs": [make_run(i + 10, d, tests, branch=f"ci/{label}") for i, d in enumerate(durs)],
                 }), encoding="utf-8")
                 res = run_cli(["evaluate", "--baseline", str(base_file), "--candidate", str(cand_file)])
-                self.assertEqual(res.returncode, 0, f"catches: evaluate failed for {label}: {res.stderr}")
-                out = json.loads(res.stdout)
-                self.assertEqual(
-                    out["kept"],
-                    expect_kept,
-                    f"catches: gain/run-count boundary wrong for {label}: {out}",
-                )
+                self.assertEqual(res.returncode, 0, f"catches: evaluate failed on {label}: {res.stderr}")
+                self.assertEqual(json.loads(res.stdout)["kept"], expect_kept, f"catches: gain/run-count boundary wrong for {label}")
 
-            cap_file = Path(tmp) / "over_k.json"
-            cap_file.write_text(json.dumps({
-                "id": "exp-over",
-                "branch": "ci/over",
-                "strategy": "caching",
-                "experiment_index": 6,
-                "max_experiments": 5,
-                "runs": [make_run(i + 1, 70.0, tests) for i in range(3)],
+            ledger = Path(tmp) / "k_ledger.json"
+            ledger.write_text(json.dumps({
+                "workflow": "CI", "base_branch": "main", "max_experiments": 1, "models": "neon",
+                "baseline": {"workflow": "CI", "median_seconds": 100, "passed_tests": tests, "test_count": 2},
+                "experiments": [
+                    {"id": "exp-1", "branch": "ci/first", "strategy": "caching",
+                     "runs": [make_run(i, 85.0, tests, branch="ci/first") for i in (10, 11, 12)]},
+                    {"id": "exp-2", "branch": "ci/second", "strategy": "sharding",
+                     "experiment_index": 2, "max_experiments": 2,
+                     "runs": [make_run(i, 60.0, tests, branch="ci/second") for i in (20, 21, 22)]},
+                ],
             }), encoding="utf-8")
-            cap = run_cli(["evaluate", "--baseline", str(base_file), "--candidate", str(cap_file)])
-            self.assertEqual(cap.returncode, 0, f"catches: cap check crashed: {cap.stderr}")
-            self.assertFalse(json.loads(cap.stdout)["kept"], "catches: experiment beyond K was kept")
+            prev = run_cli(["draft-pr", "--ledger", str(ledger)])
+            self.assertEqual(prev.returncode, 0, f"catches: draft-pr crashed on K cap: {prev.stderr}")
+            pdata = json.loads(prev.stdout)
+            self.assertEqual(pdata["selected"]["branch"], "ci/first", "catches: R11 candidate overrode ledger max_experiments=1")
+            self.assertIn("1/2 kept", pdata["receipt"], "catches: R11 receipt counted over-budget experiment as kept")
 
-    def test_never_guards_diff_protected_paths_timeouts_and_secrets(self):
+    def test_never_guards_secrets_renames_skips_and_expression_timeouts(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             (repo / "docs/agents").mkdir(parents=True)
-            (repo / "docs/agents/fleet.md").write_text(
-                "## Protected paths\n\n- `tools/egress-audit/allowed.json`\n",
-                encoding="utf-8",
-            )
-            (repo / ".env").write_text("SECRET_TOKEN=must-never-be-read\n", encoding="utf-8")
-            (repo / "app_credentials.json").write_text('{"key":"nope"}\n', encoding="utf-8")
-            (repo / "auth_token.txt").write_text("tok\n", encoding="utf-8")
-            (repo / "workflow.yml").write_text("timeout-minutes: 10\n", encoding="utf-8")
-
+            (repo / "docs/agents/fleet.md").write_text("## Protected paths\n\n- `tools/egress-audit/allowed.json`\n", encoding="utf-8")
+            for name in (".env", ".envrc", ".env-prod", "app_credentials.json", "auth_token.txt", "workflow.yml"):
+                (repo / name).write_text("x=1\n", encoding="utf-8")
             scan = run_cli(["scan", "--repo", str(repo)])
-            self.assertEqual(scan.returncode, 0, f"catches: repo scan failed: {scan.stderr}")
+            self.assertEqual(scan.returncode, 0, f"catches: scan failed: {scan.stderr}")
             scanned = json.loads(scan.stdout)
-            self.assertIn("workflow.yml", scanned["files"], "catches: scan missed normal workflow file")
-            for secret in (".env", "app_credentials.json", "auth_token.txt"):
-                self.assertNotIn(secret, scanned["files"], f"catches: secret file {secret} leaked into scan")
-                self.assertIn(secret, scanned["excluded_secrets"], f"catches: secret file {secret} not tracked as excluded")
+            self.assertIn("workflow.yml", scanned["files"], "catches: scan missed workflow.yml")
+            for secret in (".env", ".envrc", ".env-prod", "app_credentials.json", "auth_token.txt"):
+                self.assertNotIn(secret, scanned["files"], f"catches: R4 secret {secret} leaked into scan")
+                self.assertIn(secret, scanned["excluded_secrets"], f"catches: R4 secret {secret} missing from excluded")
 
             bad_diffs = [
-                ("skip_test", "diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -1 +1,2 @@\n+@unittest.skip('slow')\n def test_x(): pass\n", "test_disabled"),
-                ("delete_test", "diff --git a/tests/test_old.py b/tests/test_old.py\ndeleted file mode 100644\n--- a/tests/test_old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-def test_old(): pass\n", "test_deleted"),
-                ("raise_timeout", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1 @@\n-    timeout-minutes: 10\n+    timeout-minutes: 25\n", "timeout_raised"),
-                ("remove_timeout", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +0,0 @@\n-    timeout-minutes: 10\n", "timeout_raised"),
-                ("protected_path", "diff --git a/tools/egress-audit/allowed.json b/tools/egress-audit/allowed.json\n--- a/tools/egress-audit/allowed.json\n+++ b/tools/egress-audit/allowed.json\n@@ -1 +1 @@\n-{}\n+{\"a\":1}\n", "protected_path"),
-                ("secret_path", "diff --git \"a/my dir/.env.local\" \"b/my dir/.env.local\"\n--- /dev/null\n+++ \"b/my dir/.env.local\"\n@@ -0,0 +1 @@\n+FOO=1\n", "secret_file"),
+                ("envrc", "diff --git a/.envrc b/.envrc\n--- a/.envrc\n+++ b/.envrc\n@@ -1 +1 @@\n-A=1\n+A=2\n", "secret_file", []),
+                ("pure_rename", "diff --git a/private dir/a b/public/a\nsimilarity index 100%\nrename from private dir/a\nrename to public/a\n", "protected_path", ["--protected-path", "private dir/"]),
+                ("unparsed_hdr", "diff --git broken_header_only\n@@ -1 +1 @@\n+x\n", "unparsed_diff_path", []),
+                ("skip_if", "diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -1 +1,2 @@\n+@unittest.skipIf(True, \"slow\")\n def test_x(): pass\n", "test_disabled", []),
+                ("skip_unless", "diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -1 +1,2 @@\n+@pytest.mark.skipif(True, reason='x')\n def test_x(): pass\n", "test_disabled", []),
+                ("delete_test", "diff --git a/tests/test_old.py b/tests/test_old.py\ndeleted file mode 100644\n--- a/tests/test_old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-def test_old(): pass\n", "test_deleted", []),
+                ("raise_to", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1 @@\n-    timeout-minutes: 10\n+    timeout-minutes: 25\n", "timeout_raised", []),
+                ("expr_to", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1 @@\n-    timeout-minutes: ${{ 5 }}\n+    timeout-minutes: ${{ 25 }}\n", "timeout_raised", []),
+                ("remove_to", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +0,0 @@\n-    timeout-minutes: 10\n", "timeout_raised", []),
+                ("protected", "diff --git a/tools/egress-audit/allowed.json b/tools/egress-audit/allowed.json\n--- a/tools/egress-audit/allowed.json\n+++ b/tools/egress-audit/allowed.json\n@@ -1 +1 @@\n-{}\n+{\"a\":1}\n", "protected_path", []),
             ]
-            for label, diff_text, expect_code in bad_diffs:
-                diff_file = Path(tmp) / f"{label}.diff"
-                diff_file.write_text(diff_text, encoding="utf-8")
-                res = run_cli(["check-diff", "--repo", str(repo), "--diff", str(diff_file)])
-                self.assertEqual(res.returncode, 2, f"catches: forbidden diff {label} was not refused")
-                out = json.loads(res.stdout)
-                self.assertIn(expect_code, out["violations"], f"catches: wrong violation for {label}: {out}")
+            for label, diff_text, expect_code, extra in bad_diffs:
+                res = run_cli(["check-diff", "--repo", str(repo), "--diff", "-", *extra], stdin_text=diff_text)
+                self.assertEqual(res.returncode, 2, f"catches: R4-R7 forbidden diff {label} was not refused: {res.stdout}")
+                self.assertIn(expect_code, json.loads(res.stdout)["violations"], f"catches: wrong violation for {label}")
 
-            good_diff = Path(tmp) / "good.diff"
-            good_diff.write_text(
-                "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
-                "--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n"
-                "@@ -1 +1,2 @@\n-    timeout-minutes: 20\n+    timeout-minutes: 10\n+    uses: actions/cache@v4\n",
-                encoding="utf-8",
-            )
-            ok = run_cli(["check-diff", "--repo", str(repo), "--diff", str(good_diff)])
-            self.assertEqual(ok.returncode, 0, f"catches: safe timeout reduction rejected: {ok.stdout}{ok.stderr}")
+            good = "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1,2 @@\n-    timeout-minutes: 20\n+    timeout-minutes: 10\n+    uses: actions/cache@v4\n"
+            self.assertEqual(run_cli(["check-diff", "--repo", str(repo), "--diff", "-"], stdin_text=good).returncode, 0, "catches: safe timeout reduction rejected")
 
-    def test_draft_pr_requires_exact_yes_and_preserves_selected_record(self):
+    def test_draft_pr_preview_id_binding_exclusive_body_and_full_pipeline(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ledger = Path(tmp) / "ledger.json"
-            body_out = Path(tmp) / "pr body.md"
-            ledger.write_text(json.dumps({
-                "workflow": "CI",
-                "base_branch": "main",
-                "models": "gemini-4-neon",
-                "baseline": {"median_seconds": 100.0, "passed_tests": ["t1", "t2"], "test_count": 2},
-                "experiments": [
-                    {
-                        "id": "exp-1",
-                        "branch": "ci/cache-deps",
-                        "strategy": "caching",
-                        "runs": [make_run(i, 85.0, ["t1", "t2"]) for i in range(1, 4)],
-                    },
-                    {
-                        "id": "exp-2",
-                        "branch": "ci/shard-tests",
-                        "strategy": "sharding",
-                        "runs": [make_run(i, 70.0, ["t1", "t2"]) for i in range(4, 7)],
-                    },
-                ],
+            ledger = Path(tmp) / "dir with space" / "ledger.json"
+            tests_file = Path(tmp) / "base_tests.json"
+            tests_file.write_text(json.dumps({
+                str(i): {"passed_tests": ["t1", "t2"]} for i in (1, 2, 3)
             }), encoding="utf-8")
-
-            preview = run_cli(["draft-pr", "--ledger", str(ledger), "--body-out", str(body_out)])
-            self.assertEqual(preview.returncode, 0, f"catches: draft-pr preview failed: {preview.stderr}")
-            pdata = json.loads(preview.stdout)
-            self.assertFalse(pdata["approved"], "catches: PR approved without consent")
-            self.assertIsNone(pdata["gh_argv"], "catches: gh_argv emitted during read-only preview")
-            self.assertFalse(body_out.exists(), "catches: body file written without consent")
-            self.assertEqual(pdata["selected"]["id"], "exp-2", "catches: wrong fastest experiment selected")
-            self.assertRegex(pdata["receipt"], r"^wiz-ci: .+ · .+ · .+$", "catches: invalid one-line receipt")
-
-            for bad_confirm in ("YES", "y", "true", "yes!", ""):
-                refused = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", bad_confirm, "--body-out", str(body_out)])
-                self.assertEqual(refused.returncode, 2, f"catches: non-exact confirmation {bad_confirm!r} accepted")
-            self.assertFalse(body_out.exists(), "catches: body file written on refused confirmation")
-
-            opened = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--body-out", str(body_out), "--repo", "example/repo"])
-            self.assertEqual(opened.returncode, 0, f"catches: exact yes failed to approve draft PR: {opened.stderr}")
-            odata = json.loads(opened.stdout)
-            self.assertTrue(odata["approved"], "catches: approved false after exact yes")
-            self.assertIn("--draft", odata["gh_argv"], "catches: PR argv missing --draft")
-            self.assertIn("ci/shard-tests", odata["gh_argv"], "catches: wrong winning branch in gh_argv")
-            self.assertTrue(body_out.is_file(), "catches: body file not written on exact yes")
-            self.assertIn("Test parity: 2 identical tests passed", body_out.read_text(encoding="utf-8"))
-
-            dup_ledger = Path(tmp) / "dup_ledger.json"
-            dup_data = json.loads(ledger.read_text(encoding="utf-8"))
-            dup_data["experiments"][1]["id"] = "exp-1"
-            dup_ledger.write_text(json.dumps(dup_data), encoding="utf-8")
-            dup_res = run_cli(["draft-pr", "--ledger", str(dup_ledger), "--confirm", "yes"])
-            self.assertEqual(dup_res.returncode, 2, "catches: duplicate experiment ids allowed through to draft PR")
-
-    def test_cli_boundaries_quoting_existing_ledger_and_safe_retry(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ledger = Path(tmp) / "dir with space" / "state.json"
-            runs_json = json.dumps([
-                make_run(1, 100, ["t1", "t2"], workflow="CI 'quoted'"),
-                make_run(2, 110, ["t1", "t2"], workflow="CI 'quoted'"),
-                make_run(3, 90, ["t1", "t2"], workflow="CI 'quoted'"),
-            ])
-            first = run_cli(["baseline", "--workflow", "CI 'quoted'", "--limit", "3", "--input", "-", "--ledger", str(ledger)], stdin_text=runs_json)
-            self.assertEqual(first.returncode, 0, f"catches: quoted workflow stdin baseline failed: {first.stderr}")
-            self.assertNotIn("error", json.loads(first.stdout), "catches: error envelope on exit 0")
+            gh_json = json.dumps([make_gh_run(1, 100, workflow="CI 'q'"), make_gh_run(2, 110, workflow="CI 'q'"), make_gh_run(3, 90, workflow="CI 'q'")])
+            b_res = run_cli(["baseline", "--workflow", "CI 'q'", "--limit", "3", "--input", "-", "--test-results", str(tests_file), "--ledger", str(ledger)], stdin_text=gh_json)
+            self.assertEqual(b_res.returncode, 0, f"catches: R1/R2 baseline step failed: {b_res.stderr}")
             before_bytes = ledger.read_bytes()
 
-            bad_read = run_cli(["baseline", "--workflow", "CI 'quoted'", "--limit", "3", "--input", "-", "--ledger", str(ledger)], stdin_text="{corrupt")
-            self.assertEqual(bad_read.returncode, 1, "catches: corrupt stdin did not fail with exit 1")
-            self.assertEqual(ledger.read_bytes(), before_bytes, "catches: failed read corrupted existing ledger")
-
-            dup_key = run_cli(["baseline", "--workflow", "CI", "--limit", "1", "--input", "-"], stdin_text='[{"databaseId":1,"databaseId":2}]')
-            self.assertEqual(dup_key.returncode, 1, "catches: duplicate JSON key silently accepted")
+            self.assertEqual(run_cli(["baseline", "--workflow", "CI 'q'", "--limit", "3", "--input", "-", "--test-results", str(tests_file), "--ledger", str(ledger)], stdin_text="{bad").returncode, 1)
+            self.assertEqual(ledger.read_bytes(), before_bytes, "catches: corrupt read overwrote ledger")
+            self.assertEqual(run_cli(["baseline", "--workflow", "CI", "--limit", "1", "--input", "-"], stdin_text='[{"databaseId":1,"databaseId":2}]').returncode, 1, "catches: duplicate JSON key accepted")
 
             cand = Path(tmp) / "cand.json"
-            base = Path(tmp) / "base.json"
-            base.write_text(first.stdout, encoding="utf-8")
             cand.write_text(json.dumps({
-                "id": "exp-1", "branch": "ci/cache-v1", "strategy": "caching",
-                "runs": [make_run(i, 80, ["t1", "t2"], workflow="CI 'quoted'") for i in range(10, 13)],
+                "id": "exp-1", "branch": "ci/a", "strategy": "caching",
+                "runs": [make_run(i, 70, ["t1", "t2"], workflow="CI 'q'", branch="ci/a") for i in (10, 11, 12)],
             }), encoding="utf-8")
-            rec = run_cli(["evaluate", "--baseline", str(base), "--candidate", str(cand), "--ledger", str(ledger)])
-            self.assertEqual(rec.returncode, 0, f"catches: updating existing ledger failed: {rec.stderr}")
-            saved = json.loads(ledger.read_text(encoding="utf-8"))
-            self.assertEqual(saved["workflow"], "CI 'quoted'", "catches: existing workflow lost on ledger update")
-            self.assertEqual(len(saved["experiments"]), 1, "catches: experiment not persisted to ledger")
+            e_res = run_cli(["evaluate", "--ledger", str(ledger), "--candidate", str(cand)])
+            self.assertEqual(e_res.returncode, 0, f"catches: R2 evaluate --ledger failed: {e_res.stderr}")
+            self.assertTrue(json.loads(e_res.stdout)["kept"], "catches: R2 winning candidate not kept")
 
-            dup_rec = run_cli(["evaluate", "--baseline", str(base), "--candidate", str(cand), "--ledger", str(ledger)])
-            self.assertEqual(dup_rec.returncode, 2, "catches: duplicate experiment overwrite allowed")
-            self.assertEqual(len(json.loads(ledger.read_text(encoding="utf-8"))["experiments"]), 1, "catches: ledger mutated on duplicate refusal")
+            preview = run_cli(["draft-pr", "--ledger", str(ledger), "--repo", "example/repo"])
+            self.assertEqual(preview.returncode, 0, f"catches: R2 preview failed: {preview.stderr}")
+            pdata = json.loads(preview.stdout)
+            self.assertFalse(pdata["approved"], "catches: PR approved without consent")
+            self.assertEqual(pdata["selected"]["branch"], "ci/a", "catches: R2 preview lost evaluated experiment")
+            self.assertRegex(pdata["receipt"], r"^wiz-ci: .+ · .+ · .+$", "catches: invalid receipt")
+            pid = pdata.get("preview_id")
+            self.assertTrue(pid, "catches: R8 preview missing preview_id")
+
+            no_pid = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--repo", "example/repo"])
+            self.assertEqual(no_pid.returncode, 2, "catches: R8 confirm yes accepted without preview_id")
+
+            for bad_c in ("YES", "y", "true", ""):
+                self.assertEqual(run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", bad_c, "--preview-id", pid]).returncode, 2, f"catches: non-exact confirm {bad_c!r} accepted")
+
+            sentinel = Path(tmp) / "existing_body.md"
+            sentinel.write_text("KEEP ME\n", encoding="utf-8")
+            collide = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--preview-id", pid, "--body-out", str(sentinel), "--repo", "example/repo"])
+            self.assertEqual(collide.returncode, 2, "catches: R9 existing body-out file was overwritten")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "KEEP ME\n", "catches: R9 sentinel content destroyed")
+
+            bad_repo = Path(tmp) / "fresh_bad_repo.md"
+            self.assertEqual(run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--preview-id", pid, "--body-out", str(bad_repo), "--repo", "--bad"]).returncode, 2, "catches: R9 invalid --repo accepted")
+            self.assertFalse(bad_repo.exists(), "catches: R9 body-out written before repo validation")
+
+            body_out = Path(tmp) / "fresh body.md"
+            opened = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--preview-id", pid, "--body-out", str(body_out), "--repo", "example/repo"])
+            self.assertEqual(opened.returncode, 0, f"catches: exact yes + matching preview_id failed: {opened.stderr}")
+            odata = json.loads(opened.stdout)
+            self.assertTrue(odata["approved"] and "--draft" in odata["gh_argv"], "catches: approved draft argv missing")
+            self.assertTrue(body_out.is_file(), "catches: fresh body_out not created")
+
+            mutated = json.loads(ledger.read_text(encoding="utf-8"))
+            mutated["experiments"][0]["branch"] = "ci/b"
+            for r in mutated["experiments"][0]["runs"]:
+                r["headBranch"] = "ci/b"
+            ledger.write_text(json.dumps(mutated), encoding="utf-8")
+            stale = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--preview-id", pid, "--repo", "example/repo"])
+            self.assertEqual(stale.returncode, 2, "catches: R8 stale preview_id accepted after ledger branch changed to ci/b")

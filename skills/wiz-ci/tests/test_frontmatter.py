@@ -29,6 +29,9 @@ class WizCiFrontmatterTest(unittest.TestCase):
         for needle in (
             "[`hill-climb`]",
             "gh run list --json",
+            "--test-results",
+            "evaluate --ledger",
+            "--preview-id",
             "10%",
             "at least 3 runs",
             "identical set of tests passed",

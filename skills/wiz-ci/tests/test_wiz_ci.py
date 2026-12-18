@@ -203,12 +203,18 @@ class WizCiTest(unittest.TestCase):
             bad_diffs = [
                 ("envrc", "diff --git a/.envrc b/.envrc\n--- a/.envrc\n+++ b/.envrc\n@@ -1 +1 @@\n-A=1\n+A=2\n", "secret_file", []),
                 ("pure_rename", "diff --git a/private dir/a b/public/a\nsimilarity index 100%\nrename from private dir/a\nrename to public/a\n", "protected_path", ["--protected-path", "private dir/"]),
+                ("bad_escape", 'diff --git "a/bad\\377/x" "b/public/x"\nrename from "bad\\377/x"\nrename to public/x\n', "unparsed_diff_path", []),
                 ("unparsed_hdr", "diff --git broken_header_only\n@@ -1 +1 @@\n+x\n", "unparsed_diff_path", []),
                 ("skip_if", "diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -1 +1,2 @@\n+@unittest.skipIf(True, \"slow\")\n def test_x(): pass\n", "test_disabled", []),
+                ("direct_skip_if", "diff --git a/tests/test_slow.py b/tests/test_slow.py\n--- a/tests/test_slow.py\n+++ b/tests/test_slow.py\n@@ -1 +1,2 @@\n+@skipIf(True, \"slow\")\n def test_x(): pass\n", "test_disabled", []),
+                ("direct_skip", "diff --git a/tests/test_slow.py b/tests/test_slow.py\n--- a/tests/test_slow.py\n+++ b/tests/test_slow.py\n@@ -1 +1,2 @@\n+@skip(\"slow\")\n def test_x(): pass\n", "test_disabled", []),
+                ("direct_skip_unless", "diff --git a/tests/test_slow.py b/tests/test_slow.py\n--- a/tests/test_slow.py\n+++ b/tests/test_slow.py\n@@ -1 +1,2 @@\n+@skipUnless(False, \"slow\")\n def test_x(): pass\n", "test_disabled", []),
                 ("skip_unless", "diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n@@ -1 +1,2 @@\n+@pytest.mark.skipif(True, reason='x')\n def test_x(): pass\n", "test_disabled", []),
                 ("delete_test", "diff --git a/tests/test_old.py b/tests/test_old.py\ndeleted file mode 100644\n--- a/tests/test_old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-def test_old(): pass\n", "test_deleted", []),
                 ("raise_to", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1 @@\n-    timeout-minutes: 10\n+    timeout-minutes: 25\n", "timeout_raised", []),
                 ("expr_to", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1 @@\n-    timeout-minutes: ${{ 5 }}\n+    timeout-minutes: ${{ 25 }}\n", "timeout_raised", []),
+                ("swapped_expr_to", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1,6 +1,6 @@\n   job_a:\n-    timeout-minutes: ${{ 5 }}\n+    timeout-minutes: ${{ 25 }}\n   job_b:\n-    timeout-minutes: ${{ 25 }}\n+    timeout-minutes: ${{ 5 }}\n", "timeout_raised", []),
+                ("masked_remove_to", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1,6 +1,5 @@\n   job_a:\n-    timeout-minutes: 30\n+    timeout-minutes: 5\n   job_b:\n-    timeout-minutes: 10\n     runs-on: ubuntu-latest\n", "timeout_raised", []),
                 ("remove_to", "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +0,0 @@\n-    timeout-minutes: 10\n", "timeout_raised", []),
                 ("protected", "diff --git a/tools/egress-audit/allowed.json b/tools/egress-audit/allowed.json\n--- a/tools/egress-audit/allowed.json\n+++ b/tools/egress-audit/allowed.json\n@@ -1 +1 @@\n-{}\n+{\"a\":1}\n", "protected_path", []),
             ]
@@ -216,6 +222,22 @@ class WizCiTest(unittest.TestCase):
                 res = run_cli(["check-diff", "--repo", str(repo), "--diff", "-", *extra], stdin_text=diff_text)
                 self.assertEqual(res.returncode, 2, f"catches: R4-R7 forbidden diff {label} was not refused: {res.stdout}")
                 self.assertIn(expect_code, json.loads(res.stdout)["violations"], f"catches: wrong violation for {label}")
+
+            git_repo = Path(tmp) / "git_nonascii"
+            git_repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=git_repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=git_repo, check=True)
+            (git_repo / "café").mkdir()
+            (git_repo / "café" / "x").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=git_repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=git_repo, check=True)
+            (git_repo / "public").mkdir()
+            subprocess.run(["git", "mv", "café/x", "public/x"], cwd=git_repo, check=True)
+            real_diff = subprocess.run(["git", "-c", "core.quotePath=true", "diff", "--cached"], cwd=git_repo, capture_output=True, text=True, check=True).stdout
+            r5_res = run_cli(["check-diff", "--repo", str(git_repo), "--diff", "-", "--protected-path", "café/"], stdin_text=real_diff)
+            self.assertEqual(r5_res.returncode, 2, f"catches: R5 real non-ASCII git rename bypassed protected_path: {r5_res.stdout}")
+            self.assertIn("protected_path", json.loads(r5_res.stdout)["violations"], "catches: R5 missing protected_path on octal-escaped rename")
 
             good = "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1,2 @@\n-    timeout-minutes: 20\n+    timeout-minutes: 10\n+    uses: actions/cache@v4\n"
             self.assertEqual(run_cli(["check-diff", "--repo", str(repo), "--diff", "-"], stdin_text=good).returncode, 0, "catches: safe timeout reduction rejected")

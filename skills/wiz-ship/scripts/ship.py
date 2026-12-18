@@ -1,0 +1,842 @@
+#!/usr/bin/env python3
+import argparse
+import fnmatch
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+SCHEMA_DECISION = 'openwiz.wiz-ship.v1'
+SCHEMA_RECORD = 'openwiz.wiz-ship-record.v1'
+SCHEMA_RECEIPT = 'openwiz.receipt.v1'
+SCHEMA_SETUP = 'openwiz.setup-state.v1'
+
+DEFAULT_TIMEOUT = 15.0
+DEFAULT_RECEIPT_TIMEOUT = 30.0
+
+GATES_INIT = Path(__file__).resolve().parents[2] / 'launch-fleet' / 'scripts' / 'gates' / '__init__.py'
+
+HOST_RE = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
+SPEC_RE = re.compile(r'^[1-9][0-9]{0,9}$')
+INT_RE = re.compile(r'^(?:0|[1-9][0-9]*)$')
+SEP_CELL_RE = re.compile(r'^:?-{3,}:?$')
+START_LINE_RE = re.compile(r'^start #([1-9][0-9]{0,8}): ')
+HOLD_LINE_RE = re.compile(r'^look #([1-9][0-9]{0,8}): start held by (gate tempo: .*)$')
+ANY_HOLD_RE = re.compile(r'^look #([1-9][0-9]{0,8}): start held by (.*)$')
+
+SECRET_GLOBS = (
+    '.env',
+    '.env.*',
+    '*credentials*',
+    '*token*',
+    '*.pem',
+    '*.key',
+    '*.p12',
+    '*.pfx',
+    'id_rsa',
+    'id_rsa.*',
+    'id_ed25519',
+    'id_ed25519.*',
+    '.netrc',
+    '.npmrc',
+    '.pypirc',
+    'auth.json',
+    'secrets.*',
+    '.apptoken',
+)
+
+SKIP_DIRS = frozenset({'.git', '__pycache__', 'node_modules'})
+
+PROVIDER_FAMILY = {
+    'claude-code': 'claude',
+    'codex': 'gpt',
+    'antigravity': 'gemini',
+}
+
+PASSTHROUGH_ENV = (
+    'PATH',
+    'HOME',
+    'XDG_STATE_HOME',
+    'OPENWIZ_STATE_DIR',
+    'LAUNCH_FLEET_STATE_DIR',
+    'LAUNCH_FLEET_RUNS',
+    'LAUNCH_FLEET_COSTS',
+    'LAUNCH_FLEET_NOW',
+    'LAUNCH_FLEET_FLEET_MD',
+    'LAUNCH_FLEET_HOME',
+    'LAUNCH_FLEET_TEMPO_MAX_AGE',
+    'GH_REPO',
+)
+
+
+def strict_json_loads(text):
+    def no_dups(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise ValueError('duplicate key')
+            out[key] = value
+        return out
+
+    return json.loads(text, object_pairs_hook=no_dups)
+
+
+def positive_float(raw):
+    try:
+        value = float(raw)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError('must be a positive number') from err
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError('must be a positive number')
+    return value
+
+
+def non_negative_int(raw):
+    if not INT_RE.fullmatch(raw):
+        raise argparse.ArgumentTypeError('must be a non-negative integer')
+    return int(raw)
+
+
+def valid_host(name):
+    return isinstance(name, str) and 1 <= len(name) <= 40 and name != 'cloudroom' and bool(HOST_RE.fullmatch(name))
+
+
+def sanitize_one_line(text):
+    return re.sub(r'[\x00-\x1f\x7f]+', ' ', str(text)).strip()
+
+
+def matches_secret_name(name):
+    lower = name.lower()
+    return any(fnmatch.fnmatchcase(lower, pattern) for pattern in SECRET_GLOBS)
+
+
+def is_secret_path(path):
+    candidate = Path(path)
+    if any(matches_secret_name(part) for part in candidate.parts):
+        return True
+    if candidate.is_symlink():
+        try:
+            raw_target = os.readlink(candidate)
+        except OSError:
+            return True
+        if any(matches_secret_name(part) for part in Path(raw_target).parts):
+            return True
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        return True
+    return any(matches_secret_name(part) for part in resolved.parts)
+
+
+def read_regular_text(path, label):
+    target = Path(path)
+    if is_secret_path(target):
+        raise PermissionError(f'{label}: secret path refused')
+    if target.is_symlink():
+        raise ValueError(f'{label}: symlink refused')
+    if not target.is_file():
+        raise ValueError(f'{label}: file missing or not a regular file')
+    return target.read_text(encoding='utf-8')
+
+
+def strip_ticks(cell):
+    cell = cell.strip()
+    if len(cell) >= 2 and cell[0] == '`' and cell[-1] == '`':
+        return cell[1:-1].strip()
+    return cell
+
+
+def parse_spawn_flags(cell):
+    inner = strip_ticks(cell)
+    parts = inner.split()
+    provider = None
+    model = None
+    idx = 0
+    while idx < len(parts):
+        token = parts[idx]
+        if token == '--provider' and idx + 1 < len(parts):
+            provider = parts[idx + 1]
+            idx += 2
+        elif token == '--model' and idx + 1 < len(parts):
+            model = parts[idx + 1]
+            idx += 2
+        elif token == '--reasoning-level' and idx + 1 < len(parts):
+            idx += 2
+        else:
+            idx += 1
+    return provider, model
+
+
+def parse_fleet_md(text):
+    lines = text.splitlines()
+    in_fence = False
+    current = None
+    models_rows = {}
+    has_tempo = False
+    max_agents = None
+
+    for line in lines:
+        if re.match(r'^\s*(```|~~~)', line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if line.startswith('## '):
+            heading = line[3:].strip().lower()
+            current = heading
+            if heading == 'tempo':
+                has_tempo = True
+            continue
+        stripped = line.strip()
+        if not stripped.startswith('|') or not stripped.endswith('|'):
+            continue
+        cells = [c.strip() for c in stripped[1:-1].split('|')]
+        if all(SEP_CELL_RE.fullmatch(c) for c in cells):
+            continue
+        if current == 'models' and len(cells) == 5:
+            role = cells[0].lower()
+            if role == 'role':
+                continue
+            provider, model = parse_spawn_flags(cells[4])
+            models_rows[role] = {
+                'harness': cells[1],
+                'model_name': cells[2],
+                'provider': provider,
+                'model': model or cells[2],
+            }
+        elif current == 'tempo' and len(cells) == 2:
+            key = strip_ticks(cells[0]).lower()
+            val = strip_ticks(cells[1])
+            if key == 'max agents' and INT_RE.fullmatch(val):
+                max_agents = int(val)
+
+    builder = models_rows.get('builder')
+    reviewer = models_rows.get('reviewer')
+    builder_family = PROVIDER_FAMILY.get(builder['provider']) if builder else None
+    reviewer_family = PROVIDER_FAMILY.get(reviewer['provider']) if reviewer else None
+
+    if builder_family is None:
+        review_family = 'waits (unknown family)'
+    elif reviewer_family is None:
+        review_family = 'waits (unknown family)'
+    elif reviewer_family == builder_family:
+        review_family = 'waits (same family)'
+    else:
+        review_family = reviewer_family
+
+    models = []
+    for role_row in (builder, reviewer):
+        if role_row and role_row.get('provider') and role_row.get('model'):
+            label = f"{role_row['provider']}/{role_row['model']}"
+            if label not in models:
+                models.append(label)
+
+    return {
+        'builder': builder,
+        'reviewer': reviewer,
+        'review_family': review_family,
+        'has_tempo': has_tempo,
+        'max_agents': max_agents,
+        'models': models,
+    }
+
+
+def load_tickets(path_arg):
+    if path_arg == '-':
+        raw = sys.stdin.read()
+    else:
+        raw = read_regular_text(path_arg, 'tickets')
+    data = strict_json_loads(raw)
+    spec_num = None
+    if isinstance(data, dict):
+        if 'spec' in data and data['spec'] is not None:
+            if type(data['spec']) is not int or data['spec'] < 1:
+                raise ValueError('tickets: invalid spec number')
+            spec_num = data['spec']
+        rows = data.get('tickets')
+    elif isinstance(data, list):
+        rows = data
+    else:
+        raise ValueError('tickets: expected JSON object or array')
+
+    if not isinstance(rows, list) or len(rows) == 0:
+        raise ValueError('tickets: expected non-empty tickets list')
+
+    seen = set()
+    tickets = []
+    for entry in rows:
+        if not isinstance(entry, dict):
+            raise ValueError('tickets: each ticket must be a JSON object')
+        number = entry.get('number')
+        if type(number) is not int or number < 1:
+            raise ValueError('tickets: each ticket requires positive integer number')
+        if number in seen:
+            raise ValueError(f'tickets: duplicate ticket #{number}')
+        seen.add(number)
+        state = entry.get('state', 'OPEN')
+        if not isinstance(state, str) or not state.strip():
+            raise ValueError('tickets: invalid ticket state')
+        blocked_by = entry.get('blocked_by', [])
+        if not isinstance(blocked_by, list) or not all(type(b) is int and b >= 1 for b in blocked_by):
+            raise ValueError('tickets: blocked_by must be a list of positive integers')
+        title = sanitize_one_line(entry.get('title', f'ticket #{number}')) or f'ticket #{number}'
+        tickets.append({
+            'number': number,
+            'title': title,
+            'state': state.upper(),
+            'blocked_by': blocked_by,
+        })
+
+    open_numbers = {t['number'] for t in tickets if t['state'] != 'CLOSED'}
+    ready = [
+        t for t in tickets
+        if t['state'] != 'CLOSED' and not any(b in open_numbers for b in t['blocked_by'])
+    ]
+    return spec_num, tickets, ready
+
+
+def resolve_host(host_arg, state_file_arg):
+    if host_arg is not None:
+        if not valid_host(host_arg):
+            raise ValueError('invalid host name')
+        return host_arg
+    if state_file_arg is not None:
+        raw = read_regular_text(state_file_arg, 'state-file')
+        data = strict_json_loads(raw)
+        if not isinstance(data, dict) or data.get('schema') != SCHEMA_SETUP:
+            raise ValueError('state-file: invalid setup state schema')
+        project = data.get('project')
+        if not isinstance(project, dict):
+            raise ValueError('state-file: missing project object')
+        host = project.get('host')
+        if not valid_host(host):
+            raise ValueError('state-file: missing or invalid project.host')
+        return host
+    raise ValueError('host required: pass --host or --state-file')
+
+
+def load_fleet_info(fleet_arg):
+    if fleet_arg is not None:
+        raw = read_regular_text(fleet_arg, 'fleet')
+        return parse_fleet_md(raw), Path(fleet_arg)
+    default_path = Path.cwd() / 'docs' / 'agents' / 'fleet.md'
+    if default_path.is_file() and not default_path.is_symlink():
+        raw = read_regular_text(default_path, 'fleet')
+        return parse_fleet_md(raw), default_path
+    return {
+        'builder': None,
+        'reviewer': None,
+        'review_family': 'waits (unknown family)',
+        'has_tempo': False,
+        'max_agents': None,
+        'models': [],
+    }, None
+
+
+def run_tempo_gate(ready_tickets, spec_num, fleet_path, gate_script, timeout):
+    if not ready_tickets:
+        return [], []
+    lines = []
+    suffix = f' (spec #{spec_num})' if spec_num is not None else ''
+    for ticket in ready_tickets:
+        lines.append(f"start #{ticket['number']}: {ticket['title']}{suffix}\n")
+    stdin_payload = ''.join(lines)
+
+    env = {k: os.environ[k] for k in PASSTHROUGH_ENV if k in os.environ}
+    if fleet_path is not None and 'LAUNCH_FLEET_FLEET_MD' not in env:
+        env['LAUNCH_FLEET_FLEET_MD'] = str(fleet_path.resolve())
+
+    try:
+        proc = subprocess.run(
+            [sys.executable, '-I', str(gate_script)],
+            input=stdin_payload,
+            cwd=str(Path.cwd()),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return [], ['gate tempo: timed out']
+    except OSError:
+        return [], ['gate tempo: could not start']
+
+    if proc.returncode != 0:
+        return [], [f'gate tempo: failed with exit {proc.returncode}']
+
+    expected = [t['number'] for t in ready_tickets]
+    admitted = []
+    holds = []
+    seen = []
+    for raw_line in proc.stdout.splitlines():
+        m_start = START_LINE_RE.match(raw_line)
+        if m_start:
+            num = int(m_start.group(1))
+            admitted.append(num)
+            seen.append(num)
+            continue
+        m_tempo = HOLD_LINE_RE.match(raw_line)
+        if m_tempo:
+            num = int(m_tempo.group(1))
+            holds.append(sanitize_one_line(m_tempo.group(2)))
+            seen.append(num)
+            continue
+        m_any = ANY_HOLD_RE.match(raw_line)
+        if m_any:
+            num = int(m_any.group(1))
+            holds.append(sanitize_one_line(m_any.group(2)))
+            seen.append(num)
+            continue
+        return [], ['gate tempo: unexpected output']
+
+    if seen != expected:
+        return [], ['gate tempo: output did not match ready tickets']
+    return admitted, holds
+
+
+def format_one_line_receipt(what, counts, models):
+    models_text = ', '.join(models) if models else 'unknown'
+    return f'wiz-ship: {what} · {counts} · {models_text}'
+
+
+def build_plan(args):
+    spec_num, tickets, ready = load_tickets(args.tickets)
+    if args.spec is not None:
+        if not SPEC_RE.fullmatch(args.spec):
+            raise argparse.ArgumentTypeError('spec must be a positive integer')
+        parsed_spec = int(args.spec)
+        if spec_num is not None and spec_num != parsed_spec:
+            raise ValueError('spec argument disagrees with tickets file spec')
+        spec_num = parsed_spec
+    host = resolve_host(args.host, args.state_file)
+    fleet_info, fleet_path = load_fleet_info(args.fleet)
+
+    ticket_count = len(tickets)
+    if args.agents is not None:
+        agent_count = min(args.agents, ticket_count)
+    else:
+        agent_count = len(ready) if ready else 0
+        if fleet_info['max_agents'] is not None:
+            agent_count = min(agent_count, fleet_info['max_agents'])
+
+    gate_script = Path(args.gate_script) if args.gate_script else GATES_INIT
+    should_check_tempo = fleet_info['has_tempo'] or args.gate_script is not None
+    if should_check_tempo:
+        admitted_tickets, tempo_holds = run_tempo_gate(
+            ready, spec_num, fleet_path, gate_script, args.timeout
+        )
+    else:
+        admitted_tickets = [t['number'] for t in ready[:agent_count]] if agent_count > 0 else []
+        tempo_holds = []
+
+    tempo_held = len(tempo_holds) > 0
+    review_family = fleet_info['review_family']
+    card = f'{ticket_count} tickets, {agent_count} agents, on {host}, review by {review_family}: yes/no'
+    what = f'spec #{spec_num}' if spec_num is not None else 'plan'
+    counts = f'{ticket_count} tickets, {agent_count} agents'
+    receipt = format_one_line_receipt(what, counts, fleet_info['models'])
+
+    return {
+        'schema': SCHEMA_DECISION,
+        'spec': spec_num,
+        'ticket_count': ticket_count,
+        'agent_count': agent_count,
+        'host': host,
+        'review_family': review_family,
+        'card': card,
+        'ready_tickets': [t['number'] for t in ready],
+        'admitted_tickets': admitted_tickets,
+        'tempo_held': tempo_held,
+        'tempo_holds': tempo_holds,
+        'loop': 'fleet-check',
+        'creates_loop': False,
+        'models': fleet_info['models'],
+        'receipt': receipt,
+    }
+
+
+def write_record_safely(record_path, plan):
+    target = Path(record_path)
+    if is_secret_path(target):
+        raise PermissionError('record: secret path refused')
+    if target.is_symlink():
+        raise ValueError('record: symlink refused')
+
+    prior_ticket_count = None
+    if target.exists():
+        if not target.is_file():
+            raise ValueError('record: target is not a regular file')
+        existing_raw = target.read_text(encoding='utf-8')
+        existing = strict_json_loads(existing_raw)
+        if not isinstance(existing, dict) or existing.get('schema') != SCHEMA_RECORD:
+            raise ValueError('record: existing file has invalid schema')
+        existing_spec = existing.get('spec')
+        if plan['spec'] is not None and existing_spec is not None and existing_spec != plan['spec']:
+            raise ValueError('record: existing record belongs to a different spec')
+        prior_ticket_count = existing.get('ticket_count')
+
+    payload = {
+        'schema': SCHEMA_RECORD,
+        'spec': plan['spec'],
+        'ticket_count': plan['ticket_count'],
+        'agent_count': plan['agent_count'],
+        'host': plan['host'],
+        'review_family': plan['review_family'],
+        'admitted_tickets': plan['admitted_tickets'],
+        'loop': plan['loop'],
+    }
+    if prior_ticket_count is not None:
+        payload['prior_ticket_count'] = prior_ticket_count
+
+    parent = target.parent
+    if not parent.is_dir():
+        raise ValueError('record: parent directory missing')
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            dir=str(parent),
+            prefix='.wiz-ship-record-',
+            suffix='.tmp',
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(json.dumps(payload, indent=2) + '\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def cmd_card(args):
+    try:
+        plan = build_plan(args)
+    except PermissionError as err:
+        print(f'wiz-ship: {err}', file=sys.stderr)
+        return 2
+    except argparse.ArgumentTypeError as err:
+        print(f'wiz-ship: {err}', file=sys.stderr)
+        return 2
+    except ValueError as err:
+        code = 2 if str(err) == 'invalid host name' else 1
+        print(f'wiz-ship: {err}', file=sys.stderr)
+        return code
+    except OSError:
+        print('wiz-ship: could not read inputs', file=sys.stderr)
+        return 1
+
+    out = {**plan, 'outcome': 'preview', 'admitted': False, 'read_only': True}
+    if args.json:
+        print(json.dumps(out))
+    else:
+        print(out['card'])
+        for hold in out['tempo_holds']:
+            print(f'Tempo hold: {hold}')
+        print(out['receipt'])
+    return 0
+
+
+def read_answer(args):
+    if args.answer is not None and args.answer_file is not None:
+        raise argparse.ArgumentTypeError('pass either --answer or --answer-file, not both')
+    if args.answer_file is not None:
+        return read_regular_text(args.answer_file, 'answer-file')
+    return args.answer or ''
+
+
+def cmd_consent(args):
+    try:
+        answer = read_answer(args)
+        plan = build_plan(args)
+    except PermissionError as err:
+        print(f'wiz-ship: {err}', file=sys.stderr)
+        return 2
+    except argparse.ArgumentTypeError as err:
+        print(f'wiz-ship: {err}', file=sys.stderr)
+        return 2
+    except ValueError as err:
+        code = 2 if str(err) == 'invalid host name' else 1
+        print(f'wiz-ship: {err}', file=sys.stderr)
+        return code
+    except OSError:
+        print('wiz-ship: could not read inputs', file=sys.stderr)
+        return 1
+
+    if answer.strip() != 'yes':
+        out = {
+            **plan,
+            'outcome': 'declined',
+            'admitted': False,
+            'admitted_tickets': [],
+            'read_only': True,
+        }
+        if args.json:
+            print(json.dumps(out))
+        else:
+            print(out['card'])
+            print('Declined: exact yes required; nothing started.')
+            print(out['receipt'])
+        return 3
+
+    if plan['tempo_held'] and not plan['admitted_tickets']:
+        out = {
+            **plan,
+            'outcome': 'held',
+            'admitted': False,
+            'read_only': True,
+        }
+        if args.json:
+            print(json.dumps(out))
+        else:
+            print(out['card'])
+            for hold in out['tempo_holds']:
+                print(f'Tempo hold: {hold}')
+            print('Held: tempo gate blocked start; nothing started.')
+            print(out['receipt'])
+        return 3
+
+    if args.record is not None:
+        try:
+            write_record_safely(args.record, plan)
+        except PermissionError as err:
+            print(f'wiz-ship: {err}', file=sys.stderr)
+            return 2
+        except (ValueError, OSError) as err:
+            print(f'wiz-ship: {err}', file=sys.stderr)
+            return 1
+
+    out = {
+        **plan,
+        'outcome': 'admitted',
+        'admitted': True,
+        'read_only': args.record is None,
+    }
+    if args.json:
+        print(json.dumps(out))
+    else:
+        print(out['card'])
+        for hold in out['tempo_holds']:
+            print(f'Tempo hold: {hold}')
+        print(f"Admitted: {len(out['admitted_tickets'])} ready ticket(s); wake loop: fleet-check.")
+        print(out['receipt'])
+    return 0
+
+
+def cmd_scan(args):
+    target = Path(args.path)
+    if is_secret_path(target):
+        print('wiz-ship: secret file path refused', file=sys.stderr)
+        return 2
+    if not target.exists():
+        print('wiz-ship: path does not exist', file=sys.stderr)
+        return 1
+    if target.is_file():
+        out = {
+            'schema': SCHEMA_DECISION,
+            'outcome': 'scanned',
+            'readable': [target.name],
+            'excluded': [],
+            'read_only': True,
+        }
+        if args.json:
+            print(json.dumps(out))
+        else:
+            print(target.name)
+        return 0
+    if not target.is_dir():
+        print('wiz-ship: unsupported path type', file=sys.stderr)
+        return 1
+
+    readable = []
+    excluded = []
+    root = target.resolve()
+    for folder, dirs, files in os.walk(target, followlinks=False):
+        here = Path(folder)
+        kept_dirs = []
+        for dname in sorted(dirs):
+            if dname in SKIP_DIRS:
+                continue
+            dpath = here / dname
+            rel = dpath.relative_to(target).as_posix()
+            if is_secret_path(dpath):
+                excluded.append(rel)
+                continue
+            kept_dirs.append(dname)
+        dirs[:] = kept_dirs
+        for fname in sorted(files):
+            fpath = here / fname
+            rel = fpath.relative_to(target).as_posix()
+            if is_secret_path(fpath):
+                excluded.append(rel)
+                continue
+            if fpath.is_symlink():
+                try:
+                    resolved = fpath.resolve(strict=True)
+                except OSError:
+                    excluded.append(rel)
+                    continue
+                if not resolved.is_relative_to(root) or is_secret_path(resolved):
+                    excluded.append(rel)
+                    continue
+            readable.append(rel)
+
+    out = {
+        'schema': SCHEMA_DECISION,
+        'outcome': 'scanned',
+        'readable': sorted(readable),
+        'excluded': sorted(excluded),
+        'read_only': True,
+    }
+    if args.json:
+        print(json.dumps(out))
+    else:
+        for item in out['readable']:
+            print(item)
+    return 0
+
+
+def cmd_receipt(args):
+    if not SPEC_RE.fullmatch(args.spec):
+        print('wiz-ship: spec must be a positive decimal integer (1-10 digits)', file=sys.stderr)
+        return 2
+    spec_num = int(args.spec)
+    exe = args.openwiz if args.openwiz is not None else shutil.which('openwiz')
+    if not exe:
+        print('wiz-ship: openwiz binary not found', file=sys.stderr)
+        return 1
+    try:
+        proc = subprocess.run(
+            [exe, 'receipt', str(spec_num), '--json'],
+            cwd=str(Path.cwd()),
+            capture_output=True,
+            text=True,
+            timeout=args.timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print('wiz-ship: openwiz receipt timed out', file=sys.stderr)
+        return 1
+    except OSError:
+        print('wiz-ship: could not run openwiz receipt', file=sys.stderr)
+        return 1
+
+    if proc.returncode != 0:
+        print(f'wiz-ship: openwiz receipt failed with exit {proc.returncode}', file=sys.stderr)
+        return 1
+
+    try:
+        doc = strict_json_loads(proc.stdout)
+    except ValueError:
+        print('wiz-ship: openwiz receipt returned invalid JSON', file=sys.stderr)
+        return 1
+
+    if (
+        not isinstance(doc, dict)
+        or doc.get('schema') != SCHEMA_RECEIPT
+        or doc.get('kind') != 'receipt'
+        or doc.get('spec') != spec_num
+    ):
+        print('wiz-ship: openwiz receipt returned unexpected schema or spec', file=sys.stderr)
+        return 1
+
+    coverage = doc.get('coverage')
+    tickets = doc.get('tickets')
+    agents = doc.get('agents')
+    if (
+        not isinstance(coverage, dict)
+        or coverage.get('state') not in ('complete', 'partial')
+        or not isinstance(tickets, list)
+        or not isinstance(agents, list)
+    ):
+        print('wiz-ship: openwiz receipt missing coverage, tickets or agents', file=sys.stderr)
+        return 1
+
+    models = []
+    for row in agents:
+        if not isinstance(row, dict):
+            continue
+        harness = row.get('harness')
+        model = row.get('model')
+        if isinstance(harness, str) and harness and isinstance(model, str) and model:
+            pair = f'{harness}/{model}'
+            if pair not in models:
+                models.append(pair)
+
+    cov_state = coverage['state']
+    counts = f'{len(tickets)} tickets, {len(agents)} agents ({cov_state})'
+    receipt_line = format_one_line_receipt(f'spec #{spec_num}', counts, models)
+
+    if args.json:
+        print(json.dumps({
+            'schema': SCHEMA_DECISION,
+            'outcome': 'receipt',
+            'spec': spec_num,
+            'ticket_count': len(tickets),
+            'agent_count': len(agents),
+            'coverage': cov_state,
+            'models': models,
+            'receipt': receipt_line,
+            'read_only': True,
+        }))
+    else:
+        print(receipt_line)
+    return 0
+
+
+def add_plan_args(parser):
+    parser.add_argument('--tickets', required=True)
+    parser.add_argument('--host', default=None)
+    parser.add_argument('--state-file', default=None)
+    parser.add_argument('--fleet', default=None)
+    parser.add_argument('--spec', default=None)
+    parser.add_argument('--agents', type=non_negative_int, default=None)
+    parser.add_argument('--gate-script', default=None)
+    parser.add_argument('--timeout', type=positive_float, default=DEFAULT_TIMEOUT)
+    parser.add_argument('--json', action='store_true')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='ship.py')
+    sub = parser.add_subparsers(dest='command', required=True)
+
+    p_card = sub.add_parser('card')
+    add_plan_args(p_card)
+    p_card.set_defaults(func=cmd_card)
+
+    p_consent = sub.add_parser('consent')
+    add_plan_args(p_consent)
+    p_consent.add_argument('--answer', default=None)
+    p_consent.add_argument('--answer-file', default=None)
+    p_consent.add_argument('--record', default=None)
+    p_consent.set_defaults(func=cmd_consent)
+
+    p_scan = sub.add_parser('scan')
+    p_scan.add_argument('--path', required=True)
+    p_scan.add_argument('--json', action='store_true')
+    p_scan.set_defaults(func=cmd_scan)
+
+    p_receipt = sub.add_parser('receipt')
+    p_receipt.add_argument('--spec', required=True)
+    p_receipt.add_argument('--openwiz', default=None)
+    p_receipt.add_argument('--timeout', type=positive_float, default=DEFAULT_RECEIPT_TIMEOUT)
+    p_receipt.add_argument('--json', action='store_true')
+    p_receipt.set_defaults(func=cmd_receipt)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

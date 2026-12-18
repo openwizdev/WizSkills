@@ -1,0 +1,3 @@
+interface:
+  display_name: "Wiz Ship"
+  short_description: "Building pull requests from a spec (not available yet)"

@@ -41,6 +41,10 @@
     "./skills/wayfind",
     "./skills/where-are-we",
     "./skills/wiz",
+    "./skills/wiz-ci",
+    "./skills/wiz-hunt",
+    "./skills/wiz-review",
+    "./skills/wiz-ship",
     "./skills/write-driver"
   ]
 }

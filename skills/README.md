@@ -37,6 +37,10 @@ One folder for each skill: `skills/<name>/SKILL.md`, its `agents/openai.yaml`, a
 | [`wayfind`](wayfind/SKILL.md) |
 | [`where-are-we`](where-are-we/SKILL.md) |
 | [`wiz`](wiz/SKILL.md) |
+| [`wiz-ci`](wiz-ci/SKILL.md) |
+| [`wiz-hunt`](wiz-hunt/SKILL.md) |
+| [`wiz-review`](wiz-review/SKILL.md) |
+| [`wiz-ship`](wiz-ship/SKILL.md) |
 | [`write-driver`](write-driver/SKILL.md) |
 
 ## Rules

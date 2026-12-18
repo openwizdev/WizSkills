@@ -352,9 +352,60 @@ class WizHuntReportTests(unittest.TestCase):
                 "catches: wrong empty report summary line",
             )
 
+    def test_report_preserves_distinct_multilingual_findings_sharing_evidence(self):
+        with tempfile.TemporaryDirectory(prefix="wiz-hunt-i18n-") as tmp:
+            root = Path(tmp)
+            build_synthetic_repo(root)
+            multilingual_findings = [
+                {
+                    "file": "src/worker/pool.py",
+                    "line": 3,
+                    "category": "correctness",
+                    "summary": "空列表会导致索引越界",
+                    "evidence": "return items[0] / count",
+                    "remediation": "在访问 items[0] 前先检查列表是否为空。",
+                    "model": "neon-high",
+                },
+                {
+                    "file": "src/worker/pool.py",
+                    "line": 3,
+                    "category": "correctness",
+                    "summary": "空列表会导致索引越界。",
+                    "evidence": "return items[0] / count",
+                    "remediation": "在访问 items[0] 前先检查列表是否为空。",
+                    "model": "opus-medium",
+                },
+                {
+                    "file": "src/worker/pool.py",
+                    "line": 3,
+                    "category": "correctness",
+                    "summary": "除数为零会导致除零异常",
+                    "evidence": "return items[0] / count",
+                    "remediation": "在除法前检查 count 是否为零。",
+                    "model": "sol-medium",
+                },
+            ]
+            in_file = root / "zh.json"
+            in_file.write_text(json.dumps(multilingual_findings, ensure_ascii=False), encoding="utf-8")
+            proc = run_hunt("report", "--repo", str(root), "--path", "src", "--input", str(in_file), "--what", "src")
+            self.assertEqual(proc.returncode, 0, f"catches: multilingual report failed: {proc.stderr}")
+            report = json.loads(proc.stdout)
+            self.assertEqual(
+                len(report["findings"]),
+                2,
+                "catches: ASCII-only normalization collapsing distinct Chinese findings on same evidence",
+            )
+            self.assertEqual(
+                report["duplicates_merged"],
+                1,
+                "catches: true Chinese duplicate differing only in punctuation not merged",
+            )
+            summaries = {row["summary"] for row in report["findings"]}
+            self.assertEqual(summaries, {"空列表会导致索引越界", "除数为零会导致除零异常"})
+
 
 class WizHuntConsentTests(unittest.TestCase):
-    def test_consent_binds_digest_and_destination_rejects_dup_keys_and_preserves_ledger(self):
+    def test_consent_binds_preview_digest_to_destination_and_preserves_ledger_fields(self):
         with tempfile.TemporaryDirectory(prefix="wiz-hunt-consent-") as tmp:
             root = Path(tmp)
             build_synthetic_repo(root)
@@ -389,40 +440,110 @@ class WizHuntConsentTests(unittest.TestCase):
             h1, h2 = rep1["findings"][0], rep1["findings"][1]
             self.assertIn("digest", h1, "catches: finding missing content digest")
 
+            prev1_proc = run_hunt(
+                "preview", "--report", str(rep1_path), "--finding", h1["id"], "--destination", "sample/one",
+            )
+            self.assertEqual(prev1_proc.returncode, 0, f"catches: preview command failed: {prev1_proc.stderr}")
+            prev1 = json.loads(prev1_proc.stdout)
+            self.assertEqual(prev1["destination"], "sample/one")
+            self.assertEqual(prev1["payload"]["summary"], h1["summary"])
+            self.assertNotEqual(
+                prev1["preview_digest"],
+                h1["digest"],
+                "catches: preview digest not bound to destination separately from finding digest",
+            )
+
+            prev2_proc = run_hunt(
+                "preview", "--report", str(rep1_path), "--finding", h2["id"], "--destination", "sample/one",
+            )
+            self.assertEqual(prev2_proc.returncode, 0, f"catches: second preview failed: {prev2_proc.stderr}")
+            prev2 = json.loads(prev2_proc.stdout)
+
             ledger_file = root / "consent.json"
+            ledger_file.write_text(
+                json.dumps({"schema": "wiz-hunt.consent.v1", "records": {}, "notes": "keep"}),
+                encoding="utf-8",
+            )
             sibling = root / "notes.txt"
             sibling.write_text("untouched\n", encoding="utf-8")
 
+            raw_digest_res = run_hunt(
+                "consent", "--report", str(rep1_path), "--finding", h1["id"],
+                "--digest", h1["digest"], "--destination", "sample/one",
+                "--answer", "yes", "--ledger", str(ledger_file),
+            )
+            self.assertNotEqual(
+                raw_digest_res.returncode,
+                0,
+                "catches: raw finding digest accepted instead of destination-bound preview digest",
+            )
+
             ok1 = run_hunt(
                 "consent", "--report", str(rep1_path), "--finding", h1["id"],
-                "--digest", h1["digest"], "--destination", "openwizdev/OpenWiz",
+                "--digest", prev1["preview_digest"], "--destination", "sample/one",
                 "--answer", "yes", "--ledger", str(ledger_file),
             )
             self.assertEqual(ok1.returncode, 0, f"catches: exact yes consent rejected: {ok1.stderr}")
             dec1 = json.loads(ok1.stdout)
             self.assertEqual(dec1["approved"], True)
-            self.assertEqual(dec1["digest"], h1["digest"])
-            self.assertEqual(dec1["destination"], "openwizdev/OpenWiz")
+            self.assertEqual(dec1["digest"], prev1["preview_digest"])
+            self.assertEqual(dec1["destination"], "sample/one")
             self.assertEqual(dec1["payload"]["summary"], h1["summary"])
+
+            saved_after_one = json.loads(ledger_file.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved_after_one.get("notes"),
+                "keep",
+                "catches: consent silently discarded extra ledger fields",
+            )
+
+            swapped_dest = run_hunt(
+                "consent", "--report", str(rep1_path), "--finding", h1["id"],
+                "--digest", prev1["preview_digest"], "--destination", "sample/two",
+                "--answer", "yes", "--ledger", str(ledger_file),
+            )
+            self.assertNotEqual(
+                swapped_dest.returncode,
+                0,
+                "catches: destination change between preview and consent still permitted post",
+            )
+
+            fresh_two_proc = run_hunt(
+                "preview", "--report", str(rep1_path), "--finding", h1["id"], "--destination", "sample/two",
+            )
+            self.assertEqual(fresh_two_proc.returncode, 0, fresh_two_proc.stderr)
+            fresh_two = json.loads(fresh_two_proc.stdout)
+            self.assertNotEqual(
+                fresh_two["preview_digest"],
+                prev1["preview_digest"],
+                "catches: preview digest unchanged across different destinations",
+            )
+            ok_two_dest = run_hunt(
+                "consent", "--report", str(rep1_path), "--finding", h1["id"],
+                "--digest", fresh_two["preview_digest"], "--destination", "sample/two",
+                "--answer", "yes", "--ledger", str(ledger_file),
+            )
+            self.assertEqual(ok_two_dest.returncode, 0, f"catches: fresh preview for new destination rejected: {ok_two_dest.stderr}")
 
             for bad_answer in ("", "y", "Yes", "YES", "yes ", " yes", "yes all", "ok", "no"):
                 with self.subTest(answer=bad_answer):
                     proc = run_hunt(
                         "consent", "--report", str(rep1_path), "--finding", h2["id"],
-                        "--digest", h2["digest"], "--destination", "openwizdev/OpenWiz",
+                        "--digest", prev2["preview_digest"], "--destination", "sample/one",
                         "--answer", bad_answer, "--ledger", str(ledger_file),
                     )
                     self.assertNotEqual(proc.returncode, 0, f"catches: non-exact consent accepted: {bad_answer!r}")
 
             ok2 = run_hunt(
                 "consent", "--report", str(rep1_path), "--finding", h2["id"],
-                "--digest", h2["digest"], "--destination", "openwizdev/OpenWiz",
+                "--digest", prev2["preview_digest"], "--destination", "sample/one",
                 "--answer", "yes", "--ledger", str(ledger_file),
             )
             self.assertEqual(ok2.returncode, 0, f"catches: second finding exact yes rejected: {ok2.stderr}")
             saved = json.loads(ledger_file.read_text(encoding="utf-8"))
             self.assertEqual(saved["schema"], "wiz-hunt.consent.v1")
-            self.assertEqual(len(saved["records"]), 2, "catches: existing H1 record overwritten when approving H2")
+            self.assertEqual(saved.get("notes"), "keep", "catches: extra ledger fields lost on retry")
+            self.assertEqual(len(saved["records"]), 3, "catches: existing records overwritten when approving additional posts")
             self.assertEqual(sibling.read_text(encoding="utf-8"), "untouched\n", "catches: unrelated sibling modified")
 
             in2 = root / "c2.json"
@@ -445,16 +566,16 @@ class WizHuntConsentTests(unittest.TestCase):
             self.assertEqual(r2.returncode, 0, r2.stderr)
             stale = run_hunt(
                 "consent", "--report", str(rep2_path), "--finding", "H1",
-                "--digest", h1["digest"], "--destination", "openwizdev/OpenWiz",
+                "--digest", prev1["preview_digest"], "--destination", "sample/one",
                 "--answer", "yes", "--ledger", str(ledger_file),
             )
-            self.assertNotEqual(stale.returncode, 0, "catches: stale digest approving replaced finding under H1")
+            self.assertNotEqual(stale.returncode, 0, "catches: stale preview digest approving replaced finding under H1")
 
             dup_report = root / "dup-report.json"
             dup_report.write_text('{"findings":[{"id":"H2","id":"H1"}]}', encoding="utf-8")
             dup_res = run_hunt(
                 "consent", "--report", str(dup_report), "--finding", "H1",
-                "--digest", h1["digest"], "--destination", "openwizdev/OpenWiz",
+                "--digest", prev1["preview_digest"], "--destination", "sample/one",
                 "--answer", "yes", "--ledger", str(ledger_file),
             )
             self.assertNotEqual(dup_res.returncode, 0, "catches: duplicate JSON keys in report accepted by consent")
@@ -463,7 +584,7 @@ class WizHuntConsentTests(unittest.TestCase):
             incomplete_report.write_text('{"findings":[{"id":"H1"}]}', encoding="utf-8")
             inc_res = run_hunt(
                 "consent", "--report", str(incomplete_report), "--finding", "H1",
-                "--digest", h1["digest"], "--destination", "openwizdev/OpenWiz",
+                "--digest", prev1["preview_digest"], "--destination", "sample/one",
                 "--answer", "yes", "--ledger", str(ledger_file),
             )
             self.assertNotEqual(inc_res.returncode, 0, "catches: incomplete finding row accepted by consent")
@@ -472,7 +593,7 @@ class WizHuntConsentTests(unittest.TestCase):
             non_ledger.write_text('{"unrelated": true}', encoding="utf-8")
             bad_ledger = run_hunt(
                 "consent", "--report", str(rep1_path), "--finding", h1["id"],
-                "--digest", h1["digest"], "--destination", "openwizdev/OpenWiz",
+                "--digest", prev1["preview_digest"], "--destination", "sample/one",
                 "--answer", "yes", "--ledger", str(non_ledger),
             )
             self.assertNotEqual(bad_ledger.returncode, 0, "catches: consent overwriting unrelated existing JSON file")
@@ -480,7 +601,7 @@ class WizHuntConsentTests(unittest.TestCase):
 
             secret_ledger = run_hunt(
                 "consent", "--report", str(rep1_path), "--finding", h1["id"],
-                "--digest", h1["digest"], "--destination", "openwizdev/OpenWiz",
+                "--digest", prev1["preview_digest"], "--destination", "sample/one",
                 "--answer", "yes", "--ledger", str(root / "src" / ".env"),
             )
             self.assertNotEqual(secret_ledger.returncode, 0, "catches: consent writing or reading secret .env ledger")

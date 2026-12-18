@@ -23,9 +23,8 @@ SECRET_PATTERNS = (
     "*.pem", "*.key", "id_rsa*", "id_ed25519*", ".npmrc", ".netrc", "hosts.yml",
 )
 SKIP_MARKERS = tuple(re.compile(p, f) for p, f in (
-    (r"@unittest\.skip(?:If|Unless)?\b", 0),
+    (r"^\s*@(?:[\w.]+\.)?(?:skip|skipIf|skipUnless|skipif|xfail)\b", 0),
     (r"\b(?:self\.skipTest|unittest\.SkipTest)\b", 0),
-    (r"@pytest\.mark\.(?:skip|skipif|xfail)\b", 0),
     (r"\bpytest\.skip\s*\(", 0),
     (r"#\[\s*(?:ignore|cfg_attr\([^]]*\bignore\b)", 0),
     (r"\bt\.Skip\s*\(", 0),
@@ -40,8 +39,7 @@ PLAIN_NUM_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_[^/]+$|_test\.[^/]+$|\.(?:test|spec)\.[^/]+$")
 SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-GIT_DIFF_QUOTED_RE = re.compile(r'^diff --git "(?:a/)?([^"]+)" "(?:b/)?([^"]+)"$')
-GIT_DIFF_PLAIN_RE = re.compile(r"^diff --git a/(.+) b/(.+)$")
+GIT_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
 
 
 class Refusal(Exception):
@@ -435,34 +433,91 @@ def cmd_scan(args):
     return 0
 
 
-def diff_header_path(raw):
+def decode_git_path(raw, *, strip_ab=True):
     text = raw.strip()
-    if text.startswith('"') and text.endswith('"') and len(text) >= 2:
-        text = text[1:-1]
     if text in ("/dev/null", ""):
         return ""
-    return text[2:] if text.startswith(("a/", "b/")) else text
+    if text.startswith('"'):
+        if len(text) < 2 or not text.endswith('"'):
+            return None
+        inner = text[1:-1]
+        buf = bytearray()
+        idx = 0
+        while idx < len(inner):
+            ch = inner[idx]
+            if ch != "\\":
+                buf.extend(ch.encode("utf-8"))
+                idx += 1
+                continue
+            if idx + 1 >= len(inner):
+                return None
+            nxt = inner[idx + 1]
+            if nxt in GIT_ESCAPES:
+                buf.append(GIT_ESCAPES[nxt])
+                idx += 2
+            elif idx + 3 < len(inner) and all(c in "01234567" for c in inner[idx + 1:idx + 4]):
+                val = int(inner[idx + 1:idx + 4], 8)
+                if val > 255:
+                    return None
+                buf.append(val)
+                idx += 4
+            else:
+                return None
+        try:
+            text = bytes(buf).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if strip_ab and text.startswith(("a/", "b/")):
+        text = text[2:]
+    return text
+
+
+def parse_diff_git_header(line):
+    rest = line[len("diff --git "):]
+    if rest.startswith('"'):
+        idx = 1
+        while idx < len(rest):
+            if rest[idx] == "\\":
+                idx += 2
+            elif rest[idx] == '"':
+                break
+            else:
+                idx += 1
+        if idx >= len(rest) or idx + 2 >= len(rest) or rest[idx + 1] != " ":
+            return None
+        return decode_git_path(rest[:idx + 1], strip_ab=True), decode_git_path(rest[idx + 2:], strip_ab=True)
+    m_mixed = re.match(r'^a/(.+) ("(?:\\.|[^"\\])+")$', rest)
+    if m_mixed:
+        return m_mixed.group(1), decode_git_path(m_mixed.group(2), strip_ab=True)
+    m_plain = re.match(r"^a/(.+) b/(.+)$", rest)
+    if m_plain:
+        return m_plain.group(1), m_plain.group(2)
+    return None
 
 
 def parse_timeout_value(line_body):
     m = TIMEOUT_KEY_RE.search(line_body)
     if not m:
         return None
+    indent = len(line_body) - len(line_body.lstrip(" \t"))
     rhs = re.sub(r"\s+#.*$", "", m.group(1)).strip().strip("'\"")
     if PLAIN_NUM_RE.fullmatch(rhs):
-        return ("num", Decimal(rhs))
-    return ("expr", rhs)
+        return (indent, "num", Decimal(rhs))
+    return (indent, "expr", rhs)
 
 
 def cmd_check_diff(args):
     diff_text = sys.stdin.read() if args.diff == "-" else Path(args.diff).read_text(encoding="utf-8")
     protected = load_protected_paths(args.repo, args.protected_path)
     violations, details = [], []
-    in_block, block_paths, deleted_file, in_secret = False, set(), False, False
-    rem_num, add_num, rem_expr, add_expr = [], [], [], []
+    in_block, block_paths, deleted_file, in_secret, bad_path = False, set(), False, False, False
+    blk_rem, blk_add = [], []
 
     def check_path(p):
-        nonlocal in_secret
+        nonlocal in_secret, bad_path
+        if p is None:
+            bad_path = True
+            return
         if not p:
             return
         block_paths.add(p)
@@ -474,59 +529,67 @@ def cmd_check_diff(args):
             violations.append("protected_path")
             details.append(f"protected path touched: {p}")
 
-    def flush():
-        nonlocal in_block, deleted_file, in_secret
-        if in_block and not block_paths:
+    def flush_timeout_block():
+        if not blk_rem and not blk_add:
+            return
+        has_expr = any(k == "expr" for _, k, _ in blk_rem) or any(k == "expr" for _, k, _ in blk_add)
+        if has_expr:
+            if blk_rem != blk_add:
+                violations.append("timeout_raised")
+                details.append("non-numeric or expression timeout change cannot prove non-increase")
+        elif blk_rem:
+            if len(blk_rem) != len(blk_add) or any(ri != ai or av > rv for (ri, _, rv), (ai, _, av) in zip(blk_rem, blk_add)):
+                violations.append("timeout_raised")
+                details.append("timeout raised, removed, or unpaired in change block")
+        blk_rem.clear()
+        blk_add.clear()
+
+    def flush_file():
+        nonlocal in_block, deleted_file, in_secret, bad_path
+        flush_timeout_block()
+        if in_block and (bad_path or not block_paths):
             violations.append("unparsed_diff_path")
-            details.append("unparsed diff header path")
+            details.append("unparsed or undecodable diff header path")
         if deleted_file and any(TEST_FILE_RE.search(p) for p in block_paths):
             violations.append("test_deleted")
             details.append(f"test file deleted: {sorted(block_paths)}")
-        if (rem_expr or add_expr) and sorted(rem_expr) != sorted(add_expr):
-            violations.append("timeout_raised")
-            details.append("non-numeric or expression timeout change cannot prove non-increase")
-        if rem_num and (not add_num or max(add_num) > min(rem_num)):
-            violations.append("timeout_raised")
-            details.append("timeout raised or removed")
-        in_block, deleted_file, in_secret = False, False, False
+        in_block, deleted_file, in_secret, bad_path = False, False, False, False
         block_paths.clear()
-        rem_num.clear()
-        add_num.clear()
-        rem_expr.clear()
-        add_expr.clear()
 
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
-            flush()
+            flush_file()
             in_block = True
-            mq = GIT_DIFF_QUOTED_RE.match(line)
-            mp = GIT_DIFF_PLAIN_RE.match(line)
-            if mq:
-                check_path(mq.group(1))
-                check_path(mq.group(2))
-            elif mp:
-                check_path(mp.group(1))
-                check_path(mp.group(2))
+            parsed = parse_diff_git_header(line)
+            if parsed is None:
+                bad_path = True
+            else:
+                check_path(parsed[0])
+                check_path(parsed[1])
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
-            check_path(diff_header_path(line.split(" ", 2)[2]))
+            check_path(decode_git_path(line.split(" ", 2)[2], strip_ab=False))
         elif line.startswith(("--- ", "+++ ")):
-            check_path(diff_header_path(line[4:]))
+            check_path(decode_git_path(line[4:], strip_ab=True))
         elif line.startswith("deleted file mode "):
             deleted_file = True
         elif in_secret:
             continue
+        elif line.startswith("@@") or line.startswith(" ") or line == "":
+            flush_timeout_block()
         elif line.startswith("-"):
+            if blk_add:
+                flush_timeout_block()
             tv = parse_timeout_value(line[1:])
             if tv:
-                (rem_num if tv[0] == "num" else rem_expr).append(tv[1])
+                blk_rem.append(tv)
         elif line.startswith("+"):
             tv = parse_timeout_value(line[1:])
             if tv:
-                (add_num if tv[0] == "num" else add_expr).append(tv[1])
+                blk_add.append(tv)
             if any(pat.search(line[1:]) for pat in SKIP_MARKERS):
                 violations.append("test_disabled")
                 details.append("disabled/skipped test marker")
-    flush()
+    flush_file()
     uniq = sorted(set(violations))
     print(json.dumps({"ok": not uniq, "violations": uniq, "details": details}, sort_keys=True))
     return 0 if not uniq else 2

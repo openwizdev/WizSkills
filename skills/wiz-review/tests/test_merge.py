@@ -371,6 +371,29 @@ class WizReviewMergeTest(unittest.TestCase):
             ])
             self.assertEqual(bad_repo.returncode, 2, "catches: flag-like --repo accepted")
 
+            bad_pr = run_cli([
+                "post-gate", "--report", str(report_path), "--repo", "openwizdev/OpenWiz", "--pr", "042",
+                "--confirm", "yes", "--digest", digest, "--body-out", str(body_out),
+            ])
+            self.assertEqual(bad_pr.returncode, 2, "catches: leading-zero --pr accepted")
+
+            tampered_path = Path(tmp) / "tampered.json"
+            tampered = json.loads(report_path.read_text(encoding="utf-8"))
+            tampered["markdown"] = tampered["markdown"].replace("PR #42", "PR #99")
+            tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+            tampered_res = run_cli([
+                "post-gate", "--report", str(tampered_path), "--repo", "openwizdev/OpenWiz", "--pr", "42",
+            ])
+            self.assertEqual(tampered_res.returncode, 2, "catches: tampered report markdown bypassed digest check")
+
+            secret_out = Path(tmp) / ".env"
+            secret_post = run_cli([
+                "post-gate", "--report", str(report_path), "--repo", "openwizdev/OpenWiz", "--pr", "42",
+                "--confirm", "yes", "--digest", digest, "--body-out", str(secret_out),
+            ])
+            self.assertEqual(secret_post.returncode, 2, "catches: secret --body-out path was not refused")
+            self.assertFalse(secret_out.exists(), "catches: refused secret --body-out created file")
+
             approved = run_cli([
                 "post-gate",
                 "--report", str(report_path),
@@ -463,6 +486,10 @@ class WizReviewMergeTest(unittest.TestCase):
             ]}]})),
             ("empty_claim", json.dumps({"reviewers": [{"reviewer": "a", "family": "gpt", "findings": [
                 {"severity": "high", "file": "a.py", "line": 1, "claim": "   ", "why": "w"}
+            ]}]})),
+            ("zero_reviewers", json.dumps({"reviewers": []})),
+            ("control_chars", json.dumps({"reviewers": [{"reviewer": "a", "family": "gpt", "findings": [
+                {"severity": "high", "file": "a.py", "line": 1, "claim": "bad\x1b[31mclaim", "why": "w"}
             ]}]})),
         ]
         with tempfile.TemporaryDirectory() as tmp:

@@ -9,6 +9,7 @@ import re
 import stat
 import sys
 import tempfile
+import unicodedata
 
 sys.dont_write_bytecode = True
 
@@ -57,7 +58,6 @@ CODE_EXTENSIONS = frozenset({
     ".md",
 })
 TOKEN_OR_SECRET_STEM = re.compile(r"(?:^|[_.-])(?:tokens?|secrets?)(?:$|[_.-])")
-CLAIM_PUNCT = re.compile(r"[^a-z0-9]+")
 NON_NEUTRAL_RE = re.compile(
     r"\b(?:exploit(?:s|ed|ing)?|weaponiz\w*|exfiltrat\w*|pwn\w*|reverse\s+shell|"
     r"metasploit|sqlmap|attack\s+target|live\s+target|exploit\s+payload)\b",
@@ -348,7 +348,20 @@ def atomic_write_json(path_obj, payload):
 
 
 def normalize_claim(text):
-    return CLAIM_PUNCT.sub(" ", text.lower()).strip()
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    parts = []
+    token = []
+    for ch in folded:
+        if unicodedata.category(ch)[0] in ("L", "N"):
+            token.append(ch)
+        elif token:
+            parts.append("".join(token))
+            token = []
+    if token:
+        parts.append("".join(token))
+    if parts:
+        return " ".join(parts)
+    return " ".join(folded.split())
 
 
 def finding_digest(row):
@@ -361,6 +374,25 @@ def finding_digest(row):
         "remediation": row["remediation"],
     }
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def build_post_payload(row, destination):
+    return {
+        "finding": row["id"],
+        "destination": destination,
+        "file": row["file"],
+        "line": row["line"],
+        "category": row["category"],
+        "summary": row["summary"],
+        "evidence": row["evidence"],
+        "remediation": row["remediation"],
+    }
+
+
+def preview_digest(row, destination):
+    payload = build_post_payload(row, destination)
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -649,6 +681,46 @@ def validate_ledger(data):
     return True
 
 
+def load_validated_finding(report_arg, finding_id):
+    report, report_resolved = load_json_file(report_arg, "report")
+    if not isinstance(report, dict) or not isinstance(report.get("findings"), list):
+        raise ValueError("report file has no findings list")
+    matches = [row for row in report["findings"] if isinstance(row, dict) and row.get("id") == finding_id]
+    if not matches:
+        raise ValueError(f"finding {finding_id} not found in report")
+    if len(matches) > 1:
+        raise ValueError(f"ambiguous duplicate finding id {finding_id}")
+    selected = validate_report_finding(matches[0])
+    if selected is None:
+        raise ValueError(f"finding {finding_id} is incomplete or failed digest validation")
+    return selected, report_resolved
+
+
+def cmd_preview(args):
+    if has_line_break(args.finding) or not args.finding.strip():
+        print("wiz-hunt: --finding must be a single non-empty line", file=sys.stderr)
+        return 2
+    if has_line_break(args.destination) or not args.destination.strip():
+        print("wiz-hunt: --destination must be a single non-empty line", file=sys.stderr)
+        return 2
+    destination = args.destination.strip()
+    try:
+        selected, _ = load_validated_finding(args.report, args.finding)
+    except ValueError as err:
+        print(f"wiz-hunt: {err}", file=sys.stderr)
+        return 1
+    post_payload = build_post_payload(selected, destination)
+    out = {
+        "finding": args.finding,
+        "destination": destination,
+        "preview_digest": preview_digest(selected, destination),
+        "finding_digest": selected["digest"],
+        "payload": post_payload,
+    }
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
 def cmd_consent(args):
     if has_line_break(args.finding) or not args.finding.strip():
         print("wiz-hunt: --finding must be a single non-empty line", file=sys.stderr)
@@ -660,29 +732,20 @@ def cmd_consent(args):
         print("wiz-hunt: --digest must be a single non-empty line", file=sys.stderr)
         return 2
     destination = args.destination.strip()
-    expected_digest = args.digest.strip()
+    supplied_digest = args.digest.strip()
 
     try:
-        report, report_resolved = load_json_file(args.report, "report")
+        selected, report_resolved = load_validated_finding(args.report, args.finding)
     except ValueError as err:
         print(f"wiz-hunt: {err}", file=sys.stderr)
         return 1
-    if not isinstance(report, dict) or not isinstance(report.get("findings"), list):
-        print("wiz-hunt: report file has no findings list", file=sys.stderr)
-        return 1
-    matches = [row for row in report["findings"] if isinstance(row, dict) and row.get("id") == args.finding]
-    if not matches:
-        print(f"wiz-hunt: finding {args.finding} not found in report", file=sys.stderr)
-        return 1
-    if len(matches) > 1:
-        print(f"wiz-hunt: ambiguous duplicate finding id {args.finding}", file=sys.stderr)
-        return 1
-    selected = validate_report_finding(matches[0])
-    if selected is None:
-        print(f"wiz-hunt: finding {args.finding} is incomplete or failed digest validation", file=sys.stderr)
-        return 1
-    if selected["digest"] != expected_digest:
-        print(f"wiz-hunt: digest mismatch for {args.finding}; re-preview before consenting", file=sys.stderr)
+    post_payload = build_post_payload(selected, destination)
+    expected_preview = preview_digest(selected, destination)
+    if expected_preview != supplied_digest:
+        print(
+            f"wiz-hunt: preview digest mismatch for {args.finding} and {destination}; run preview and re-confirm with exact 'yes'",
+            file=sys.stderr,
+        )
         return 1
     if args.answer != "yes":
         print(f"wiz-hunt: exact 'yes' required for individual post {args.finding}", file=sys.stderr)
@@ -706,19 +769,24 @@ def cmd_consent(args):
             if not validate_ledger(ledger):
                 print("wiz-hunt: existing file is not a valid wiz-hunt consent ledger", file=sys.stderr)
                 return 1
+            updated = dict(ledger)
             records = dict(ledger["records"])
         else:
             records = {}
-        record_key = f"{args.finding}:{selected['digest']}:{destination}"
-        records[record_key] = {
+            updated = {"schema": CONSENT_SCHEMA, "records": records}
+        record_key = f"{args.finding}:{expected_preview}:{destination}"
+        entry = dict(records.get(record_key, {}))
+        entry.update({
             "finding": args.finding,
-            "digest": selected["digest"],
+            "digest": expected_preview,
             "destination": destination,
             "approved": True,
             "file": selected["file"],
             "line": selected["line"],
-        }
-        updated = {"schema": CONSENT_SCHEMA, "records": records}
+        })
+        records[record_key] = entry
+        updated["schema"] = CONSENT_SCHEMA
+        updated["records"] = records
         try:
             atomic_write_json(ledger_path, updated)
         except OSError as err:
@@ -727,11 +795,12 @@ def cmd_consent(args):
 
     out = {
         "finding": args.finding,
-        "digest": selected["digest"],
+        "digest": expected_preview,
+        "finding_digest": selected["digest"],
         "destination": destination,
         "approved": True,
         "action": "post-permitted",
-        "payload": selected,
+        "payload": post_payload,
     }
     print(json.dumps(out, ensure_ascii=False))
     return 0
@@ -755,6 +824,12 @@ def build_parser():
     p_report.add_argument("--models", default="")
     p_report.add_argument("--out", default=None)
     p_report.set_defaults(func=cmd_report)
+
+    p_preview = sub.add_parser("preview")
+    p_preview.add_argument("--report", required=True)
+    p_preview.add_argument("--finding", required=True)
+    p_preview.add_argument("--destination", required=True)
+    p_preview.set_defaults(func=cmd_preview)
 
     p_consent = sub.add_parser("consent")
     p_consent.add_argument("--report", required=True)

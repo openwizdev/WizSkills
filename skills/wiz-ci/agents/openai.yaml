@@ -1,3 +1,3 @@
 interface:
   display_name: "Wiz CI"
-  short_description: "CI speed experiments (not available yet)"
+  short_description: "Climb CI speedups without dropping tests"

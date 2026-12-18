@@ -145,6 +145,22 @@ class WizHuntScopeTests(unittest.TestCase):
                 ok_six = run_hunt("scope", "--repo", str(root), "--path", "src/auth", "--reviewers", "6")
                 self.assertEqual(ok_six.returncode, 0, f"catches: max 6 reviewers rejected: {ok_six.stderr}")
                 self.assertEqual(json.loads(ok_six.stdout)["reviewers"], 6, "catches: reviewer count not preserved")
+
+                (root / ".git").mkdir()
+                (root / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+                (root / "src" / "tokens").mkdir()
+                (root / "src" / "tokens" / "parser.py").write_text("def parse():\n    return []\n", encoding="utf-8")
+                whole = subprocess.run(
+                    [str(SCRIPT), "scope", "--path", ".", "--repo", str(root)],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(whole.returncode, 0, f"catches: shebang or whole-repo '.' scope failing: {whole.stderr}")
+                whole_data = json.loads(whole.stdout)
+                self.assertIn("src/tokens/parser.py", whole_data["files"], "catches: ordinary source file under tokens/ falsely excluded")
+                self.assertNotIn(".git/config", whole_data["files"], "catches: .git metadata included in review scope")
+                self.assertIn("src/.env", whole_data["excluded_secrets"], "catches: root .env not excluded under '.' scope")
             finally:
                 restore_modes(secrets)
 
@@ -292,6 +308,26 @@ class WizHuntReportTests(unittest.TestCase):
                     json.loads(out_file.read_text(encoding="utf-8"))["summary_line"],
                     report["summary_line"],
                     "catches: failed read overwriting existing report file",
+                )
+
+                empty_in = root / "empty.json"
+                empty_in.write_text("[]", encoding="utf-8")
+                empty_proc = run_hunt(
+                    "report",
+                    "--repo",
+                    str(root),
+                    "--path",
+                    "src/auth",
+                    "--input",
+                    str(empty_in),
+                    "--what",
+                    "src/auth",
+                )
+                self.assertEqual(empty_proc.returncode, 0, f"catches: empty findings array rejected: {empty_proc.stderr}")
+                self.assertEqual(
+                    json.loads(empty_proc.stdout)["summary_line"],
+                    "wiz-hunt: src/auth · 0 findings, 0 dropped, 0 duplicates merged · none",
+                    "catches: wrong empty report summary line",
                 )
             finally:
                 restore_modes(secrets)

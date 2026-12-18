@@ -1,3 +1,3 @@
 interface:
   display_name: "Wiz Hunt"
-  short_description: "Bug hunting (not available yet)"
+  short_description: "Read-only defensive code review of authorized local source paths"

@@ -1,4 +1,5 @@
 ---
+"ask-wiz": patch
 "wiz-ci": minor
 "wiz-hunt": minor
 "wiz-review": minor

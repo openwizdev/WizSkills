@@ -306,6 +306,53 @@ class WizReviewMergeTest(unittest.TestCase):
             self.assertEqual(line70["repro"], "printf 'x   y\tz'\necho ```done```", "catches: R4 mangled tabs/newlines/backticks in repro")
             self.assertIn("    ````sh\n    printf 'x   y\tz'\n    echo ```done```\n    ````", data["markdown"], "catches: R4 unsafe fence for backticks/multiline repro")
 
+    def test_unicode_comparisons_stay_distinct_and_match_ascii_equivalents(self):
+        self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/merge_findings.py implementation")
+        with tempfile.TemporaryDirectory() as tmp:
+            r1 = Path(tmp) / "r1.json"
+            r2 = Path(tmp) / "r2.json"
+            r1.write_text(json.dumps({
+                "reviewer": "claude-opus-5-5",
+                "family": "claude",
+                "findings": [
+                    {"severity": "high", "file": "a.py", "line": 5, "claim": "Parser accepts values ≤ 0", "why": "Non-positive values bypass guard."},
+                    {"severity": "high", "file": "a.py", "line": 15, "claim": "Parser accepts values ≤ 0", "why": "Unicode <= duplicate check."},
+                    {"severity": "medium", "file": "a.py", "line": 25, "claim": "Status check uses ≡ 200", "why": "Strict equality check."},
+                    {"severity": "medium", "file": "a.py", "line": 35, "claim": "Parser accepts values ＜ 0", "why": "Fullwidth less-than check."},
+                    {"severity": "medium", "file": "a.py", "line": 45, "claim": "Parser accepts values ≮ 0", "why": "Not-less-than check."},
+                    {"severity": "medium", "file": "a.py", "line": 55, "claim": "Guard skips when ¬valid", "why": "Unicode negation guard."},
+                    {"severity": "medium", "file": "a.py", "line": 65, "claim": "Parser accepts −1", "why": "Unicode minus sentinel accepted."},
+                ],
+            }), encoding="utf-8")
+            r2.write_text(json.dumps({
+                "reviewer": "gemini-4-neon",
+                "family": "gemini",
+                "findings": [
+                    {"severity": "high", "file": "a.py", "line": 5, "claim": "Parser accepts values ≥ 0", "why": "Non-negative values bypass guard."},
+                    {"severity": "high", "file": "a.py", "line": 15, "claim": "Parser accepts values <= 0", "why": "ASCII <= duplicate check."},
+                    {"severity": "medium", "file": "a.py", "line": 25, "claim": "Status check uses ≠ 200", "why": "Not-equal check."},
+                    {"severity": "medium", "file": "a.py", "line": 35, "claim": "Parser accepts values ＞ 0", "why": "Fullwidth greater-than check."},
+                    {"severity": "medium", "file": "a.py", "line": 45, "claim": "Parser accepts values ≯ 0", "why": "Not-greater-than check."},
+                    {"severity": "medium", "file": "a.py", "line": 55, "claim": "Guard skips when valid", "why": "Positive condition guard."},
+                    {"severity": "medium", "file": "a.py", "line": 65, "claim": "Parser accepts 1", "why": "Positive sentinel accepted."},
+                ],
+            }), encoding="utf-8")
+
+            res = run_cli(["merge", "--target", "PR #1", "--author-family", "gpt", "--input", str(r1), "--input", str(r2)])
+            self.assertEqual(res.returncode, 0, f"catches: R3 Unicode merge failed: {res.stderr}")
+            data = json.loads(res.stdout)
+            self.assertEqual(
+                data["summary"]["duplicates_merged"],
+                1,
+                "catches: R3 opposite Unicode comparisons merged or genuine Unicode/ASCII <= duplicate failed to merge",
+            )
+            self.assertEqual(len(data["findings"]), 13, "catches: R3 dropped distinct Unicode comparison findings")
+            line5 = [f for f in data["findings"] if f["start_line"] == 5]
+            self.assertEqual(len(line5), 2, "catches: R3 merged '≤ 0' and '≥ 0' claims at a.py:5")
+            line15 = [f for f in data["findings"] if f["start_line"] == 15]
+            self.assertEqual(len(line15), 1, "catches: R3 failed to merge equivalent '≤ 0' and '<= 0' claims")
+            self.assertEqual(line15[0]["duplicate_count"], 1, "catches: R3 duplicate_count wrong on Unicode/ASCII <= merge")
+
     def test_select_reviewers_cross_family_and_same_family_fallback(self):
         self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/merge_findings.py implementation")
         three_families = models_list_payload([
@@ -723,3 +770,62 @@ class WizReviewMergeTest(unittest.TestCase):
                 coll = run_cli(["merge", "--target", "PR #99", "--input", str(src_r1), "--output", target_out])
                 self.assertEqual(coll.returncode, 2, f"catches: R5 input/output collision ({label}) was not refused")
                 self.assertEqual(src_r1.read_text(encoding="utf-8"), original_r1, f"catches: R5 collision ({label}) destroyed reviewer input")
+
+    def test_redirected_stdin_regular_file_collision_refused_and_pipe_allowed(self):
+        self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/merge_findings.py implementation")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            sub = t / "sub"
+            sub.mkdir()
+            r1 = sub / "r1.json"
+            r2 = sub / "r2.json"
+            original_r1 = json.dumps({"reviewer": "claude-opus-5-5", "family": "claude", "findings": []})
+            r1.write_text(original_r1, encoding="utf-8")
+            r2.write_text(json.dumps({"reviewer": "gemini-4-neon", "family": "gemini", "findings": []}), encoding="utf-8")
+            hardlink_r1 = t / "r1_hardlink.json"
+            os.link(r1, hardlink_r1)
+            dir_link = t / "sub_link"
+            os.symlink(sub, dir_link)
+
+            for label, target_out in (
+                ("redirected_same_path", str(r1)),
+                ("redirected_dot_alias", os.path.join(str(sub), ".", "r1.json")),
+                ("redirected_hardlink", str(hardlink_r1)),
+                ("redirected_symlink_parent", str(dir_link / "r1.json")),
+            ):
+                with r1.open("r", encoding="utf-8") as stdin_file:
+                    res = subprocess.run(
+                        [
+                            sys.executable, "-I", str(SCRIPT),
+                            "merge", "--target", "PR #1", "--author-family", "gpt",
+                            "--input", "-", "--input", str(r2), "--output", target_out,
+                        ],
+                        stdin=stdin_file,
+                        text=True,
+                        capture_output=True,
+                    )
+                self.assertEqual(res.returncode, 2, f"catches: R5 {label} stdin collision was not refused")
+                self.assertEqual(r1.read_text(encoding="utf-8"), original_r1, f"catches: R5 {label} overwrote redirected stdin file")
+
+            separate = t / "merged.json"
+            with r1.open("r", encoding="utf-8") as stdin_file:
+                ok_redir = subprocess.run(
+                    [
+                        sys.executable, "-I", str(SCRIPT),
+                        "merge", "--target", "PR #1", "--author-family", "gpt",
+                        "--input", "-", "--input", str(r2), "--output", str(separate),
+                    ],
+                    stdin=stdin_file,
+                    text=True,
+                    capture_output=True,
+                )
+            self.assertEqual(ok_redir.returncode, 0, f"catches: R5 redirected stdin to separate --output failed: {ok_redir.stderr}")
+            self.assertEqual(r1.read_text(encoding="utf-8"), original_r1, "catches: R5 redirected stdin mutated source file")
+            self.assertEqual(json.loads(separate.read_text(encoding="utf-8"))["schema"], "openwiz.wiz-review.v1", "catches: R5 separate output missing report")
+
+            pipe_res = run_cli(
+                ["merge", "--target", "PR #1", "--author-family", "gpt", "--input", "-", "--input", str(r2), "--output", str(separate)],
+                stdin_text=original_r1,
+            )
+            self.assertEqual(pipe_res.returncode, 0, f"catches: R5 normal pipe to existing --output failed: {pipe_res.stderr}")
+            self.assertEqual(json.loads(separate.read_text(encoding="utf-8"))["target"], "PR #1", "catches: R5 pipe did not write merged report")

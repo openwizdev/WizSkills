@@ -43,6 +43,7 @@ PLAIN_NUM_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_[^/]+$|_test\.[^/]+$|\.(?:test|spec)\.[^/]+$")
 SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+SKIP_CI_RE = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]|^\s*skip-checks\s*:", re.I | re.M)
 SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 GIT_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
 
@@ -132,21 +133,21 @@ def is_secret_path(rel_path):
     )
 
 
-def load_protected_paths(repo_root, extra):
-    patterns = list(extra or ())
-    if repo_root:
-        fleet = Path(repo_root) / "docs" / "agents" / "fleet.md"
-        if fleet.is_symlink():
-            raise Refusal("docs/agents/fleet.md is a link; its protected paths cannot be trusted")
-        if fleet.is_file():
-            in_section = False
-            for line in fleet.read_text(encoding="utf-8", errors="replace").splitlines():
-                stripped = line.strip()
-                if stripped.startswith("## "):
-                    in_section = stripped.lower() == "## protected paths"
-                elif in_section:
-                    patterns.extend(found.strip() for found in re.findall(r"`([^`]+)`", stripped))
-    return patterns
+def protected_in(text):
+    found, in_section = [], False
+    for line in map(str.strip, text.splitlines()):
+        if line.startswith("## "):
+            in_section = line.lower() == "## protected paths"
+        elif in_section:
+            found += [name.strip() for name in re.findall(r"`([^`]+)`", line)]
+    return found
+
+
+def scan_protected_paths(root):
+    fleet = root / "docs/agents/fleet.md"
+    if fleet.resolve() != fleet:
+        raise Refusal("docs/agents/fleet.md is a link; its protected paths cannot be trusted")
+    return protected_in(fleet.read_text(encoding="utf-8", errors="replace")) if fleet.is_file() else []
 
 
 def matches_protected(rel_path, patterns):
@@ -170,7 +171,7 @@ def load_json_source(path):
     try:
         text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
         return json.loads(text, object_pairs_hook=unique_object)
-    except (OSError, ValueError) as err:
+    except (OSError, ValueError, RecursionError) as err:
         raise Refusal("unreadable or invalid JSON input", code=1) from err
 
 
@@ -253,15 +254,42 @@ def extract_tests(src):
     }
 
 
+def is_texts(value):
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
+def is_experiment(exp):
+    return (isinstance(exp, dict) and isinstance(exp.get("id"), str) and isinstance(exp.get("branch"), str)
+            and isinstance(exp.get("runs"), list) and all(isinstance(run, dict) for run in exp["runs"]))
+
+
+def is_check(check):
+    return isinstance(check, dict) and is_texts(check.get("changes")) and isinstance(check.get("base_sha"), str)
+
+
+def check_baseline(baseline):
+    if not isinstance(baseline, dict):
+        raise Refusal("baseline must be a JSON object")
+    skipped, times = baseline.get("skipped_tests", 0), baseline.get("durations_seconds", [])
+    run_ids = baseline.get("run_ids", [])
+    if (not isinstance(run_ids, list) or not all(isinstance(x, (str, int)) for x in run_ids) or not (is_count(skipped) or unique_names(skipped)) or not isinstance(times, list)
+            or any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in times)):
+        raise Refusal("invalid baseline record")
+
+
 def load_ledger(path):
     ledger = load_json_source(path)
     if not isinstance(ledger, dict) or not isinstance(ledger.get("baseline"), dict) or not isinstance(ledger.get("experiments"), list):
         raise Refusal("ledger requires baseline and experiments; run baseline --ledger first")
+    check_baseline(ledger["baseline"])
+    if not all(is_experiment(exp) for exp in ledger["experiments"]):
+        raise Refusal("invalid experiment in ledger")
     if not is_count(ledger.get("max_experiments")) or ledger["max_experiments"] < 1:
         raise Refusal("ledger has no max_experiments; run baseline --ledger --max-experiments <K> first")
     if not isinstance(ledger.get("base_branch"), str) or not SAFE_BRANCH_RE.fullmatch(ledger["base_branch"]):
         raise Refusal("invalid base_branch in ledger")
-    if not isinstance(ledger.get("diff_checks", {}), dict):
+    checks = ledger.get("diff_checks", {})
+    if not isinstance(checks, dict) or not all(is_check(check) for check in checks.values()):
         raise Refusal("invalid diff_checks in ledger")
     return ledger
 
@@ -323,7 +351,7 @@ def cmd_baseline(args):
         if existing.get("experiments"):
             raise Refusal("this ledger already has experiments; start a new ledger for a new baseline")
         existing.update({
-            "workflow": wf, "baseline": result, "experiments": [], "base_branch": args.base_branch,
+            "workflow": wf, "baseline": result, "experiments": [], "diff_checks": {}, "base_branch": args.base_branch,
             "max_experiments": args.max_experiments, "models": args.models,
         })
         atomic_write_text(ledger_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
@@ -332,8 +360,9 @@ def cmd_baseline(args):
 
 
 def evaluate_candidate(baseline, candidate, *, ledger=None, ordinal=None, tr_map=None, used_run_ids=()):
-    if not isinstance(baseline, dict) or not isinstance(candidate, dict):
-        raise Refusal("baseline and candidate must be JSON objects")
+    check_baseline(baseline)
+    if not isinstance(candidate, dict):
+        raise Refusal("candidate must be a JSON object")
     base_med = to_decimal(baseline.get("median_seconds"), "baseline median_seconds")
     base_passed = baseline.get("passed_tests")
     if not unique_names(base_passed) or not base_passed:
@@ -354,7 +383,7 @@ def evaluate_candidate(baseline, candidate, *, ledger=None, ordinal=None, tr_map
     if ledger is not None and branch == ledger["base_branch"]:
         raise Refusal("an experiment never runs on the base branch")
     strategy = candidate.get("strategy")
-    if strategy not in STRATEGIES:
+    if not isinstance(strategy, str) or strategy not in STRATEGIES:
         raise Refusal(f"unsupported strategy: {strategy!r}")
     reasons = []
     if ledger is not None and ordinal > ledger["max_experiments"]:
@@ -370,6 +399,8 @@ def evaluate_candidate(baseline, candidate, *, ledger=None, ordinal=None, tr_map
         if label in seen:
             raise Refusal(f"duplicate candidate run {label}")
         seen.add(label)
+        if not isinstance(run.get("headSha"), (str, type(None))):
+            raise Refusal("run headSha must be a string")
         shas.add(run.get("headSha"))
         if label.split("/")[0] in used or run.get("headBranch") != branch or (base_wf and run.get("workflowName") != base_wf):
             prov_ok = False
@@ -382,14 +413,14 @@ def evaluate_candidate(baseline, candidate, *, ledger=None, ordinal=None, tr_map
         parity_ok = parity_ok and tests == base_tests
         recorded.append({**run, **(tests or {})})
     head_sha = next(iter(shas)) if len(shas) == 1 else None
-    if not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha) or candidate.get("head_sha") not in (None, head_sha):
+    if head_sha is None or not SHA_RE.fullmatch(head_sha) or candidate.get("head_sha") not in (None, head_sha):
         head_sha, prov_ok = None, False
     if not prov_ok:
         reasons.append("provenance")
     check = {}
     if ledger is not None:
         check = ledger.get("diff_checks", {}).get(head_sha)
-        if not isinstance(check, dict) or check.get("ok") is not True or strategy not in check.get("changes", ()):
+        if check is None or check.get("ok") is not True or strategy not in check["changes"]:
             reasons.append("diff_gate")
             check = {}
     if not parity_ok:
@@ -449,7 +480,7 @@ def cmd_scan(args):
                 continue
             rel = full.relative_to(root).as_posix()
             (excluded if is_secret_path(rel) else files).append(rel)
-    print(json.dumps({"files": files, "excluded_secrets": excluded, "protected_paths": load_protected_paths(root, args.protected_path)}, sort_keys=True))
+    print(json.dumps({"files": files, "excluded_secrets": excluded, "protected_paths": [*args.protected_path, *scan_protected_paths(root)]}, sort_keys=True))
     return 0
 
 
@@ -533,19 +564,47 @@ def commit_of(repo, ref):
     return git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}").decode().strip()
 
 
+def published(repo, name):
+    remotes = [remote for remote in git(repo, "remote").decode("utf-8", errors="replace").split("\n") if remote and name.startswith(remote + "/")]
+    if len(remotes) != 1:
+        raise Refusal(f"{name!r} is not <remote>/<branch>; name the published branch")
+    return commit_of(repo, f"refs/remotes/{name}"), name[len(remotes[0]) + 1:]
+
+
+def tree(repo, sha, *paths):
+    for entry in git(repo, "ls-tree", "-r", "-t", "-z", "--full-tree", sha, "--", *paths).split(b"\0")[:-1]:
+        meta, name = entry.split(b"\t", 1)
+        mode, _, blob = meta.decode("ascii").split(" ")
+        yield name.decode("utf-8", errors="replace"), mode, blob
+
+
+def committed_protected_paths(repo, sha):
+    found = []
+    for name, mode, blob in tree(repo, sha, "docs"):
+        if name in ("docs", "docs/agents", "docs/agents/fleet.md") and mode == "120000":
+            raise Refusal(f"{name} is a link; its protected paths cannot be trusted")
+        if name == "docs/agents/fleet.md":
+            found = protected_in(git(repo, "cat-file", "blob", blob).decode("utf-8", errors="replace"))
+    return found
+
+
 def changed_files(repo, base_sha, head_sha):
-    fields = git(repo, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", base_sha, head_sha).split(b"\0")[:-1]
+    fields = git(repo, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", "--ignore-submodules=none", "--no-relative", base_sha, head_sha).split(b"\0")[:-1]
     for meta, name in zip(fields[::2], fields[1::2], strict=True):
         old_mode, new_mode, old_blob, new_blob, _ = meta.decode("ascii").lstrip(":").split(" ")
         yield name.decode("utf-8", errors="replace"), (old_mode, new_mode), (old_blob, new_blob)
 
 
-def prove_change(repo, base_ref, head_ref, protected):
+def prove_change(repo, base_sha, head_ref, extra_protected):
     head_sha = commit_of(repo, head_ref)
-    bases = git(repo, "merge-base", "--all", commit_of(repo, base_ref), head_sha).decode().split()
+    protected = [*extra_protected, *committed_protected_paths(repo, base_sha)]
+    bases = git(repo, "merge-base", "--all", base_sha, head_sha).decode().split()
     if len(bases) != 1:
         raise Refusal("--base and --head need exactly one common starting commit")
     problems, changes, count = [], set(), 0
+    tracked = {name for name, mode, _ in tree(repo, head_sha) if mode in ("100644", "100755")}
+    if SKIP_CI_RE.search(git(repo, "log", "--no-show-signature", "--encoding=UTF-8", "--format=%B", f"{bases[0]}..{head_sha}").decode("utf-8", errors="replace")):
+        problems.append(("checks_skipped", "a commit message asks GitHub to skip the checks"))
     for name, modes, blobs in changed_files(repo, bases[0], head_sha):
         count += 1
         if is_secret_path(name):
@@ -559,7 +618,7 @@ def prove_change(repo, base_ref, head_ref, protected):
         else:
             try:
                 old_text, new_text = (git(repo, "cat-file", "blob", blob).decode("utf-8") for blob in blobs)
-                found, made = workflow_proof.compare(old_text, new_text)
+                found, made = workflow_proof.compare(old_text, new_text, tracked)
             except (UnicodeDecodeError, workflow_proof.Unproven) as err:
                 found, made = [("unproven_change", f"the gate cannot read this workflow: {err}")], []
             problems += [(label, f"{name}: {why}") for label, why in found]
@@ -584,7 +643,6 @@ def parse_timeout_value(line_body):
 
 
 def cmd_check_diff(args):
-    protected = load_protected_paths(args.repo, args.protected_path)
     if args.diff is not None:
         if args.base or args.head or args.ledger:
             raise Refusal("pass --diff, or --base and --head")
@@ -592,13 +650,14 @@ def cmd_check_diff(args):
             diff_text = sys.stdin.read() if args.diff == "-" else Path(args.diff).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as err:
             raise Refusal("unreadable diff", code=1) from err
-        return screen_diff(diff_text, protected)
+        return screen_diff(diff_text, [*args.protected_path, *scan_protected_paths(Path(args.repo).resolve())])
     if not args.base or not args.head:
-        raise Refusal("pass --base <base branch> and --head <experiment branch>")
+        raise Refusal("pass --base <remote>/<base branch> and --head <experiment branch>")
     ledger = load_ledger(args.ledger) if args.ledger else None
-    if ledger is not None and args.base != ledger["base_branch"] and not args.base.endswith("/" + ledger["base_branch"]):
+    base_sha, base_branch = published(args.repo, args.base)
+    if ledger is not None and base_branch != ledger["base_branch"]:
         raise Refusal(f"--base must be the ledger's base branch: {ledger['base_branch']}")
-    verdict = prove_change(args.repo, args.base, args.head, protected)
+    verdict = prove_change(args.repo, base_sha, args.head, args.protected_path)
     if ledger is not None:
         checks = ledger.setdefault("diff_checks", {})
         checks[verdict["head_sha"]] = {key: verdict[key] for key in ("ok", "violations", "changes", "base_sha")}
@@ -693,7 +752,7 @@ def screen_diff(diff_text, protected):
                 details.append("disabled/skipped test marker")
     flush_file()
     violations.append("unproven")
-    details.append("diff text cannot prove a change safe; run check-diff --base <base branch> --head <experiment branch>")
+    details.append("diff text cannot prove a change safe; run check-diff --base <remote>/<base branch> --head <experiment branch>")
     print(json.dumps({"ok": False, "violations": sorted(set(violations)), "details": details}, sort_keys=True))
     return 2
 
@@ -746,22 +805,25 @@ def cmd_draft_pr(args):
     bound = {"title": title, "body": body, "base": base_branch, "repo": args.repo or "", "selected": best, "passed_tests": sorted(base_passed)}
     pid = hashlib.sha256(json.dumps(bound, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     if args.confirm is None:
-        print(json.dumps({"mode": "preview", "approved": False, "preview_id": pid, "gh_argv": None, "selected": best, "title": title, "body": body, "base": base_branch, "head": best["branch"], "receipt": receipt}, sort_keys=True))
+        print(json.dumps({"mode": "preview", "approved": False, "preview_id": pid, "gh_argv": None, "selected": best, "title": title, "body": body, "base": base_branch, "head": best["branch"], "repo": args.repo, "receipt": receipt}, sort_keys=True))
         return 0
     if args.confirm != "yes":
         raise Refusal("exact 'yes' confirmation is required to open a draft PR", code=2)
     if not args.preview_id or args.preview_id != pid:
         raise Refusal("preview_id missing or stale; run preview again before confirming", code=2)
+    if not args.repo:
+        raise Refusal("--repo <owner/name> is required to open a draft PR", code=2)
+    pushed, _ = published(args.checkout, f"{args.remote}/{best['branch']}")
+    if pushed != best["head_sha"]:
+        raise Refusal("the pushed branch is not at the measured commit; fetch, then check and measure it again", code=2)
     if args.body_out and Path(args.body_out).resolve() == Path(args.ledger).resolve():
         raise Refusal("body_out cannot target the ledger file", code=2)
-    gh_argv = ["gh", "pr", "create", "--draft", "--base", base_branch, "--head", best["branch"], "--title", title]
+    gh_argv = ["gh", "pr", "create", "--draft", "--base", base_branch, "--head", best["branch"], "--title", title, "--repo", args.repo]
     if args.body_out:
         exclusive_write_text(args.body_out, body)
         gh_argv.extend(["--body-file", str(args.body_out)])
     else:
         gh_argv.extend(["--body", body])
-    if args.repo:
-        gh_argv.extend(["--repo", args.repo])
     print(json.dumps({"mode": "approved", "approved": True, "preview_id": pid, "gh_argv": gh_argv, "selected": best, "receipt": receipt}, sort_keys=True))
     return 0
 
@@ -800,6 +862,8 @@ def main(argv=None):
     p = sub.add_parser("draft-pr")
     p.add_argument("--ledger", required=True)
     p.add_argument("--repo")
+    p.add_argument("--checkout", default=".")
+    p.add_argument("--remote", default="origin")
     p.add_argument("--body-out")
     p.add_argument("--confirm")
     p.add_argument("--preview-id")

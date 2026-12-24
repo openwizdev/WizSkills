@@ -1,4 +1,5 @@
 import re
+import unicodedata
 
 
 class Unproven(Exception):
@@ -8,13 +9,18 @@ class Unproven(Exception):
 WORKFLOW_PATH = re.compile(r"\.github/workflows/[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml")
 KEY = re.compile(r"""(?:([A-Za-z0-9_.-]+)|"([A-Za-z0-9_./ -]+)"|'([A-Za-z0-9_./ -]+)'):(?= |$)""")
 BLOCK_HEADER = re.compile(r"[|>][+-]?")
-CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f  ﻿]")
 FLOW_NODE_MARK = re.compile(r"(?:^|[\[{,:])\s*[&*!]")
-SILENCER = re.compile(r"ignore|disable|allow|noqa|nosec|skip|suppress|off", re.I)
+VERSION_COMMENT = re.compile(r"# v?[0-9]+(?:\.[0-9]+){0,2}")
 
 MAX_DEFAULT_TIMEOUT = 360
 CACHE_TAG = re.compile(r"actions/cache@v[0-9]+(?:\.[0-9]+){0,2}")
 CACHE_COMMIT = re.compile(r"actions/cache@[0-9a-f]{40}")
+LOCKFILES = frozenset((
+    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "requirements.txt", "poetry.lock",
+    "Pipfile.lock", "uv.lock", "Cargo.lock", "go.sum", "packages.lock.json",
+))
+CHECKOUT = re.compile(r"actions/checkout@[A-Za-z0-9_.-]+")
+CHECKOUT_KEYS = frozenset(("clean", "fetch-depth", "fetch-tags", "lfs", "persist-credentials", "show-progress", "submodules"))
 DOWNLOAD_CACHES = frozenset((
     "~/.npm", "~/.cache/yarn", "~/.pnpm-store", "~/.local/share/pnpm/store", "~/.cache/pip", "~/.cache/uv",
     "~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db", "~/go/pkg/mod",
@@ -22,7 +28,7 @@ DOWNLOAD_CACHES = frozenset((
 ))
 STEP_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .,()/-]*")
 KEY_TEXT = re.compile(r"[A-Za-z0-9_.-]+")
-KEY_VALUE = re.compile(r"\$\{\{ *(?:runner\.os|runner\.arch|matrix\.[A-Za-z0-9_-]+|(hashFiles\('[A-Za-z0-9_./*-]+'(?:, *'[A-Za-z0-9_./*-]+')*\))) *\}\}")
+KEY_VALUE = re.compile(r"\$\{\{ *(?:runner\.os|runner\.arch|matrix\.[A-Za-z_][A-Za-z0-9_-]*|(hashFiles\('[A-Za-z0-9_./*-]+'(?:, *'[A-Za-z0-9_./*-]+')*\))) *\}\}")
 SETUP_CACHES = {"actions/setup-node": ("npm", "yarn", "pnpm"), "actions/setup-python": ("pip",)}
 SHARD_COMMAND = re.compile(r"(?:npx (?:--no-install |--no )?|pnpm exec )(?:jest|vitest run|playwright test)(?: [A-Za-z0-9_@%+=:,./-]+)*")
 SHARD_JOB_KEYS = frozenset(("name", "runs-on", "steps", "needs", "if", "env", "permissions", "timeout-minutes", "container", "services", "defaults"))
@@ -30,34 +36,40 @@ MAX_SHARDS = 64
 
 LABELS = {
     "needs": "needs_changed", "if": "condition_changed", "continue-on-error": "failure_ignored", "run": "command_changed",
-    "uses": "command_changed", "shell": "command_changed", "timeout-minutes": "timeout_raised", "strategy": "matrix_changed",
+    "uses": "command_changed", "shell": "command_changed", "timeout-minutes": "timeout_changed", "strategy": "matrix_changed",
 }
 
 
 class Reader:
     def __init__(self, text):
-        if CONTROL.search(text):
-            raise Unproven("control characters or line endings the gate does not read")
+        if any(char not in " \n\t" and unicodedata.category(char)[0] in "CZ" for char in text):
+            raise Unproven("hidden characters, odd spaces or line endings the gate does not read")
         self.lines = text.split("\n")
         self.at = 0
+        self.path = ()
+        self.waiting = []
         self.comments = []
 
     def fail(self, why):
         raise Unproven(f"line {self.at + 1}: {why}")
 
     def note(self, comment):
-        self.comments.append((comment.strip(), self.lines[self.at].strip()))
+        self.comments.append(("inline", self.path, comment.strip()))
+
+    def enter(self, path):
+        self.path = path
+        self.comments += [("above", path, comment) for comment in self.waiting]
+        self.waiting.clear()
 
     def peek(self):
         while self.at < len(self.lines):
             line = self.lines[self.at]
             body = line.lstrip(" ")
-            if body.startswith("\t"):
-                self.fail("a tab in the indentation")
+            if "\t" in line:
+                self.fail("a tab")
             if body.startswith("#"):
-                after = (line for line in self.lines[self.at:] if line.strip() and not line.lstrip(" ").startswith("#"))
-                self.comments.append((body.rstrip(), next(after, "").strip()))
-            elif body.strip():
+                self.waiting.append(body.rstrip())
+            elif body:
                 if re.match(r"(?:---|\.\.\.)(?:\s|$)|%", line):
                     self.fail("a document marker")
                 return len(line) - len(body), body
@@ -71,6 +83,7 @@ class Reader:
         node = self.nested(-1)
         if not isinstance(node, dict) or self.peek() is not None:
             self.fail("not one mapping")
+        self.enter(("end",))
         return node
 
     def nested(self, parent, sequence_floor=None):
@@ -86,7 +99,7 @@ class Reader:
         return ""
 
     def sequence(self, indent):
-        items = []
+        items, base = [], self.path
         while True:
             found = self.peek()
             if found is None or found[0] < indent:
@@ -96,6 +109,7 @@ class Reader:
                 self.fail("unexpected indentation")
             if not (body == "-" or body.startswith("- ")):
                 return items
+            self.enter((*base, len(items)))
             rest = body[1:].lstrip(" ")
             if not rest or rest.startswith("#"):
                 if rest:
@@ -113,7 +127,7 @@ class Reader:
                 items.append(self.value(rest, indent))
 
     def mapping(self, indent):
-        out = {}
+        out, base = {}, self.path
         while True:
             found = self.peek()
             if found is None or found[0] < indent:
@@ -129,6 +143,7 @@ class Reader:
             key = next(part for part in match.groups() if part is not None)
             if key in out:
                 self.fail(f"duplicate key `{key}`")
+            self.enter((*base, key))
             rest = body[match.end():].lstrip(" ")
             if not rest or rest.startswith("#"):
                 if rest:
@@ -147,7 +162,7 @@ class Reader:
         end = self.end_of_value(rest)
         tail = rest[end:]
         if tail.strip():
-            if not re.match(r"\s+#", tail):
+            if not re.match(r" +#", tail):
                 self.fail("text after a value")
             self.note(tail)
         text = rest[:end].rstrip()
@@ -161,7 +176,7 @@ class Reader:
 
     def end_of_value(self, rest):
         if rest[0] not in "\"'[{":
-            match = re.search(r"\s+#", rest)
+            match = re.search(r" +#", rest)
             return match.start() if match else len(rest)
         depth, quote, index = 0, "", 0
         while index < len(rest):
@@ -240,8 +255,10 @@ def whole(value):
 
 
 class Comparison:
-    def __init__(self, old_uses):
+    def __init__(self, old_uses, tracked):
         self.old_uses = old_uses
+        self.tracked = tracked
+        self.origin = {}
         self.problems = []
         self.changes = set()
 
@@ -253,7 +270,7 @@ class Comparison:
             if key == "jobs" or old.get(key) == new.get(key) and key in old and key in new:
                 continue
             label = "trigger_changed" if key == "on" else "unproven_change"
-            self.refuse(key, label, "changed; only a cache, a full shard set or a lower timeout can be proven safe")
+            self.refuse(key, label, "changed; only a cache, a full shard set or a lower step timeout can be proven safe")
         before, after = old.get("jobs"), new.get("jobs")
         if not isinstance(before, dict) or not isinstance(after, dict):
             self.refuse("jobs", "unproven_change", "missing or not a mapping")
@@ -265,11 +282,11 @@ class Comparison:
             if name not in before:
                 self.refuse(name, "unproven_change", "a new job")
             elif before[name] != after[name]:
-                self.job(name, before[name], after[name], any(waits_for(job, name) for job in before.values()))
+                self.job(name, before[name], after[name])
         if [n for n in before if n in after] != [n for n in after if n in before]:
             self.refuse("jobs", "unproven_change", "jobs reordered")
 
-    def job(self, name, old, new, needed):
+    def job(self, name, old, new):
         if not isinstance(old, dict) or not isinstance(new, dict):
             self.refuse(name, "unproven_change", "not a mapping")
             return
@@ -279,9 +296,7 @@ class Comparison:
         for key in sorted((old.keys() | new.keys()) - {"steps"}):
             if key in old and key in new and old[key] == new[key]:
                 continue
-            if key == "timeout-minutes" and not needed and self.lower_timeout(old, new):
-                self.changes.add("timeout")
-            elif not (key == "strategy" and shards):
+            if not (key == "strategy" and shards):
                 self.refuse(f"{name}.{key}", LABELS.get(key, "unproven_change"), "changed in a way that is not provably safe")
         before, after = old.get("steps"), new.get("steps")
         if before != after or shards:
@@ -320,9 +335,11 @@ class Comparison:
     def steps(self, name, old, new, shards, ignored):
         at = 0
         sharded = None
+        origin = self.origin[name] = {}
         for index, step in enumerate(new):
             where = f"{name}.steps[{index}]"
             if at < len(old):
+                origin[index] = at
                 if step == old[at]:
                     at += 1
                     continue
@@ -333,7 +350,8 @@ class Comparison:
                 if self.same_step_made_safer(old[at], step, ignored):
                     at += 1
                     continue
-            if self.download_cache(step):
+            origin[index] = None
+            if self.download_cache(step) and any(checks_out(earlier) for earlier in new[:index]):
                 self.changes.add("caching")
                 continue
             self.explain_step(where, old[at] if at < len(old) else None, step)
@@ -341,8 +359,8 @@ class Comparison:
         if at < len(old):
             self.refuse(f"{name}.steps", "step_removed", f"{len(old) - at} step(s) no longer run")
         if shards:
-            if sharded is None or any(isinstance(step, dict) and "run" in step for step in old[sharded + 1:]):
-                self.refuse(name, "matrix_changed", "a shard set needs one sharded test command with no later command in the job")
+            if sharded is None or sharded != len(old) - 1:
+                self.refuse(name, "matrix_changed", "a shard set needs one sharded test command as the last step of the job")
             else:
                 self.changes.add("sharding")
 
@@ -391,9 +409,44 @@ class Comparison:
         added = after.keys() - before.keys()
         if any(before[key] != after.get(key) for key in before) or "cache" not in added:
             return False
-        lockfile = plain(after.get("cache-dependency-path", "x"))
-        return (added <= {"cache", "cache-dependency-path"} and plain(after["cache"]) in managers
-                and lockfile is not None and re.fullmatch(r"[A-Za-z0-9_./*-]+", lockfile) is not None)
+        named = "cache-dependency-path" not in after or self.lockfile(plain(after["cache-dependency-path"]))
+        return added <= {"cache", "cache-dependency-path"} and plain(after["cache"]) in managers and named
+
+    def lockfile(self, pattern):
+        folder, _, name = (pattern or "").rpartition("/")
+        if name not in LOCKFILES:
+            return False
+        if folder == "**":
+            return any(path.rpartition("/")[2] == name for path in self.tracked)
+        return "*" not in folder and pattern in self.tracked
+
+    def cache_key(self, text, needs_lockfile=False):
+        if not text:
+            return False
+        at, found = 0, False
+        while at < len(text):
+            value = KEY_VALUE.match(text, at)
+            match = value or KEY_TEXT.match(text, at)
+            if not match:
+                return False
+            if value and value.group(1):
+                if not all(self.lockfile(pattern) for pattern in re.findall(r"'([^']*)'", value.group(1))):
+                    return False
+                found = True
+            at = match.end()
+        return found or not needs_lockfile
+
+    def comments(self, old, new):
+        moved = []
+        for kind, path, text in new:
+            if path[:1] == ("jobs",) and path[2:3] == ("steps",) and len(path) > 3 and path[1] in self.origin:
+                step = self.origin[path[1]].get(path[3], path[3])
+                if step is None and kind == "inline" and path[4:] == ("uses",) and VERSION_COMMENT.fullmatch(text):
+                    continue
+                path = (*path[:3], step, *path[4:])
+            moved.append((kind, path, text))
+        if moved != old:
+            self.refuse("comments", "comment_changed", "a comment was added, removed or moved; only a version comment on a new cache step is allowed")
 
     def download_cache(self, step):
         if not isinstance(step, dict) or not {"uses", "with"} <= step.keys() <= {"name", "uses", "with"}:
@@ -407,8 +460,8 @@ class Comparison:
             return False
         paths, restore = lines_of(given["path"]), lines_of(given.get("restore-keys", "x"))
         return (bool(paths) and all(path in DOWNLOAD_CACHES for path in paths)
-                and cache_key(plain(given["key"]), needs_lockfile=True)
-                and bool(restore) and all(cache_key(key) for key in restore))
+                and self.cache_key(plain(given["key"]), needs_lockfile=True)
+                and bool(restore) and all(self.cache_key(key) for key in restore))
 
 
 def lines_of(value):
@@ -420,25 +473,12 @@ def lines_of(value):
     return [text] if text else []
 
 
-def cache_key(text, needs_lockfile=False):
-    if not text:
+def checks_out(step):
+    if not isinstance(step, dict) or not {"uses"} <= step.keys() <= {"name", "uses", "with"}:
         return False
-    at, lockfile = 0, False
-    while at < len(text):
-        value = KEY_VALUE.match(text, at)
-        match = value or KEY_TEXT.match(text, at)
-        if not match:
-            return False
-        lockfile = lockfile or bool(value and value.group(1))
-        at = match.end()
-    return lockfile or not needs_lockfile
-
-
-def waits_for(job, name):
-    if not isinstance(job, dict) or "needs" not in job:
-        return False
-    needs = job["needs"]
-    return any(name in re.findall(r"[A-Za-z0-9_-]+", item) for item in (needs if isinstance(needs, list) else [needs]))
+    given = step.get("with", {})
+    return (isinstance(step["uses"], str) and CHECKOUT.fullmatch(step["uses"]) is not None
+            and isinstance(given, dict) and given.keys() <= CHECKOUT_KEYS)
 
 
 def every_uses(node):
@@ -448,18 +488,10 @@ def every_uses(node):
     return set().union(*(every_uses(child) for child in node)) if isinstance(node, list) else set()
 
 
-def comments_kept(old, new):
-    rest = iter(text for text, _ in new)
-    if not all(any(other == text for other in rest) for text, _ in old):
-        return False
-    return [c for c in old if SILENCER.search(c[0])] == [c for c in new if SILENCER.search(c[0])]
-
-
-def compare(old_text, new_text):
+def compare(old_text, new_text, tracked):
     old, old_comments = read(old_text)
     new, new_comments = read(new_text)
-    result = Comparison(every_uses(old))
+    result = Comparison(every_uses(old), tracked)
     result.workflow(old, new)
-    if not comments_kept(old_comments, new_comments):
-        result.refuse("comments", "unproven_change", "a comment was removed, or one that can silence a linter was added or moved")
+    result.comments(old_comments, new_comments)
     return result.problems, sorted(result.changes)

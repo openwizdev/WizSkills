@@ -1,3 +1,4 @@
+import json
 import re
 import unicodedata
 
@@ -15,25 +16,31 @@ VERSION_COMMENT = re.compile(r"# v?[0-9]+(?:\.[0-9]+){0,2}")
 MAX_DEFAULT_TIMEOUT = 360
 CACHE_TAG = re.compile(r"actions/cache@v[0-9]+(?:\.[0-9]+){0,2}")
 CACHE_COMMIT = re.compile(r"actions/cache@[0-9a-f]{40}")
-BROWSERS = frozenset(("~/.cache/ms-playwright", "~/.cache/Cypress"))
-CACHES = {
-    "package-lock.json": BROWSERS | {"~/.npm/_cacache"},
-    "npm-shrinkwrap.json": BROWSERS | {"~/.npm/_cacache"},
-    "pnpm-lock.yaml": BROWSERS | {"~/.pnpm-store", "~/.local/share/pnpm/store"},
-    "yarn.lock": BROWSERS,
-    "Cargo.lock": frozenset(("~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db")),
-}
-SOURCE = re.compile(r"""^source = "([^"]*)"|"(?:resolved|version)": *"([^"]*)"|(?:^ *resolved |\btarball: *)["']?([^"'\s,}]+)""", re.M)
-PUBLIC_SOURCE = re.compile(
-    r"https://registry\.(?:npmjs\.org|yarnpkg\.com)/.+|npm:[^:]+|registry\+https://github\.com/rust-lang/crates\.io-index"
-    r"|sparse\+https://index\.crates\.io/|git\+https://[^#]+#[0-9a-f]{40}")
+NPM_CACHE = "~/.npm/_cacache"
+NPM_LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json")
+OTHER_LOCKFILES = ("pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb")
+ONLY_CACHE = (f"the only cache that can pass is an actions/cache step after the checkout, with path {NPM_CACHE} "
+              "and a key holding ${{ hashFiles('package-lock.json') }}, pinned by tag or by a commit this file already uses")
+SOURCE = re.compile(r'"(?:resolved|version)": *"([^"]*)"')
+PUBLIC_SOURCE = re.compile(r"https://registry\.(?:npmjs\.org|yarnpkg\.com)/.+|npm:[^:]+")
+INTEGRITY = re.compile(r"sha[0-9]+-\S+")
+NPM_SETTING = re.compile(r"offline|registry|npmrc|userconfig|globalconfig|cache[-_]min", re.I)
+PUBLIC_REGISTRY_URL = re.compile(r"""^registry-url\n["']?https://registry\.npmjs\.org/?["']?$""", re.M)
+NPM_COMMAND = re.compile(r"(?<![\w./-])npm(?:[ \t]+-\S+)*[ \t]+([^\s;&|]+)")
+NPX_COMMAND = re.compile(r"(?<![\w./-])npx((?:[ \t]+-\S+)*)[ \t]+([^\s;&|]+)")
+NPM_SAFE = frozenset(("ci", "clean-install", "test", "t", "run", "run-script", "start", "stop", "ls", "version", "pack"))
+NPX_SAFE = frozenset(("--no-install", "--no", "--yes", "-y"))
+CACHE_TRIGGERS = frozenset(("push", "pull_request", "merge_group", "schedule", "workflow_dispatch"))
+TEST_CONFIG = re.compile(r"(?:jest|vitest|vite)\.[A-Za-z0-9_.-]+")
+PLAYWRIGHT = re.compile(r"(?:.*/)?node_modules/(?:@playwright/test|playwright|playwright-core)")
+PLAYWRIGHT_MIN = (1, 65, 0)
+OLD_PLAYWRIGHT = ("shards of older Playwright pass when no test matches; it must be 1.65.0 or newer in package-lock.json, "
+                  "with no other kind of lockfile, and run through npx")
 CHECKOUT = re.compile(r"actions/checkout@[A-Za-z0-9_.-]+")
 CHECKOUT_KEYS = frozenset(("clean", "fetch-depth", "fetch-tags", "lfs", "persist-credentials", "show-progress", "submodules"))
 STEP_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .,:&+()/-]*")
 KEY_TEXT = re.compile(r"[A-Za-z0-9_.-]+")
 KEY_VALUE = re.compile(r"\$\{\{ *(?:runner\.os|runner\.arch|matrix\.[A-Za-z_][A-Za-z0-9_-]*|(hashFiles\('[A-Za-z0-9_./*-]+'(?:, *'[A-Za-z0-9_./*-]+')*\))) *\}\}")
-SETUP_NODE = re.compile(r"actions/setup-node@[A-Za-z0-9_.-]+")
-SETUP_CACHES = {"pnpm": "pnpm-lock.yaml"}
 SHARD_COMMAND = re.compile(r"(?:npx (?:--no-install |--no )?|pnpm exec )(?:jest|vitest run|playwright test)(?: [A-Za-z0-9_@%+=:,./-]+)*")
 SHARD_JOB_KEYS = frozenset(("name", "runs-on", "steps", "needs", "if", "env", "permissions", "timeout-minutes", "container", "services", "defaults"))
 MAX_SHARDS = 64
@@ -258,11 +265,102 @@ def whole(value):
     return int(value) if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,5}", value) else None
 
 
+def wanted(name):
+    base = name.rpartition("/")[2]
+    return (base in NPM_LOCKFILES or base == "package.json" or TEST_CONFIG.fullmatch(base) is not None
+            or name.startswith(".github/") and name.endswith((".yml", ".yaml")))
+
+
+class Project:
+    def __init__(self, files):
+        self.lockfiles = set()
+        self.programs = None
+        self.playwright = []
+        self.other_lockfile = False
+        self.no_cache = self.no_shards = None
+        for name, text in files:
+            base = name.rpartition("/")[2]
+            self.other_lockfile = self.other_lockfile or base in OTHER_LOCKFILES
+            if base == ".npmrc":
+                self.no_cache = f"{name} may change where npm looks, and the check does not read it"
+            elif wanted(name) and text is None:
+                self.no_cache = self.no_shards = f"{name} cannot be read"
+            elif base in NPM_LOCKFILES:
+                self.lockfile(name, text)
+            elif base == "package.json" and "offline" in text.lower():
+                self.no_cache = f"{name} uses an npm offline mode, which trusts old answers in the cache"
+            elif text and name.startswith(".github/") and "cache-hit" in text and "_cacache" in text:
+                self.no_cache = f"{name} already uses this folder's cache-hit result, which a new cache can change"
+            if text and (base == "package.json" and "coverageThreshold" in text or TEST_CONFIG.fullmatch(base) and "threshold" in text.lower()):
+                self.no_shards = f"{name} sets a coverage threshold, which each shard would check alone"
+
+    def lockfile(self, name, text):
+        self.lockfiles.add(name)
+        try:
+            packages = json.loads(text)["packages"]
+            entries = [(path, entry, entry.get("bin") or {}) for path, entry in packages.items()]
+            programs = {program for path, _, found in entries if path.count("node_modules/") == 1 and path.startswith("node_modules/") for program in found}
+            hashed = all(proven_package(path, entry) for path, entry, _ in entries)
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            packages, programs, hashed = {}, set(), False
+        self.programs = programs if self.programs is None else self.programs & programs
+        self.playwright += [entry.get("version") for path, entry in packages.items() if hashed and PLAYWRIGHT.fullmatch(path)]
+        sources = SOURCE.findall(text)
+        if not hashed or re.search(r"(?<![\w-])file:", text) or not all(":" not in source or PUBLIC_SOURCE.fullmatch(source) for source in sources):
+            self.no_cache = f"{name} has a package with no hash, no address, or an address outside the public npm registry"
+
+    def old_playwright(self):
+        versions = [release(version) for version in self.playwright]
+        return self.other_lockfile or not versions or None in versions or min(versions) < PLAYWRIGHT_MIN
+
+
+def proven_package(path, entry):
+    if "node_modules/" not in path or entry.get("link") is True or entry.get("inBundle") is True:
+        return True
+    return PUBLIC_SOURCE.fullmatch(entry["resolved"]) is not None and INTEGRITY.fullmatch(entry["integrity"]) is not None
+
+
+def release(version):
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", version) if isinstance(version, str) else None
+    return tuple(map(int, match.groups())) if match else None
+
+
+def texts(node):
+    if isinstance(node, dict):
+        return [text for key, value in node.items() for text in (key, *texts(value))]
+    return [text for value in node for text in texts(value)] if isinstance(node, list) else [node]
+
+
+def unsafe_install(old_job, shared, programs):
+    settings = PUBLIC_REGISTRY_URL.sub("", "\n".join([*shared, *texts(old_job)]))
+    found = NPM_SETTING.search(settings)
+    if found:
+        return f"the workflow sets `{found.group()}` for npm, so the lockfile no longer decides what is installed"
+    runs = "\n".join(step["run"] for step in old_job["steps"] if isinstance(step, dict) and isinstance(step.get("run"), str))
+    bad = next((match.group() for match in NPM_COMMAND.finditer(runs) if match.group(1).strip("\"'") not in NPM_SAFE), None)
+    if bad:
+        return f"`{bad}` may use package answers no lockfile hash covers; a cached job may install only with `npm ci`"
+    installed = runs.find("npm ci")
+    for match in NPX_COMMAND.finditer(runs):
+        flags, program = match.groups()
+        if (not NPX_SAFE.issuperset(flags.split()) or program not in programs or not 0 <= installed < match.start()
+                or re.search(r"omit|production", settings, re.I)):
+            return f"`{match.group().strip()}` may download a program; npx may run only what `npm ci` installed first"
+    return None
+
+
+def triggers(node):
+    if isinstance(node, dict):
+        return set(node)
+    return {plain(item) for item in node} if isinstance(node, list) else set(re.findall(r"[A-Za-z_]+", node or ""))
+
+
 class Comparison:
-    def __init__(self, old_uses, lockfiles, public):
-        self.old_uses = old_uses
-        self.lockfiles = lockfiles
-        self.public = public
+    def __init__(self, old, project):
+        self.old_uses = every_uses(old)
+        self.project = project
+        self.triggers = triggers(old.get("on"))
+        self.shared = texts({key: value for key, value in old.items() if key != "jobs"})
         self.origin = {}
         self.problems = []
         self.changes = set()
@@ -306,7 +404,7 @@ class Comparison:
         before, after = old.get("steps"), new.get("steps")
         if before != after or shards:
             if isinstance(before, list) and isinstance(after, list):
-                self.steps(name, before, after, shards, "continue-on-error" in old)
+                self.steps(name, old, new, shards)
             else:
                 self.refuse(name, "step_removed", "its steps were removed or replaced")
 
@@ -337,7 +435,8 @@ class Comparison:
             return None
         return f" --shard=${{{{ matrix.{axis} }}}}/{len(values)}"
 
-    def steps(self, name, old, new, shards, ignored):
+    def steps(self, name, old_job, new_job, shards):
+        old, new, ignored = old_job["steps"], new_job["steps"], "continue-on-error" in old_job
         at = 0
         sharded = None
         origin = self.origin[name] = {}
@@ -349,6 +448,9 @@ class Comparison:
                     at += 1
                     continue
                 if shards and sharded is None and self.sharded_step(old[at], step, shards):
+                    why = self.shard_refusal(old_job, plain(step["run"]))
+                    if why:
+                        self.refuse(f"{where}.run", "matrix_changed", why)
                     sharded = at
                     at += 1
                     continue
@@ -356,7 +458,10 @@ class Comparison:
                     at += 1
                     continue
             origin[index] = None
-            if self.download_cache(step) and any(checks_out(earlier) for earlier in new[:index]):
+            if uses_of(step).startswith("actions/cache"):
+                why = self.cache_refusal(step, old_job, new[:index])
+                if why:
+                    self.refuse(where, "unproven_change", why)
                 self.changes.add("caching")
                 continue
             self.explain_step(where, old[at] if at < len(old) else None, step)
@@ -373,7 +478,10 @@ class Comparison:
         if isinstance(old, dict) and isinstance(new, dict) and (old.keys() & new.keys()):
             changed = [key for key in sorted(old.keys() | new.keys()) if old.get(key) != new.get(key) or (key in old) != (key in new)]
             for key in changed:
-                self.refuse(f"{where}.{key}", LABELS.get(key, "unproven_change"), "changed in a way that is not provably safe")
+                why = "changed in a way that is not provably safe"
+                if key == "with" and uses_of(new).startswith("actions/setup-node@") and isinstance(new[key], dict) and "cache" in new[key]:
+                    why = f"`cache` here also keeps files that no lockfile hash covers; {ONLY_CACHE}"
+                self.refuse(f"{where}.{key}", LABELS.get(key, "unproven_change"), why)
         else:
             self.refuse(where, "unproven_change", "a step added, removed or moved")
 
@@ -386,9 +494,18 @@ class Comparison:
         if command is None or not SHARD_COMMAND.fullmatch(command):
             return False
         words = command.split(" ")
-        if "--" in words or any(word.lower().startswith(("--shard", "--passwithnotests", "--pass-with-no-tests")) for word in words):
+        if "--" in words or any(word.lower().replace("-", "").startswith(("shard", "passwithnotests")) for word in words):
             return False
         return plain(new["run"]) == command + suffix
+
+    def shard_refusal(self, old_job, command):
+        if re.search(r"coverage", "\n".join([*self.shared, *texts(old_job)]), re.I):
+            return "each shard would check coverage alone, so a threshold the whole run fails can pass"
+        if self.project.no_shards:
+            return self.project.no_shards
+        if " playwright " in command:
+            return OLD_PLAYWRIGHT if command.startswith("pnpm") or self.project.old_playwright() else None
+        return None
 
     def same_step_made_safer(self, old, new, ignored):
         if not isinstance(old, dict) or not isinstance(new, dict):
@@ -398,31 +515,17 @@ class Comparison:
         if "timeout-minutes" in changed and not ignored and self.lower_timeout(old, new):
             changed.discard("timeout-minutes")
             found.add("timeout")
-        if changed == {"with"} and self.setup_cache(old, new):
-            changed.clear()
-            found.add("caching")
         if changed:
             return False
         self.changes |= found
         return True
 
-    def setup_cache(self, old, new):
-        before, after = old.get("with", {}), new.get("with")
-        if "id" in old or not SETUP_NODE.fullmatch(plain(old.get("uses")) or "") or not isinstance(before, dict) or not isinstance(after, dict):
-            return False
-        added = after.keys() - before.keys()
-        if any(before[key] != after.get(key) for key in before) or added & {key.lower() for key in before}:
-            return False
-        if "cache" not in added or not added <= {"cache", "cache-dependency-path"}:
-            return False
-        name = SETUP_CACHES.get(plain(after["cache"]))
-        return name is not None and self.locked(plain(after.get("cache-dependency-path", name))) == name
-
     def locked(self, pattern):
         folder, _, name = (pattern or "").rpartition("/")
-        if name not in CACHES or not self.public:
+        if name not in NPM_LOCKFILES:
             return None
-        found = any(path.rpartition("/")[2] == name for path in self.lockfiles) if folder == "**" else pattern in self.lockfiles
+        paths = self.project.lockfiles
+        found = any(path.rpartition("/")[2] == name for path in paths) if folder == "**" else pattern in paths
         return name if found else None
 
     def cache_key(self, text):
@@ -451,8 +554,18 @@ class Comparison:
         if moved != old:
             self.refuse("comments", "comment_changed", "a comment was added, removed or moved; only a version comment on a new cache step is allowed")
 
+    def cache_refusal(self, step, old_job, earlier):
+        if not self.download_cache(step):
+            return ONLY_CACHE
+        checkouts = [other for other in earlier if uses_of(other).startswith("actions/checkout@")]
+        if not checkouts or not all(checks_out(other) for other in (*checkouts, *old_job["steps"]) if uses_of(other).startswith("actions/checkout@")):
+            return "the job must check out this repository, and only this one, before the cache"
+        if not self.triggers <= CACHE_TRIGGERS:
+            return f"a workflow started by {', '.join(sorted(self.triggers - CACHE_TRIGGERS))} gets no new cache"
+        return self.project.no_cache or unsafe_install(old_job, self.shared, self.project.programs or ())
+
     def download_cache(self, step):
-        if not isinstance(step, dict) or not {"uses", "with"} <= step.keys() <= {"name", "uses", "with"}:
+        if not {"uses", "with"} <= step.keys() <= {"name", "uses", "with"}:
             return False
         uses, given = plain(step["uses"]) or "", step["with"]
         if not STEP_NAME.fullmatch(plain(step.get("name", "x")) or ""):
@@ -462,9 +575,12 @@ class Comparison:
         if not (CACHE_TAG.fullmatch(uses) or (CACHE_COMMIT.fullmatch(uses) and uses in self.old_uses)):
             return False
         paths, restore = lines_of(given["path"]), lines_of(given.get("restore-keys", "x"))
-        locks = self.cache_key(plain(given["key"]))
-        return (bool(paths) and bool(locks) and all(any(path.rstrip("/") in CACHES[name] for name in locks) for path in paths)
+        return (bool(paths) and all(path.rstrip("/") == NPM_CACHE for path in paths) and bool(self.cache_key(plain(given["key"])))
                 and bool(restore) and all(self.cache_key(key) is not None for key in restore))
+
+
+def uses_of(step):
+    return (plain(step.get("uses")) or "").lower() if isinstance(step, dict) else ""
 
 
 def lines_of(value):
@@ -491,15 +607,10 @@ def every_uses(node):
     return set().union(*(every_uses(child) for child in node)) if isinstance(node, list) else set()
 
 
-def public_sources(text):
-    found = [next(filter(None, match.groups()), "") for match in SOURCE.finditer(text)]
-    return re.search(r"(?<![\w-])file:", text) is None and all(":" not in source or PUBLIC_SOURCE.fullmatch(source) for source in found)
-
-
-def compare(old_text, new_text, lockfiles, public):
+def compare(old_text, new_text, project):
     old, old_comments = read(old_text)
     new, new_comments = read(new_text)
-    result = Comparison(every_uses(old), lockfiles, public)
+    result = Comparison(old, project)
     result.workflow(old, new)
     result.comments(old_comments, new_comments)
     return result.problems, sorted(result.changes)

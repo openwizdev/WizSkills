@@ -43,6 +43,7 @@ PLAIN_NUM_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_[^/]+$|_test\.[^/]+$|\.(?:test|spec)\.[^/]+$")
 SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+BULLET_RE = re.compile(r"\s*(?:[-*+]|[0-9]+\.)\s+")
 SKIP_CI_RE = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]|^\s*skip-checks\s*:", re.I | re.M)
 REMOTE_URL_RE = re.compile(r"(?:https://(?:[^@/]+@)?|ssh://git@|git@)github\.com[:/](.+?)(?:\.git)?/?", re.I)
 SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -136,14 +137,33 @@ def is_secret_path(rel_path):
     )
 
 
+def is_path(token):
+    return (bool(token) and token.strip() == token and " " not in token and not token.startswith("/")
+            and ".." not in token.split("/") and "<" not in token)
+
+
 def protected_in(text):
-    found, in_section = [], False
-    for line in map(str.strip, text.splitlines()):
+    sections, inside = [], None
+    for line in text.splitlines():
         if line.startswith("## "):
-            in_section = line.lower() == "## protected paths"
-        elif in_section:
-            found += [name.strip() for name in re.findall(r"`([^`]+)`", line)]
-    return found
+            inside = [] if line[3:].strip().lower() == "protected paths" else None
+            sections += [inside] if inside is not None else []
+        elif inside is not None and line.strip():
+            inside.append(line)
+    if len(sections) != 1:
+        raise Refusal("docs/agents/fleet.md needs exactly one `## Protected paths` section")
+    lines, = sections
+    if len(lines) == 1 and re.fullmatch(r"(?:- +)?`?none`?\.?", lines[0], re.I):
+        return []
+    found = []
+    for line in lines:
+        names = re.findall(r"`([^`]*)`", line)
+        if BULLET_RE.match(line) and not (line.startswith("- ") and names and all(map(is_path, names))):
+            raise Refusal(f"malformed protected path entry in docs/agents/fleet.md: {line.strip()}")
+        found += names
+    if not any(line.startswith("- ") for line in lines):
+        raise Refusal("docs/agents/fleet.md lists no protected path")
+    return list(filter(is_path, found))
 
 
 def scan_protected_paths(root):
@@ -153,10 +173,15 @@ def scan_protected_paths(root):
     return protected_in(fleet.read_text(encoding="utf-8", errors="replace")) if fleet.is_file() else []
 
 
+def covers(rule, path):
+    pattern = "".join({"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}.get(part, re.escape(part)) for part in re.split(r"(\*\*/?|\*|\?)", rule))
+    return re.fullmatch(pattern + "(?:/.*)?", path) is not None
+
+
 def matches_protected(rel_path, patterns):
     norm = norm_rel(rel_path)
     return any(
-        norm == clean or norm.startswith(clean + "/") or fnmatch.fnmatchcase(norm, clean)
+        covers(clean, norm) or fnmatch.fnmatchcase(norm, clean)
         for clean in map(norm_rel, patterns)
     )
 
@@ -297,6 +322,8 @@ def load_ledger(path):
     checks = ledger.get("diff_checks", {})
     if not isinstance(checks, dict) or not all(is_check(check) for check in checks.values()):
         raise Refusal("invalid diff_checks in ledger")
+    if not is_texts(ledger.get("protected_paths", [])):
+        raise Refusal("invalid protected_paths in ledger")
     return ledger
 
 
@@ -558,11 +585,11 @@ def parse_diff_git_header(line):
     return None
 
 
-def git(repo, *args):
+def git(repo, *args, stdin=b""):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update({"GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, "GIT_OPTIONAL_LOCKS": "0"})
     try:
-        proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env, timeout=60)
+        proc = subprocess.run(["git", "-C", str(repo), *args], input=stdin, capture_output=True, env=env, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as err:
         raise Refusal("git could not read the repository") from err
     if proc.returncode:
@@ -600,6 +627,27 @@ def committed_protected_paths(repo, sha):
     return found
 
 
+def blobs_of(repo, blobs):
+    out, found, at = git(repo, "cat-file", "--batch", stdin="".join(blob + "\n" for blob in blobs).encode("ascii")), {}, 0
+    for blob in blobs:
+        end = out.index(b"\n", at)
+        header = out[at:end].split(b" ")
+        if len(header) != 3:
+            raise Refusal("a file is missing from this clone; the check needs a full clone")
+        size = int(header[2])
+        found[blob] = out[end + 1:end + 1 + size].decode("utf-8", errors="replace")
+        at = end + size + 2
+    return found
+
+
+def project_at(repo, base_sha, head_sha):
+    entries = {entry for entry in tree(repo, head_sha) if not entry[0].startswith(".github/")} | set(tree(repo, base_sha))
+    entries = sorted(entry for entry in entries if entry[1] != "040000")
+    read = {blob for name, mode, blob in entries if workflow_proof.wanted(name) and mode in ("100644", "100755") and not is_secret_path(name)}
+    found = blobs_of(repo, sorted(read))
+    return workflow_proof.Project((name, found.get(blob) if workflow_proof.wanted(name) and mode != "120000" else None) for name, mode, blob in entries)
+
+
 def changed_files(repo, base_sha, head_sha):
     fields = git(repo, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", "--ignore-submodules=none", "--no-relative", base_sha, head_sha).split(b"\0")[:-1]
     for meta, name in zip(fields[::2], fields[1::2], strict=True):
@@ -614,12 +662,7 @@ def prove_change(repo, base_sha, head_ref, extra_protected):
     if len(bases) != 1:
         raise Refusal("--base and --head need exactly one common starting commit")
     problems, changes, count = [], set(), 0
-    lockfiles, public = set(), True
-    for name, mode, blob in {*tree(repo, head_sha), *tree(repo, base_sha)}:
-        if name.rpartition("/")[2] in workflow_proof.CACHES:
-            lockfiles.add(name)
-            readable = mode in ("100644", "100755") and not is_secret_path(name)
-            public = public and readable and workflow_proof.public_sources(git(repo, "cat-file", "blob", blob).decode("utf-8", errors="replace"))
+    project = project_at(repo, base_sha, head_sha)
     moved = {name for name, _, _ in changed_files(repo, bases[0], base_sha)}
     if SKIP_CI_RE.search(git(repo, "log", "--no-show-signature", "--encoding=UTF-8", "--format=%B", f"{bases[0]}..{head_sha}").decode("utf-8", errors="replace")):
         problems.append(("checks_skipped", "a commit message asks GitHub to skip the checks"))
@@ -638,7 +681,7 @@ def prove_change(repo, base_sha, head_ref, extra_protected):
         else:
             try:
                 old_text, new_text = (git(repo, "cat-file", "blob", blob).decode("utf-8") for blob in blobs)
-                found, made = workflow_proof.compare(old_text, new_text, lockfiles, public)
+                found, made = workflow_proof.compare(old_text, new_text, project)
             except (UnicodeDecodeError, workflow_proof.Unproven) as err:
                 found, made = [("unproven_change", f"the gate cannot read this workflow: {err}")], []
             problems += [(label, f"{name}: {why}") for label, why in found]
@@ -677,8 +720,10 @@ def cmd_check_diff(args):
     base_sha, base_branch = published(args.repo, args.base)
     if ledger is not None and base_branch != ledger["base_branch"]:
         raise Refusal(f"--base must be the ledger's base branch: {ledger['base_branch']}")
-    verdict = prove_change(args.repo, base_sha, args.head, args.protected_path)
+    protected = {*args.protected_path, *(ledger or {}).get("protected_paths", ())}
+    verdict = prove_change(args.repo, base_sha, args.head, sorted(protected))
     if ledger is not None:
+        ledger["protected_paths"] = sorted(protected)
         checks = ledger.setdefault("diff_checks", {})
         checks[verdict["head_sha"]] = {key: verdict[key] for key in ("ok", "violations", "changes", "base_sha")}
         atomic_write_text(args.ledger, json.dumps(ledger, indent=2, sort_keys=True) + "\n")
@@ -839,7 +884,7 @@ def cmd_draft_pr(args):
         raise Refusal(f"remote {args.remote} is not github.com/{args.repo}", code=2)
     if pushed != best["head_sha"]:
         raise Refusal("the pushed branch is not at the measured commit; fetch, then check and measure it again", code=2)
-    again = prove_change(args.checkout, published(args.checkout, f"{args.remote}/{base_branch}")[0], pushed, [])
+    again = prove_change(args.checkout, published(args.checkout, f"{args.remote}/{base_branch}")[0], pushed, ledger.get("protected_paths", []))
     if not again["ok"] or again["changes"] != best["proven_changes"]:
         raise Refusal("the change no longer passes against the base branch it opens on: " + "; ".join(again["details"]), code=2)
     if args.body_out and Path(args.body_out).resolve() == Path(args.ledger).resolve():
@@ -850,7 +895,7 @@ def cmd_draft_pr(args):
         gh_argv.extend(["--body-file", str(args.body_out)])
     else:
         gh_argv.extend(["--body", body])
-    print(json.dumps({"mode": "approved", "approved": True, "preview_id": pid, "gh_argv": gh_argv, "selected": best, "receipt": receipt}, sort_keys=True))
+    print(json.dumps({"mode": "approved", "approved": True, "preview_id": pid, "gh_argv": gh_argv, "expected_head": best["head_sha"], "selected": best, "receipt": receipt}, sort_keys=True))
     return 0
 
 

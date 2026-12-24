@@ -472,6 +472,7 @@ class WorkflowGateTest(unittest.TestCase):
             "offline in a package script": ({}, {"package.json": '{"scripts": {"test": "npm i --prefer-offline lib"}}'}, 2),
             "install by name": ({steps: steps + "      - run: npm i lib\n"}, {}, 2),
             "install on a second script line": ({steps: "      - run: |\n          npm ci\n          npm --silent add lib\n"}, {}, 2),
+            "npm audit reads cached answers": ({steps: steps + "      - run: npm audit signatures\n"}, {}, 2),
             "npm exec": ({steps: steps + "      - run: npm exec lib@latest\n"}, {}, 2),
             "npx downloads a program": ({steps: steps + "      - run: npx lib@latest\n"}, {}, 2),
             "npx names a package": ({steps: steps + "      - run: npx -p lib jest\n"}, {}, 2),

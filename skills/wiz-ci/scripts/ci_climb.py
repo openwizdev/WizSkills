@@ -9,13 +9,17 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import subprocess
 import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import workflow_proof
 
 MIN_RUNS = 3
 MIN_GAIN_RATIO = Decimal("0.90")
+DEFAULT_EXPERIMENTS = 3
 STRATEGIES = frozenset({"caching", "sharding", "path-filters", "test-splitting"})
 DEFAULT_BRANCHES = frozenset({"main", "master"})
 SECRET_PATTERNS = (
@@ -38,6 +42,7 @@ TIMEOUT_KEY_RE = re.compile(r"\b(?:timeout-minutes|timeout_minutes|timeout|TIMEO
 PLAIN_NUM_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_[^/]+$|_test\.[^/]+$|\.(?:test|spec)\.[^/]+$")
 SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
 SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 GIT_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
 
@@ -70,8 +75,6 @@ def to_decimal(value, label):
 def run_duration(run):
     if not isinstance(run, dict):
         raise Refusal("run record must be an object")
-    if run.get("duration_seconds") is not None:
-        return to_decimal(run["duration_seconds"], "duration_seconds")
     raw_start, raw_end = run.get("startedAt"), run.get("updatedAt")
     if not isinstance(raw_start, str) or not isinstance(raw_end, str) or not raw_start or not raw_end:
         raise Refusal("missing ISO timestamp")
@@ -80,9 +83,13 @@ def run_duration(run):
         end = datetime.fromisoformat(raw_end.replace("Z", "+00:00"))
     except ValueError as err:
         raise Refusal("invalid ISO timestamp") from err
+    if (start.tzinfo is None) != (end.tzinfo is None):
+        raise Refusal("run timestamps mix time zones")
     delta = Decimal(str((end - start).total_seconds()))
     if delta <= 0:
         raise Refusal("run duration must be positive")
+    if run.get("duration_seconds") is not None and to_decimal(run["duration_seconds"], "duration_seconds") != delta:
+        raise Refusal("duration_seconds disagrees with the run's own timestamps")
     return delta
 
 
@@ -110,6 +117,13 @@ def validate_run_id(rid):
     return rid
 
 
+def run_label(run):
+    rid, attempt = validate_run_id(run.get("databaseId")), run.get("attempt", 1)
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        raise Refusal("run attempt must be a positive integer")
+    return str(rid) if attempt == 1 else f"{rid}/{attempt}"
+
+
 def is_secret_path(rel_path):
     return any(
         fnmatch.fnmatchcase(part.lower(), pat)
@@ -122,26 +136,25 @@ def load_protected_paths(repo_root, extra):
     patterns = list(extra or ())
     if repo_root:
         fleet = Path(repo_root) / "docs" / "agents" / "fleet.md"
-        if fleet.is_file() and not fleet.is_symlink():
+        if fleet.is_symlink():
+            raise Refusal("docs/agents/fleet.md is a link; its protected paths cannot be trusted")
+        if fleet.is_file():
             in_section = False
             for line in fleet.read_text(encoding="utf-8", errors="replace").splitlines():
                 stripped = line.strip()
                 if stripped.startswith("## "):
                     in_section = stripped.lower() == "## protected paths"
-                elif in_section and stripped.startswith("- "):
-                    m = re.search(r"`([^`]+)`", stripped)
-                    if m:
-                        patterns.append(m.group(1).strip())
+                elif in_section:
+                    patterns.extend(found.strip() for found in re.findall(r"`([^`]+)`", stripped))
     return patterns
 
 
 def matches_protected(rel_path, patterns):
     norm = norm_rel(rel_path)
-    for pat in patterns:
-        clean = norm_rel(pat)
-        if (pat.rstrip().endswith("/") and (norm == clean or norm.startswith(clean + "/"))) or fnmatch.fnmatchcase(norm, clean) or norm == clean:
-            return True
-    return False
+    return any(
+        norm == clean or norm.startswith(clean + "/") or fnmatch.fnmatchcase(norm, clean)
+        for clean in map(norm_rel, patterns)
+    )
 
 
 def unique_object(pairs):
@@ -199,37 +212,58 @@ def exclusive_write_text(path, content):
 
 def load_test_results_map(path):
     raw = load_json_source(path)
-    out = {}
     if isinstance(raw, dict):
-        for k, v in raw.items():
-            if not re.fullmatch(r"[1-9][0-9]*", str(k)) or not isinstance(v, dict):
-                raise Refusal("invalid test-results entry")
-            out[int(k)] = v
-    elif isinstance(raw, list):
-        for item in raw:
-            if not isinstance(item, dict):
-                raise Refusal("invalid test-results entry")
-            rid = validate_run_id(item.get("databaseId"))
-            if rid in out:
-                raise Refusal(f"duplicate databaseId {rid} in test-results")
-            out[rid] = item
+        entries = [(re.sub(r"/1$", "", key), value) for key, value in raw.items()]
+    elif isinstance(raw, list) and all(isinstance(item, dict) for item in raw):
+        entries = [(run_label(item), item) for item in raw]
     else:
-        raise Refusal("test-results must be a JSON object or array")
+        raise Refusal("test-results must be a JSON object or an array of objects")
+    out = {}
+    for label, value in entries:
+        if not re.fullmatch(r"[1-9][0-9]*(?:/[1-9][0-9]*)?", label) or not isinstance(value, dict):
+            raise Refusal("invalid test-results entry")
+        if label in out:
+            raise Refusal(f"duplicate run {label} in test-results")
+        out[label] = value
     return out
 
 
-def extract_tests(run, joined=None):
-    src = joined if joined is not None else run
+def unique_names(value):
+    return isinstance(value, list) and all(isinstance(x, str) and x for x in value) and len(set(value)) == len(value)
+
+
+def is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def extract_tests(src):
     passed = src.get("passed_tests")
     if passed is None:
         return None
-    if not isinstance(passed, list) or not passed or not all(isinstance(x, str) and x for x in passed) or len(set(passed)) != len(passed):
+    if not unique_names(passed) or not passed:
         raise Refusal("passed_tests must be a non-empty list of unique non-empty strings")
-    count = src.get("test_count", len(passed))
-    skipped, failed = src.get("skipped_tests", 0), src.get("failed_tests", 0)
-    if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in (count, skipped, failed)) or count != len(passed):
+    if "skipped_tests" not in src or "failed_tests" not in src:
+        raise Refusal("test results must state skipped_tests and failed_tests; never assume zero")
+    count, skipped, failed = src.get("test_count", len(passed)), src["skipped_tests"], src["failed_tests"]
+    if not is_count(count) or count != len(passed) or not is_count(failed) or not (is_count(skipped) or unique_names(skipped)):
         raise Refusal("invalid test counts in run record")
-    return sorted(passed), count, skipped, failed
+    return {
+        "passed_tests": sorted(passed), "test_count": count, "failed_tests": failed,
+        "skipped_tests": sorted(skipped) if isinstance(skipped, list) else skipped,
+    }
+
+
+def load_ledger(path):
+    ledger = load_json_source(path)
+    if not isinstance(ledger, dict) or not isinstance(ledger.get("baseline"), dict) or not isinstance(ledger.get("experiments"), list):
+        raise Refusal("ledger requires baseline and experiments; run baseline --ledger first")
+    if not is_count(ledger.get("max_experiments")) or ledger["max_experiments"] < 1:
+        raise Refusal("ledger has no max_experiments; run baseline --ledger --max-experiments <K> first")
+    if not isinstance(ledger.get("base_branch"), str) or not SAFE_BRANCH_RE.fullmatch(ledger["base_branch"]):
+        raise Refusal("invalid base_branch in ledger")
+    if not isinstance(ledger.get("diff_checks", {}), dict):
+        raise Refusal("invalid diff_checks in ledger")
+    return ledger
 
 
 def format_receipt(workflow, what, counts, models):
@@ -239,9 +273,13 @@ def format_receipt(workflow, what, counts, models):
 
 def cmd_baseline(args):
     wf = validate_workflow(args.workflow)
-    if args.limit < 1:
-        raise Refusal("--limit must be at least 1")
+    if not SAFE_BRANCH_RE.fullmatch(args.base_branch):
+        raise Refusal("invalid --base-branch")
+    if args.max_experiments < 1:
+        raise Refusal("--max-experiments must be at least 1")
     raw_runs = load_json_source(args.input)
+    if args.limit < MIN_RUNS:
+        raise Refusal(f"--limit must be at least {MIN_RUNS}")
     if not isinstance(raw_runs, list):
         raise Refusal("runs input must be a JSON array")
     tr_map = load_test_results_map(args.test_results) if args.test_results else {}
@@ -249,118 +287,111 @@ def cmd_baseline(args):
     for run in raw_runs:
         if not isinstance(run, dict):
             raise Refusal("run entry must be an object")
-        if (run.get("workflowName") not in (None, wf)
+        if (run.get("workflowName") not in (None, wf) or run.get("headBranch") != args.base_branch
                 or run.get("status") != "completed" or run.get("conclusion") != "success"):
             continue
-        dur = run_duration(run)
-        rid = validate_run_id(run.get("databaseId"))
-        if rid in seen:
-            if seen[rid] != dur:
-                raise Refusal(f"ambiguous duplicate databaseId {rid}")
+        dur, label = run_duration(run), run_label(run)
+        if label in seen:
+            if seen[label] != dur:
+                raise Refusal(f"ambiguous duplicate run {label}")
             continue
-        seen[rid] = dur
-        matched.append((run, dur, rid))
+        seen[label] = dur
+        matched.append((run, dur, label))
     matched.sort(key=lambda item: (str(item[0].get("startedAt", "")), item[2]), reverse=True)
     if len(matched) < args.limit:
-        raise Refusal(f"need {args.limit} successful runs for {wf}, found {len(matched)}")
+        raise Refusal(f"need {args.limit} successful runs for {wf} on {args.base_branch}, found {len(matched)}")
     selected = matched[:args.limit]
-    med = decimal_median([dur for _, dur, _ in selected])
+    durations = [dur for _, dur, _ in selected]
     test_sets = []
-    for run, _, rid in selected:
-        joined = tr_map.get(rid)
-        tests = extract_tests(run, joined=joined)
+    for run, _, label in selected:
+        tests = extract_tests(tr_map.get(label, run))
         if tests is None:
-            raise Refusal(f"missing test identities for baseline run {rid}; pass --test-results")
+            raise Refusal(f"missing test identities for baseline run {label}; pass --test-results")
         test_sets.append(tests)
-    first_tests, first_count, _, _ = test_sets[0]
-    if any(sk != 0 or fl != 0 or ts != first_tests or tc != first_count for ts, tc, sk, fl in test_sets):
+    if any(tests != test_sets[0] or tests["failed_tests"] for tests in test_sets):
         raise Refusal("inconsistent or failing baseline test sets across runs")
     result = {
-        "workflow": wf, "run_count": len(selected), "run_ids": sorted(rid for _, _, rid in selected),
-        "median_seconds": float(med), "durations_seconds": [float(d) for _, d, _ in selected],
-        "passed_tests": first_tests, "test_count": first_count,
+        "workflow": wf, "run_count": len(selected), "run_ids": sorted(label for _, _, label in selected),
+        "median_seconds": float(decimal_median(durations)), "durations_seconds": [float(d) for d in durations],
+        **{key: test_sets[0][key] for key in ("passed_tests", "test_count", "skipped_tests")},
     }
     if args.ledger:
         ledger_path = Path(args.ledger)
         existing = load_json_source(ledger_path) if ledger_path.exists() else {}
         if not isinstance(existing, dict):
             raise Refusal("existing ledger must be a JSON object", code=1)
-        existing.update({"workflow": wf, "baseline": result})
-        existing.setdefault("experiments", [])
+        if existing.get("experiments"):
+            raise Refusal("this ledger already has experiments; start a new ledger for a new baseline")
+        existing.update({
+            "workflow": wf, "baseline": result, "experiments": [], "base_branch": args.base_branch,
+            "max_experiments": args.max_experiments, "models": args.models,
+        })
         atomic_write_text(ledger_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
     print(json.dumps(result, sort_keys=True))
     return 0
 
 
-def evaluate_candidate(baseline, candidate, *, ordinal=None, ledger_max=None, tr_map=None, used_run_ids=None):
+def evaluate_candidate(baseline, candidate, *, ledger=None, ordinal=None, tr_map=None, used_run_ids=()):
     if not isinstance(baseline, dict) or not isinstance(candidate, dict):
         raise Refusal("baseline and candidate must be JSON objects")
     base_med = to_decimal(baseline.get("median_seconds"), "baseline median_seconds")
     base_passed = baseline.get("passed_tests")
-    if not isinstance(base_passed, list) or not base_passed or not all(isinstance(x, str) and x for x in base_passed) or len(set(base_passed)) != len(base_passed):
+    if not unique_names(base_passed) or not base_passed:
         raise Refusal("baseline passed_tests must be a non-empty list of unique names")
     base_count = baseline.get("test_count", len(base_passed))
-    if isinstance(base_count, bool) or not isinstance(base_count, int) or base_count != len(base_passed):
+    if not is_count(base_count) or base_count != len(base_passed):
         raise Refusal("baseline test_count mismatch")
     base_wf = baseline.get("workflow")
-    base_run_ids = set(baseline.get("run_ids") or ()) | set(used_run_ids or ())
+    base_tests = {
+        "passed_tests": sorted(base_passed), "test_count": base_count, "failed_tests": 0,
+        "skipped_tests": baseline.get("skipped_tests", 0),
+    }
+    used = {str(label).split("/")[0] for label in (*(baseline.get("run_ids") or ()), *used_run_ids)}
     exp_id = candidate.get("id")
     if not isinstance(exp_id, str) or not exp_id.strip():
         raise Refusal("candidate id is required")
     branch = validate_branch(candidate.get("branch", ""))
+    if ledger is not None and branch == ledger["base_branch"]:
+        raise Refusal("an experiment never runs on the base branch")
     strategy = candidate.get("strategy")
     if strategy not in STRATEGIES:
         raise Refusal(f"unsupported strategy: {strategy!r}")
     reasons = []
-    if ledger_max is not None:
-        if isinstance(ledger_max, bool) or not isinstance(ledger_max, int) or ledger_max < 1:
-            raise Refusal("invalid ledger max_experiments")
-        if ordinal is not None and ordinal > ledger_max:
-            reasons.append("exceeds_max_experiments")
-    else:
-        exp_idx, max_exp = candidate.get("experiment_index"), candidate.get("max_experiments")
-        if exp_idx is not None and max_exp is not None:
-            if any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in (exp_idx, max_exp)):
-                raise Refusal("invalid experiment_index or max_experiments")
-            if exp_idx > max_exp:
-                reasons.append("exceeds_max_experiments")
+    if ledger is not None and ordinal > ledger["max_experiments"]:
+        reasons.append("exceeds_max_experiments")
     runs = candidate.get("runs")
     if not isinstance(runs, list):
         raise Refusal("candidate runs must be a list")
-    base_set, valid_durs, parity_ok, prov_ok, seen_ids, shas = set(base_passed), [], True, True, set(), set()
-    expected_sha = candidate.get("head_sha")
+    valid_durs, recorded, parity_ok, prov_ok, seen, shas = [], [], True, True, set(), set()
     for run in runs:
         if not isinstance(run, dict):
             raise Refusal("candidate run must be an object")
-        rid = validate_run_id(run.get("databaseId"))
-        if rid in seen_ids:
-            raise Refusal(f"duplicate candidate run databaseId {rid}")
-        seen_ids.add(rid)
-        if rid in base_run_ids:
-            prov_ok = False
-        if base_wf and run.get("workflowName") != base_wf:
-            prov_ok = False
-        if run.get("headBranch") != branch:
-            prov_ok = False
-        rsha = run.get("headSha")
-        if isinstance(rsha, str) and rsha:
-            shas.add(rsha)
-            if expected_sha and rsha != expected_sha:
-                prov_ok = False
-        elif expected_sha:
+        label = run_label(run)
+        if label in seen:
+            raise Refusal(f"duplicate candidate run {label}")
+        seen.add(label)
+        shas.add(run.get("headSha"))
+        if label.split("/")[0] in used or run.get("headBranch") != branch or (base_wf and run.get("workflowName") != base_wf):
             prov_ok = False
         if run.get("status") != "completed" or run.get("conclusion") != "success":
             parity_ok = False
+            recorded.append(run)
             continue
-        dur = run_duration(run)
-        tests = extract_tests(run, joined=(tr_map or {}).get(rid))
-        if tests is None or tests[2] != 0 or tests[3] != 0 or tests[1] != base_count or set(tests[0]) != base_set:
-            parity_ok = False
-        valid_durs.append(dur)
-    if len(shas) > 1:
-        prov_ok = False
+        valid_durs.append(run_duration(run))
+        tests = extract_tests((tr_map or {}).get(label, run))
+        parity_ok = parity_ok and tests == base_tests
+        recorded.append({**run, **(tests or {})})
+    head_sha = next(iter(shas)) if len(shas) == 1 else None
+    if not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha) or candidate.get("head_sha") not in (None, head_sha):
+        head_sha, prov_ok = None, False
     if not prov_ok:
         reasons.append("provenance")
+    check = {}
+    if ledger is not None:
+        check = ledger.get("diff_checks", {}).get(head_sha)
+        if not isinstance(check, dict) or check.get("ok") is not True or strategy not in check.get("changes", ()):
+            reasons.append("diff_gate")
+            check = {}
     if not parity_ok:
         reasons.append("test_parity")
     if len(valid_durs) < MIN_RUNS:
@@ -371,47 +402,36 @@ def evaluate_candidate(baseline, candidate, *, ordinal=None, ledger_max=None, tr
         gain_pct = ((base_med - cand_med) / base_med * Decimal(100)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         if cand_med > base_med * MIN_GAIN_RATIO:
             reasons.append("min_gain")
-    return {
+    result = {
         "id": exp_id, "branch": branch, "strategy": strategy, "run_count": len(valid_durs),
-        "run_ids": sorted(seen_ids), "head_sha": next(iter(shas)) if len(shas) == 1 else None,
-        "baseline_median_seconds": float(base_med),
+        "run_ids": sorted(seen), "head_sha": head_sha, "base_sha": check.get("base_sha"),
+        "proven_changes": check.get("changes"), "baseline_median_seconds": float(base_med),
         "candidate_median_seconds": float(cand_med) if cand_med is not None else None,
+        "durations_seconds": [float(d) for d in valid_durs],
         "gain_percent": float(gain_pct), "test_count": base_count, "kept": not reasons, "reasons": reasons,
     }
+    return result, {**candidate, "runs": recorded}
 
 
 def cmd_evaluate(args):
-    ledger_path = Path(args.ledger) if args.ledger else None
-    existing = None
-    if ledger_path is not None and ledger_path.exists():
-        existing = load_json_source(ledger_path)
-        if not isinstance(existing, dict) or not isinstance(existing.get("experiments", []), list):
-            raise Refusal("existing ledger is invalid", code=1)
-    if args.baseline:
-        baseline = load_json_source(args.baseline)
-    elif existing is not None and isinstance(existing.get("baseline"), dict):
-        baseline = existing["baseline"]
-    else:
-        raise Refusal("provide --baseline or an existing --ledger containing baseline")
+    if bool(args.ledger) == bool(args.baseline):
+        raise Refusal("pass --ledger, or --baseline for a one-off comparison")
     candidate = load_json_source(args.candidate)
     tr_map = load_test_results_map(args.test_results) if args.test_results else None
-    exps = list(existing.get("experiments", [])) if existing is not None else []
-    used_ids = {r.get("databaseId") for e in exps if isinstance(e, dict) for r in (e.get("runs") or ()) if isinstance(r, dict) and isinstance(r.get("databaseId"), int)}
-    ledger_max = existing.get("max_experiments") if existing is not None else None
-    result = evaluate_candidate(
-        baseline, candidate,
-        ordinal=(len(exps) + 1) if ledger_path is not None else None,
-        ledger_max=ledger_max, tr_map=tr_map, used_run_ids=used_ids,
+    if args.baseline:
+        result, _ = evaluate_candidate(load_json_source(args.baseline), candidate, tr_map=tr_map)
+        print(json.dumps({**result, "diff_gate": "not checked"}, sort_keys=True))
+        return 0
+    ledger = load_ledger(args.ledger)
+    exps = ledger["experiments"]
+    used = [run_label(run) for exp in exps for run in exp["runs"]]
+    result, record = evaluate_candidate(
+        ledger["baseline"], candidate, ledger=ledger, ordinal=len(exps) + 1, tr_map=tr_map, used_run_ids=used,
     )
-    if ledger_path is not None:
-        if existing is None:
-            existing = {"workflow": baseline.get("workflow"), "baseline": baseline, "experiments": []}
-        if any(isinstance(e, dict) and (e.get("id") == candidate["id"] or e.get("branch") == candidate["branch"]) for e in exps):
-            raise Refusal(f"experiment id or branch already recorded: {candidate['id']}")
-        exps.append(candidate)
-        existing["experiments"] = exps
-        existing.setdefault("baseline", baseline)
-        atomic_write_text(ledger_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
+    if any(exp["id"] == result["id"] or exp["branch"] == result["branch"] for exp in exps):
+        raise Refusal(f"experiment id or branch already recorded: {result['id']}")
+    exps.append(record)
+    atomic_write_text(args.ledger, json.dumps(ledger, indent=2, sort_keys=True) + "\n")
     print(json.dumps(result, sort_keys=True))
     return 0
 
@@ -495,6 +515,63 @@ def parse_diff_git_header(line):
     return None
 
 
+def git(repo, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({"GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, "GIT_OPTIONAL_LOCKS": "0"})
+    try:
+        proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise Refusal("git could not read the repository") from err
+    if proc.returncode:
+        raise Refusal(f"git {args[0]} failed: check --repo, --base and --head")
+    return proc.stdout
+
+
+def commit_of(repo, ref):
+    if ref.startswith("-"):
+        raise Refusal("invalid --base or --head")
+    return git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}").decode().strip()
+
+
+def changed_files(repo, base_sha, head_sha):
+    fields = git(repo, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", base_sha, head_sha).split(b"\0")[:-1]
+    for meta, name in zip(fields[::2], fields[1::2], strict=True):
+        old_mode, new_mode, old_blob, new_blob, _ = meta.decode("ascii").lstrip(":").split(" ")
+        yield name.decode("utf-8", errors="replace"), (old_mode, new_mode), (old_blob, new_blob)
+
+
+def prove_change(repo, base_ref, head_ref, protected):
+    head_sha = commit_of(repo, head_ref)
+    bases = git(repo, "merge-base", "--all", commit_of(repo, base_ref), head_sha).decode().split()
+    if len(bases) != 1:
+        raise Refusal("--base and --head need exactly one common starting commit")
+    problems, changes, count = [], set(), 0
+    for name, modes, blobs in changed_files(repo, bases[0], head_sha):
+        count += 1
+        if is_secret_path(name):
+            problems.append(("secret_file", f"secret file touched: {name}"))
+        elif matches_protected(name, protected):
+            problems.append(("protected_path", f"protected path touched: {name}"))
+        elif not workflow_proof.WORKFLOW_PATH.fullmatch(name):
+            problems.append(("unproven_path", f"{name}: only edits to an existing workflow file can be proven safe"))
+        elif modes != ("100644", "100644"):
+            problems.append(("workflow_removed", f"{name}: a workflow was added, removed, moved or changed type"))
+        else:
+            try:
+                old_text, new_text = (git(repo, "cat-file", "blob", blob).decode("utf-8") for blob in blobs)
+                found, made = workflow_proof.compare(old_text, new_text)
+            except (UnicodeDecodeError, workflow_proof.Unproven) as err:
+                found, made = [("unproven_change", f"the gate cannot read this workflow: {err}")], []
+            problems += [(label, f"{name}: {why}") for label, why in found]
+            changes.update(made)
+    if not count:
+        problems.append(("no_change", "the experiment changes nothing"))
+    return {
+        "ok": not problems, "violations": sorted({label for label, _ in problems}), "details": [why for _, why in problems],
+        "changes": sorted(changes), "base_sha": bases[0], "head_sha": head_sha,
+    }
+
+
 def parse_timeout_value(line_body):
     m = TIMEOUT_KEY_RE.search(line_body)
     if not m:
@@ -507,10 +584,32 @@ def parse_timeout_value(line_body):
 
 
 def cmd_check_diff(args):
-    diff_text = sys.stdin.read() if args.diff == "-" else Path(args.diff).read_text(encoding="utf-8")
     protected = load_protected_paths(args.repo, args.protected_path)
+    if args.diff is not None:
+        if args.base or args.head or args.ledger:
+            raise Refusal("pass --diff, or --base and --head")
+        try:
+            diff_text = sys.stdin.read() if args.diff == "-" else Path(args.diff).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as err:
+            raise Refusal("unreadable diff", code=1) from err
+        return screen_diff(diff_text, protected)
+    if not args.base or not args.head:
+        raise Refusal("pass --base <base branch> and --head <experiment branch>")
+    ledger = load_ledger(args.ledger) if args.ledger else None
+    if ledger is not None and args.base != ledger["base_branch"] and not args.base.endswith("/" + ledger["base_branch"]):
+        raise Refusal(f"--base must be the ledger's base branch: {ledger['base_branch']}")
+    verdict = prove_change(args.repo, args.base, args.head, protected)
+    if ledger is not None:
+        checks = ledger.setdefault("diff_checks", {})
+        checks[verdict["head_sha"]] = {key: verdict[key] for key in ("ok", "violations", "changes", "base_sha")}
+        atomic_write_text(args.ledger, json.dumps(ledger, indent=2, sort_keys=True) + "\n")
+    print(json.dumps(verdict, sort_keys=True))
+    return 0 if verdict["ok"] else 2
+
+
+def screen_diff(diff_text, protected):
     violations, details = [], []
-    in_block, block_paths, deleted_file, in_secret, bad_path = False, set(), False, False, False
+    in_block, in_hunk, block_paths, deleted_file, in_secret, bad_path = False, False, set(), False, False, False
     blk_rem, blk_add = [], []
 
     def check_path(p):
@@ -559,7 +658,7 @@ def cmd_check_diff(args):
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
             flush_file()
-            in_block = True
+            in_block, in_hunk = True, False
             parsed = parse_diff_git_header(line)
             if parsed is None:
                 bad_path = True
@@ -568,13 +667,16 @@ def cmd_check_diff(args):
                 check_path(parsed[1])
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
             check_path(decode_git_path(line.split(" ", 2)[2], strip_ab=False))
-        elif line.startswith(("--- ", "+++ ")):
+        elif not in_hunk and line.startswith(("--- ", "+++ ")):
             check_path(decode_git_path(line[4:], strip_ab=True))
         elif line.startswith("deleted file mode "):
             deleted_file = True
         elif in_secret:
             continue
-        elif line.startswith("@@") or line.startswith(" ") or line == "":
+        elif line.startswith("@@"):
+            in_hunk = True
+            flush_timeout_block()
+        elif line.startswith(" ") or line == "":
             flush_timeout_block()
         elif line.startswith("-"):
             if blk_add:
@@ -590,44 +692,29 @@ def cmd_check_diff(args):
                 violations.append("test_disabled")
                 details.append("disabled/skipped test marker")
     flush_file()
-    uniq = sorted(set(violations))
-    print(json.dumps({"ok": not uniq, "violations": uniq, "details": details}, sort_keys=True))
-    return 0 if not uniq else 2
+    violations.append("unproven")
+    details.append("diff text cannot prove a change safe; run check-diff --base <base branch> --head <experiment branch>")
+    print(json.dumps({"ok": False, "violations": sorted(set(violations)), "details": details}, sort_keys=True))
+    return 2
 
 
-def compute_preview_id(workflow, base_branch, repo, best, passed_tests):
-    payload = {
-        "workflow": workflow, "base_branch": base_branch, "repo": repo or "",
-        "id": best["id"], "branch": best["branch"], "head_sha": best["head_sha"],
-        "run_ids": best["run_ids"], "baseline_median_seconds": best["baseline_median_seconds"],
-        "candidate_median_seconds": best["candidate_median_seconds"],
-        "gain_percent": best["gain_percent"], "test_count": best["test_count"],
-        "passed_tests": sorted(passed_tests),
-    }
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+def seconds_range(values):
+    return f"{min(values)}s to {max(values)}s"
 
 
 def cmd_draft_pr(args):
     if args.repo and not SAFE_REPO_RE.fullmatch(args.repo):
         raise Refusal("invalid --repo value")
-    ledger = load_json_source(args.ledger)
-    if not isinstance(ledger, dict) or not isinstance(ledger.get("baseline"), dict) or not isinstance(ledger.get("experiments"), list):
-        raise Refusal("ledger requires baseline and experiments")
-    baseline = ledger["baseline"]
+    ledger = load_ledger(args.ledger)
+    baseline, base_branch = ledger["baseline"], ledger["base_branch"]
     base_passed = baseline.get("passed_tests")
-    if not isinstance(base_passed, list) or not base_passed or not all(isinstance(x, str) and x for x in base_passed):
+    if not unique_names(base_passed) or not base_passed:
         raise Refusal("baseline passed_tests must be a non-empty list of unique names")
     workflow = validate_workflow(ledger.get("workflow") or baseline.get("workflow", ""))
-    base_branch = ledger.get("base_branch", "main")
-    if not isinstance(base_branch, str) or not SAFE_BRANCH_RE.fullmatch(base_branch):
-        raise Refusal("invalid base_branch in ledger")
     models = ledger.get("models", "unrecorded")
-    ledger_max = ledger.get("max_experiments")
-    if ledger_max is not None and (isinstance(ledger_max, bool) or not isinstance(ledger_max, int) or ledger_max < 1):
-        raise Refusal("invalid ledger max_experiments")
     seen_ids, seen_branches, used_run_ids, evaluated = set(), set(), set(), []
     for idx, exp in enumerate(ledger["experiments"], 1):
-        ev = evaluate_candidate(baseline, exp, ordinal=idx, ledger_max=ledger_max, used_run_ids=used_run_ids)
+        ev, _ = evaluate_candidate(baseline, exp, ledger=ledger, ordinal=idx, used_run_ids=used_run_ids)
         if ev["id"] in seen_ids or ev["branch"] in seen_branches:
             raise Refusal(f"duplicate experiment id or branch: {ev['id']} / {ev['branch']}")
         seen_ids.add(ev["id"])
@@ -636,19 +723,30 @@ def cmd_draft_pr(args):
         evaluated.append(ev)
     kept = sorted((e for e in evaluated if e["kept"]), key=lambda e: (Decimal(str(e["candidate_median_seconds"])), -e["run_count"], e["id"]))
     best = kept[0] if kept else None
-    test_count = baseline.get("test_count", len(base_passed))
     if best is None:
-        receipt = format_receipt(workflow, "no speedup kept", f"0/{len(evaluated)} kept, {test_count} tests", models)
+        receipt = format_receipt(workflow, "no speedup kept", f"0/{len(evaluated)} kept, {len(base_passed)} tests", models)
         print(json.dumps({"mode": "none", "approved": False, "preview_id": None, "gh_argv": None, "selected": None, "receipt": receipt}, sort_keys=True))
         return 0
-    pid = compute_preview_id(workflow, base_branch, args.repo, best, base_passed)
     title = f"ci({workflow}): {best['strategy']} (-{best['gain_percent']}%)"
     receipt = format_receipt(
         workflow, f"-{best['gain_percent']}% ({best['baseline_median_seconds']}s -> {best['candidate_median_seconds']}s)",
         f"{len(kept)}/{len(evaluated)} kept, {best['test_count']} tests", models,
     )
+    skipped = baseline.get("skipped_tests", 0)
+    skipped = len(skipped) if isinstance(skipped, list) else skipped
+    base_range = f" ({seconds_range(baseline['durations_seconds'])})" if baseline.get("durations_seconds") else ""
+    body = (
+        f"Workflow: `{workflow}`\nStrategy: `{best['strategy']}` on `{best['branch']}` at {best['head_sha']}\n"
+        f"Baseline median: {best['baseline_median_seconds']}s{base_range} -> "
+        f"Candidate median: {best['candidate_median_seconds']}s ({seconds_range(best['durations_seconds'])}) "
+        f"(-{best['gain_percent']}% over {best['run_count']} runs)\n"
+        f"Test parity: {best['test_count']} identical tests passed, {skipped} skipped as in the baseline, 0 failed.\n"
+        f"Workflow check: the only changes are {', '.join(best['proven_changes'])}; every other job, step, command, trigger and condition is unchanged.\n"
+    )
+    bound = {"title": title, "body": body, "base": base_branch, "repo": args.repo or "", "selected": best, "passed_tests": sorted(base_passed)}
+    pid = hashlib.sha256(json.dumps(bound, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     if args.confirm is None:
-        print(json.dumps({"mode": "preview", "approved": False, "preview_id": pid, "gh_argv": None, "selected": best, "title": title, "base": base_branch, "head": best["branch"], "receipt": receipt}, sort_keys=True))
+        print(json.dumps({"mode": "preview", "approved": False, "preview_id": pid, "gh_argv": None, "selected": best, "title": title, "body": body, "base": base_branch, "head": best["branch"], "receipt": receipt}, sort_keys=True))
         return 0
     if args.confirm != "yes":
         raise Refusal("exact 'yes' confirmation is required to open a draft PR", code=2)
@@ -656,12 +754,6 @@ def cmd_draft_pr(args):
         raise Refusal("preview_id missing or stale; run preview again before confirming", code=2)
     if args.body_out and Path(args.body_out).resolve() == Path(args.ledger).resolve():
         raise Refusal("body_out cannot target the ledger file", code=2)
-    body = (
-        f"Workflow: `{workflow}`\nStrategy: `{best['strategy']}` on `{best['branch']}`\n"
-        f"Baseline median: {best['baseline_median_seconds']}s -> Candidate median: {best['candidate_median_seconds']}s "
-        f"(-{best['gain_percent']}% over {best['run_count']} runs)\n"
-        f"Test parity: {best['test_count']} identical tests passed, 0 skipped, 0 failed.\n"
-    )
     gh_argv = ["gh", "pr", "create", "--draft", "--base", base_branch, "--head", best["branch"], "--title", title]
     if args.body_out:
         exclusive_write_text(args.body_out, body)
@@ -683,6 +775,9 @@ def main(argv=None):
     p.add_argument("--input", default="-")
     p.add_argument("--test-results")
     p.add_argument("--ledger")
+    p.add_argument("--max-experiments", type=int, default=DEFAULT_EXPERIMENTS)
+    p.add_argument("--base-branch", default="main")
+    p.add_argument("--models", default="unrecorded")
     p.set_defaults(func=cmd_baseline)
     p = sub.add_parser("evaluate")
     p.add_argument("--baseline")
@@ -696,7 +791,10 @@ def main(argv=None):
     p.set_defaults(func=cmd_scan)
     p = sub.add_parser("check-diff")
     p.add_argument("--repo", default=".")
-    p.add_argument("--diff", required=True)
+    p.add_argument("--base")
+    p.add_argument("--head")
+    p.add_argument("--ledger")
+    p.add_argument("--diff")
     p.add_argument("--protected-path", action="append", default=[])
     p.set_defaults(func=cmd_check_diff)
     p = sub.add_parser("draft-pr")

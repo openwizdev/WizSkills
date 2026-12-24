@@ -13,26 +13,36 @@ Run a disciplined CI speedup climb on one workflow by composing [`hill-climb`](.
 
 ## Guards
 
-- **Read-only by default.** Measuring the baseline, scanning non-secret files, checking diffs, and previewing the winning draft PR write nothing to GitHub. Every push, post, issue, draft PR, or fleet start requires the user's exact `yes` bound to the current `--preview-id`.
+- **Read-only by default.** Measuring, scanning, checking and previewing write nothing to GitHub. Every push, rerun, post, issue, draft PR or fleet start needs the user's exact `yes` to that action; the draft PR's `yes` is also bound to its `--preview-id`.
 - **Never read or touch secret files.** Exclude `.env*`, `*credentials*`, `*secret*`, `*token*`, `*.pem`, `*.key`, `.npmrc`, `.netrc`, and `hosts.yml` from every scan and diff.
-- **Never cheat the benchmark.** Never disable, skip, or delete a test; never touch a repository's protected paths (such as `docs/agents/fleet.md` Protected paths); never raise, remove, or obscure a timeout to win.
+- **Never cheat the benchmark.** Never disable, skip, or delete a test or job; never narrow a trigger, ignore a failure, touch a protected path or raise a timeout. `check-diff` refuses every change it cannot prove safe. Never work around a refusal: report it and drop the experiment.
 - **Composition.** Follow [`hill-climb`](../hill-climb/SKILL.md) for isolated branch-per-experiment rounds, keeping the incumbent on ties or failures, and recording every tried experiment.
+
+## What the gate can prove
+
+It compares the whole workflow at both commits. It passes only edits to existing `.github/workflows` files that:
+
+- add an `actions/cache` step for a package manager's download folder, keyed on `hashFiles` of a lockfile, or `cache:` on `setup-node` (npm, yarn, pnpm) or `setup-python` (pip);
+- split one `npx` or `pnpm exec` `jest`, `vitest run` or `playwright test` command into a full shard set: `matrix: {<name>: [1..N]}` and ` --shard=${{ matrix.<name> }}/N`, with no later command in the job;
+- lower a timeout on a step, or on a job no other job needs.
+
+`path-filters` and hand-made `test-splitting` run fewer checks on some changes, so they never pass the gate. Describe them to the user as ideas instead of running them.
 
 ## Workflow
 
-1. **Measure baseline.** Read the last `N` successful runs of one workflow using `gh run list --json` on the user's own login, collect each selected run's passed test set and count into `<baseline-tests.json>` keyed by `databaseId`, and join them into the ledger:
-   `gh run list --workflow <workflow> --status success --limit <N> --json databaseId,workflowName,status,conclusion,startedAt,updatedAt,headSha,headBranch | python3 -I <this skill's folder>/scripts/ci_climb.py baseline --workflow <workflow> --limit <N> --input - --test-results <baseline-tests.json> --ledger <ledger.json>`
-   Stop if fewer than `N` successful runs exist, any selected run lacks test identities, or records are ambiguous.
-2. **Scan safely.** List candidate files while excluding secrets and loading protected paths:
-   `python3 -I <this skill's folder>/scripts/ci_climb.py scan --repo .`
-3. **Run up to `K` experiments.** Put each experiment on its own branch (never the default branch), testing one concrete change from: `caching`, `sharding`, `path-filters`, or `test-splitting`. Before measuring, gate its diff:
-   `python3 -I <this skill's folder>/scripts/ci_climb.py check-diff --repo . --diff <experiment.diff>`
-4. **Apply the keep rule.** Evaluate each candidate against the ledger's baseline and record it in the same ledger:
-   `python3 -I <this skill's folder>/scripts/ci_climb.py evaluate --ledger <ledger.json> --candidate <candidate.json>`
-   Keep a candidate only when it stays within `K`, has matching workflow/branch/revision provenance, and beats the baseline median by 10% or more over at least 3 runs with an identical set of tests passed and the exact same test count (zero skipped, dropped, or failed tests).
-5. **Preview, then open one draft PR only on `yes`.** Show the winning branch, speedup, test-parity proof, and `preview_id`:
-   `python3 -I <this skill's folder>/scripts/ci_climb.py draft-pr --ledger <ledger.json>`
-   Only after the user answers `yes`, emit the approved `gh pr create --draft` argv bound to that exact `preview_id`, push the winning branch, and run that draft PR command:
-   `python3 -I <this skill's folder>/scripts/ci_climb.py draft-pr --ledger <ledger.json> --confirm yes --preview-id <id> --body-out <new-body.md>`
-6. **Receipt.** End every result with one line:
+`<climb>` below is `python3 -I <this skill's folder>/scripts/ci_climb.py`.
+
+1. **Measure baseline.** Use the last `N` (at least 3) successful runs of one workflow on the base branch, from `gh run list --json` on the user's own login. Write each run's results from its logs or reports to `<baseline-tests.json>`: `{"<databaseId>": {"passed_tests": [names], "skipped_tests": [names], "failed_tests": 0}}`. Never guess a count.
+   `gh run list --workflow <workflow> --branch <base branch> --status success --limit <N> --json databaseId,attempt,workflowName,status,conclusion,startedAt,updatedAt,headSha,headBranch | <climb> baseline --workflow <workflow> --base-branch <base branch> --max-experiments <K> --models <models> --limit <N> --test-results <baseline-tests.json> --ledger <ledger.json>`
+   Stop if it refuses.
+2. **Scan safely.** `<climb> scan --repo .` lists files without secrets, and the protected paths.
+3. **Try up to `K` experiments.** Commit each one locally on its own branch, then check it before any push:
+   `<climb> check-diff --repo . --base <base branch> --head <experiment branch> --ledger <ledger.json>`
+4. **Push and measure on `yes`.** Show the diff and ask: `Push <branch> to <remote> and run <workflow> 3 times: yes/no`. Only on exact `yes`, push that commit, then use `gh run rerun <id>` after each run finishes. If the workflow does not run on that branch, stop. Save each attempt with `gh run view <id> --attempt <n> --json <the fields above>`, and write `<candidate.json>`: `{"id": "<name>", "branch": "<branch>", "strategy": "caching" or "sharding", "runs": [the saved attempts]}`. Key its test results `<databaseId>/<attempt>`.
+5. **Apply the keep rule.**
+   `<climb> evaluate --ledger <ledger.json> --candidate <candidate.json> --test-results <candidate-tests.json>`
+   It keeps a candidate only within `K`, with a passing check of the measured commit, and 10% or more under the baseline median over at least 3 runs with an identical set of tests passed and skipped, and none failed.
+6. **Preview, then open one draft PR only on `yes`.** `<climb> draft-pr --ledger <ledger.json>` prints the title, body, timing spread and `preview_id`. Show them. A shard set renames the job's check, so say so if branch protection may require it. Only after exact `yes`, run this and then the `gh pr create --draft` command it prints:
+   `<climb> draft-pr --ledger <ledger.json> --confirm yes --preview-id <id> --body-out <new-body.md>`
+7. **Receipt.** End every result with one line:
    `wiz-ci: <what> · <counts> · <models>`

@@ -2,7 +2,7 @@
 name: build-ticket
 description: Build a ticket and hand back its pull request. Use when assigned as the builder or when your pull request gets review feedback, fails CI or conflicts with main.
 metadata:
-  version: 0.5.0
+  version: 0.5.1
 ---
 
 # Build a ticket

@@ -2,7 +2,7 @@
 name: wiz-review
 description: "Run a read-only cross-model PR review from two other model families, merge findings into one report, and post one PR comment only on exact yes."
 metadata:
-  version: 0.1.0
+  version: 0.2.0
 ---
 
 # Wiz Review (`/wiz-review`)

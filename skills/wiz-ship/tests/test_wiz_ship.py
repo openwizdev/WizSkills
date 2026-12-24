@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -591,6 +592,201 @@ class WizShipTests(unittest.TestCase):
             self.assertEqual(sym_proc.returncode, 2, 'catches: R5 state-dir symlink to .envrc not refused with exit 2')
             self.assertEqual(int(secret_runs.stat().st_atime), 946684800, 'catches: R5 symlink target read before refusal')
 
+    def test_every_tempo_state_file_is_guarded_and_the_nested_cost_file_can_launch(self):
+        policy = FLEET_CLAUDE_CODEX + '\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max spend per hour | 10 |\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fleet = root / 'docs' / 'agents' / 'fleet.md'
+            fleet.parent.mkdir(parents=True)
+            fleet.write_text(policy, encoding='utf-8')
+            tickets_file = root / 'graph.json'
+            tickets_file.write_text(json.dumps(sample_graph()), encoding='utf-8')
+            secret = root / '.envrc'
+            secret.write_text('{}\n', encoding='utf-8')
+            plain = root / 'elsewhere.jsonl'
+            plain.write_text('{}\n', encoding='utf-8')
+
+            tempo_source = (REPO_ROOT / 'skills' / 'launch-fleet' / 'scripts' / 'gates' / 'tempo.py').read_text(encoding='utf-8')
+            read_by_gate = {
+                '/'.join(re.findall(r"'([^']+)'", chain))
+                for chain in re.findall(r"\bsdir((?: / '[^']+')+)", tempo_source)
+            } - {'tempo'}
+            self.assertIn('tempo/costs.jsonl', read_by_gate, 'catches: this test no longer finding the files the gate reads')
+            for index, name in enumerate(sorted(read_by_gate)):
+                for target in (secret, plain):
+                    with self.subTest(state_file=name, target=target.name):
+                        state_dir = root / f'state-{index}-{target.name}'
+                        (state_dir / 'tempo').mkdir(parents=True)
+                        (state_dir / name).symlink_to(target)
+                        os.utime(target, (946684800, 946684800))
+                        env = {'LAUNCH_FLEET_STATE_DIR': str(state_dir), 'LAUNCH_FLEET_NOW': NOW}
+                        inputs = ['--tickets', str(tickets_file), '--host', 'local', '--json']
+                        card = run_ship(['card', *inputs], cwd=root, env=env)
+                        digest = json.loads(card.stdout)['plan_digest'] if card.returncode == 0 else '0' * 64
+                        launch = run_ship(['consent', *inputs, '--answer', 'yes', '--plan-digest', digest], cwd=root, env=env)
+                        self.assertEqual(int(target.stat().st_atime), 946684800, f'catches: R5 a linked {name} opened')
+                        self.assertEqual((card.returncode, launch.returncode), (2, 2), f'catches: R5 a linked {name} not refused')
+
+            state_dir = root / 'state-regular'
+            (state_dir / 'tempo').mkdir(parents=True)
+            rows = [{'time': int(NOW) - 3600, 'credits': 1}, {'time': int(NOW) - 60, 'credits': 1}]
+            (state_dir / 'tempo' / 'costs.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+            env = {'LAUNCH_FLEET_STATE_DIR': str(state_dir), 'LAUNCH_FLEET_NOW': NOW}
+            card = run_ship(['card', '--tickets', str(tickets_file), '--host', 'local', '--json'], cwd=root, env=env)
+            self.assertEqual(card.returncode, 0, card.stderr)
+            card_data = json.loads(card.stdout)
+            self.assertEqual(card_data['tempo_holds'], [], 'catches: the preview calling a readable nested cost file unknown spend')
+            self.assertEqual(card_data['agent_count'], 2)
+            launch = run_ship(
+                ['consent', '--tickets', str(tickets_file), '--host', 'local',
+                 '--plan-digest', card_data['plan_digest'], '--answer', 'yes', '--json'],
+                cwd=root, env=env,
+            )
+            self.assertEqual(launch.returncode, 0, f'catches: endless reconfirm with a nested cost file: {launch.stdout}')
+
+    def test_yes_is_refused_when_the_plan_can_start_nothing(self):
+        def ticket(number, *blockers, **extra):
+            return {'number': number, 'blocked_by': list(blockers), **extra}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tickets_file = root / 'graph.json'
+            record_file = root / 'launch.json'
+            cycles = {
+                'pair': [ticket(1, 2), ticket(2, 1)],
+                'self': [ticket(1, 1)],
+                'beside a ready ticket': [ticket(1), ticket(2, 4), ticket(3, 2), ticket(4, 3)],
+                'blocker objects': [
+                    ticket(1, {'number': 2, 'state': 'OPEN'}), ticket(2, {'number': 1, 'state': 'OPEN'}), ticket(3),
+                ],
+                'closed state in the arrow': [ticket(1, {'number': 2, 'state': 'CLOSED'}), ticket(2, 1)],
+            }
+            for label, rows in cycles.items():
+                with self.subTest(cycle=label):
+                    tickets_file.write_text(json.dumps({'spec': 42, 'tickets': rows}), encoding='utf-8')
+                    for command in (['card'], ['consent', '--answer', 'yes', '--plan-digest', '0' * 64]):
+                        proc = run_ship([*command, '--tickets', str(tickets_file), '--host', 'local'], cwd=root)
+                        self.assertEqual(proc.returncode, 1, f'catches: {command[0]} accepting a dependency cycle')
+                        self.assertIn('can never start', proc.stderr)
+
+            nothing = [
+                ('outside blocker', [ticket(1, 900), ticket(2, 1)], [], 'waiting on #900'),
+                ('all closed', [ticket(1, state='CLOSED')], [], 'every ticket is closed'),
+                ('no agents', [ticket(1)], ['--agents', '0'], 'agent limit is 0'),
+            ]
+            for label, rows, extra, why in nothing:
+                with self.subTest(nothing=label):
+                    tickets_file.write_text(json.dumps({'spec': 42, 'tickets': rows}), encoding='utf-8')
+                    args = ['--tickets', str(tickets_file), '--host', 'local', *extra]
+                    card = run_ship(['card', *args], cwd=root)
+                    self.assertEqual(card.returncode, 0, card.stderr)
+                    self.assertIn(why, card.stdout, 'catches: a card that hides why nothing can start')
+                    digest = json.loads(run_ship(['card', *args, '--json'], cwd=root).stdout)['plan_digest']
+                    yes = ['consent', *args, '--plan-digest', digest, '--answer', 'yes', '--record', str(record_file)]
+                    proc = run_ship(yes, cwd=root)
+                    self.assertEqual(proc.returncode, 3, 'catches: exit 0, which permits issue creation, with nothing to start')
+                    self.assertIn(why, proc.stdout)
+                    data = json.loads(run_ship([*yes, '--json'], cwd=root).stdout)
+                    self.assertEqual((data['outcome'], data['admitted']), ('nothing-to-start', False))
+                    self.assertFalse(record_file.exists(), 'catches: a launch record for a launch that starts nothing')
+
+    def test_tempo_policy_and_reviewer_come_from_the_settings_the_fleet_uses(self):
+        tempo = '\n## Tempo\n\n| Setting | Value |\n| --- | --- |\n| Max agents | 1 |\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'project'
+            (project / 'docs' / 'agents').mkdir(parents=True)
+            tickets_file = project / 'graph.json'
+            tickets_file.write_text(json.dumps(sample_graph()), encoding='utf-8')
+            state_dir = root / 'state'
+            state_dir.mkdir()
+            (state_dir / 'runs.json').write_text(
+                json.dumps({'repo': 'example/demo', 'runs': {'10': {'host': 'local', 'run': 'run-10'}}}), encoding='utf-8')
+            settings = root / 'fleet-home' / 'example' / 'demo' / 'docs' / 'agents' / 'fleet.md'
+            settings.parent.mkdir(parents=True)
+            settings.write_text(FLEET_CLAUDE_CODEX + tempo, encoding='utf-8')
+            base = {'LAUNCH_FLEET_STATE_DIR': str(state_dir), 'LAUNCH_FLEET_NOW': NOW}
+            card = ['card', '--tickets', str(tickets_file), '--host', 'local', '--json']
+            for label, env in (
+                ('LAUNCH_FLEET_FLEET_MD', {'LAUNCH_FLEET_FLEET_MD': str(settings)}),
+                ('LAUNCH_FLEET_HOME', {'LAUNCH_FLEET_HOME': str(root / 'fleet-home'), 'GH_REPO': 'example/demo'}),
+            ):
+                with self.subTest(settings_from=label):
+                    proc = run_ship(card, cwd=project, env={**base, **env})
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    data = json.loads(proc.stdout)
+                    self.assertTrue(data['tempo_held'], f'catches: tempo gate skipped for settings from {label}')
+                    self.assertEqual(data['card'], '4 tickets, 0 agents, on local, review by gpt: yes/no')
+
+            other = root / 'other-fleet.md'
+            other.write_text(FLEET_CLAUDE_CODEX, encoding='utf-8')
+            clash = run_ship([*card, '--fleet', str(other)], cwd=project, env={**base, 'LAUNCH_FLEET_FLEET_MD': str(settings)})
+            self.assertEqual(clash.returncode, 1, 'catches: a card built from different settings than the gate reads')
+
+            local = project / 'docs' / 'agents' / 'fleet.md'
+            local.symlink_to(settings)
+            linked = run_ship(card, cwd=project, env=base)
+            self.assertEqual(linked.returncode, 1, 'catches: linked settings ignored, so the tempo gate is skipped in silence')
+            self.assertIn('pass --fleet', linked.stderr)
+            local.unlink()
+            secret = root / '.envrc'
+            secret.write_text('x\n', encoding='utf-8')
+            os.utime(secret, (946684800, 946684800))
+            local.symlink_to(secret)
+            hidden = run_ship([*card, '--gate-script', str(REPO_ROOT / 'skills/launch-fleet/scripts/gates/__init__.py')], cwd=project, env=base)
+            self.assertEqual(hidden.returncode, 2, 'catches: the gate reading a secret through linked settings')
+            self.assertEqual(int(secret.stat().st_atime), 946684800, 'catches: linked settings opened before refusal')
+            local.unlink()
+
+            def row_table(heading, harness, flag):
+                return f'## {heading}\n\n| Setting | Value | flag |\n| --- | --- | --- |\n| Harness | {harness} | `--provider {flag}` |\n| Model | M | `--model m-{flag}` |\n\n'
+
+            older = (
+                row_table('Reviewer for Claude-built', 'Codex', 'codex')
+                + row_table('Reviewer for GPT-built', 'Claude Code', 'claude-code')
+            )
+            for harness, flag, family in (('Claude Code', 'claude-code', 'gpt'), ('Codex', 'codex', 'claude')):
+                with self.subTest(older_builder=flag):
+                    local.write_text(row_table('Builder', harness, flag) + older, encoding='utf-8')
+                    proc = run_ship(card, cwd=project, env=base)
+                    self.assertEqual(json.loads(proc.stdout)['review_family'], family, 'catches: older settings tables read as an unknown reviewer')
+
+    def test_a_project_folder_named_after_tokens_works_and_secrets_inside_it_stay_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'token-dashboard'
+            (root / 'credentials').mkdir(parents=True)
+            graph = json.dumps(sample_graph())
+            for name in ('graph.json', 'api_token.json', '.envrc', 'credentials/graph.json'):
+                (root / name).write_text(graph, encoding='utf-8')
+            ok = run_ship(['card', '--tickets', str(root / 'graph.json'), '--host', 'local'], cwd=root)
+            self.assertEqual(ok.returncode, 0, f'catches: a project folder with token in its name blocking the skill: {ok.stderr}')
+            for name in ('api_token.json', '.envrc', 'credentials/graph.json'):
+                with self.subTest(secret=name):
+                    proc = run_ship(['card', '--tickets', str(root / name), '--host', 'local'], cwd=root)
+                    self.assertEqual(proc.returncode, 2, f'catches: {name} readable once the project folder is exempt')
+            outside = run_ship(['card', '--tickets', str(root / 'graph.json'), '--host', 'local'], cwd=Path(tmp))
+            self.assertEqual(outside.returncode, 2, 'catches: a token folder below the working folder no longer refused')
+
+    def test_scan_refuses_a_link_that_leaves_the_project_and_deep_json_fails_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'project'
+            root.mkdir()
+            (Path(tmp) / 'outside.md').write_text('x\n', encoding='utf-8')
+            (Path(tmp) / 'outside').mkdir()
+            (root / 'inside.md').write_text('x\n', encoding='utf-8')
+            for link, target, code in (
+                ('out.md', Path(tmp) / 'outside.md', 2), ('outdir', Path(tmp) / 'outside', 2), ('in.md', root / 'inside.md', 0),
+            ):
+                with self.subTest(link=link):
+                    (root / link).symlink_to(target)
+                    proc = run_ship(['scan', '--path', str(root / link)], cwd=root)
+                    self.assertEqual(proc.returncode, code, f'catches: scan judging the link {link} wrongly')
+            deep = root / 'deep.json'
+            deep.write_text('[' * 200000 + ']' * 200000, encoding='utf-8')
+            proc = run_ship(['card', '--tickets', str(deep), '--host', 'local'], cwd=root)
+            self.assertEqual(proc.returncode, 1)
+            self.assertNotIn('Traceback', proc.stderr, 'catches: deeply nested JSON ending in a traceback')
+
     def test_duplicate_ambiguous_unnumbered_or_corrupt_records_fail_closed_and_preserve_existing_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -723,10 +919,21 @@ class WizShipTests(unittest.TestCase):
             data = json.loads(ok.stdout)
             self.assertEqual(
                 data['receipt'],
-                'wiz-ship: spec #42 · 2 tickets, 2 agents (complete) · claude-code/claude-opus-5-5, codex/gpt-6.2-sol',
+                'wiz-ship: spec #42 · 2 of 2 tickets merged, 2 agents (records complete) · claude-code/claude-opus-5-5, codex/gpt-6.2-sol',
                 'catches: one-line receipt missing spec, counts, or models from openwiz receipt',
             )
             self.assertNotIn('error', data)
+
+            receipt_doc['tickets'] = [{'number': 101, 'outcome': 'failed'}, {'number': 102, 'outcome': 'open'}]
+            payload_file.write_text(json.dumps(receipt_doc), encoding='utf-8')
+            unfinished = run_ship(
+                ['receipt', '--spec', '42', '--openwiz', str(fake_openwiz)], cwd=root, env={'FAKE_PAYLOAD': str(payload_file)},
+            )
+            self.assertIn(
+                '0 of 2 tickets merged, 2 agents (records complete)',
+                unfinished.stdout,
+                'catches: a receipt that reads as finished work when its tickets failed',
+            )
 
             for mode in ('fail', 'badjson', 'wrongspec'):
                 with self.subTest(mode=mode):

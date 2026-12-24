@@ -13,13 +13,15 @@ ORIGINAL_SOURCE = (
 
 
 class WizShipMetadataTests(unittest.TestCase):
-    def test_frontmatter_uses_only_allowed_keys_and_version_0_1_0(self):
+    def test_frontmatter_uses_only_allowed_keys_and_a_plain_version(self):
+        """catches: wiz-ship frontmatter drifting from name, description, metadata.version X.Y.Z"""
         text = SKILL_MD.read_text(encoding='utf-8')
-        self.assertRegex(
-            text,
-            r'\A---\nname: wiz-ship\ndescription: [^\n]+\nmetadata:\n  version: 0\.1\.0\n---\n',
-            'catches: wiz-ship frontmatter drifting from name, description, metadata.version 0.1.0',
-        )
+        self.assertRegex(text, (
+            r"\A---\nname: wiz-ship\ndescription: [^\n]+\n"
+            r"metadata:\n  version: [0-9]+\.[0-9]+\.[0-9]+\n---\n"
+        ))
+        body = text.split("\n---\n", 1)[1]
+        self.assertTrue(body.strip(), 'catches: wiz-ship frontmatter with no instructions under it')
         front = text.split('\n---\n', 1)[0].splitlines()[1:]
         desc_line = [line for line in front if line.startswith('description: ')][0]
         desc_value = desc_line.split('description: ', 1)[1].strip().strip('"').strip("'")

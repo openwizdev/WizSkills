@@ -22,11 +22,11 @@ Run a disciplined CI speedup climb on one workflow by composing [`hill-climb`](.
 
 It compares the whole workflow at both commits. It passes only edits to existing `.github/workflows` files that:
 
-- add an `actions/cache` step after the checkout step, keyed on `hashFiles` of a lockfile in the repo, for a folder that lockfile's hashes protect: npm, pnpm and Cargo downloads, or Playwright and Cypress browsers. Pin it by tag, or by a commit the file already uses. `cache:` npm or pnpm on a `setup-node` step without an `id` also passes;
+- add an `actions/cache` step after the checkout step, keyed on `hashFiles` of a lockfile in the repo, for a folder that lockfile's hashes protect: `~/.npm/_cacache`, or the pnpm store or Cargo registry; Playwright and Cypress browser folders also pass. Pin it by tag, or by a commit the file already uses. `cache: pnpm` on a `setup-node` step without an `id` also passes;
 - split one `npx` or `pnpm exec` `jest`, `vitest run` or `playwright test` command into a full shard set: `matrix:`, then on its own line `<name>: [1, 2, ... N]`, and ` --shard=${{ matrix.<name> }}/N`, as the last step of the job;
 - lower the timeout of a step. A job timeout is refused: it cancels the job instead of failing it.
 
-Caches of pip, uv, yarn, Go and NuGet packages are refused: the gate cannot prove they never hand tests an old build. So is any cache when a lockfile names a local package. Comments must stay as they are; only a version comment (`# v4.2.0`) on a new cache step may be added.
+Caches of pip, uv, yarn, Go and NuGet packages, and `cache: npm`, are refused: the gate cannot prove they never hand tests an old build. So is any cache when a lockfile names a package from outside the public npm registry or crates.io. Comments must stay as they are; only a version comment (`# v4.2.0`) on a new cache step may be added.
 
 `path-filters` and hand-made `test-splitting` run fewer checks on some changes, so they never pass the gate. Describe them to the user as ideas instead of running them.
 

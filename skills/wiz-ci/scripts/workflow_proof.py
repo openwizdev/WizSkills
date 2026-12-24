@@ -17,20 +17,23 @@ CACHE_TAG = re.compile(r"actions/cache@v[0-9]+(?:\.[0-9]+){0,2}")
 CACHE_COMMIT = re.compile(r"actions/cache@[0-9a-f]{40}")
 BROWSERS = frozenset(("~/.cache/ms-playwright", "~/.cache/Cypress"))
 CACHES = {
-    "package-lock.json": BROWSERS | {"~/.npm"},
-    "npm-shrinkwrap.json": BROWSERS | {"~/.npm"},
+    "package-lock.json": BROWSERS | {"~/.npm/_cacache"},
+    "npm-shrinkwrap.json": BROWSERS | {"~/.npm/_cacache"},
     "pnpm-lock.yaml": BROWSERS | {"~/.pnpm-store", "~/.local/share/pnpm/store"},
     "yarn.lock": BROWSERS,
     "Cargo.lock": frozenset(("~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db")),
 }
-LOCAL_PACKAGE = re.compile(r"(?<![\w-])file:|//(?:[^/@\s]*@)?(?:localhost|127\.|0\.0\.0\.0|\[::1?\]|host\.docker\.internal)", re.I)
+SOURCE = re.compile(r"""^source = "([^"]*)"|"(?:resolved|version)": *"([^"]*)"|(?:^ *resolved |\btarball: *)["']?([^"'\s,}]+)""", re.M)
+PUBLIC_SOURCE = re.compile(
+    r"https://registry\.(?:npmjs\.org|yarnpkg\.com)/.+|npm:[^:]+|registry\+https://github\.com/rust-lang/crates\.io-index"
+    r"|sparse\+https://index\.crates\.io/|git\+https://[^#]+#[0-9a-f]{40}")
 CHECKOUT = re.compile(r"actions/checkout@[A-Za-z0-9_.-]+")
 CHECKOUT_KEYS = frozenset(("clean", "fetch-depth", "fetch-tags", "lfs", "persist-credentials", "show-progress", "submodules"))
 STEP_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .,:&+()/-]*")
 KEY_TEXT = re.compile(r"[A-Za-z0-9_.-]+")
 KEY_VALUE = re.compile(r"\$\{\{ *(?:runner\.os|runner\.arch|matrix\.[A-Za-z_][A-Za-z0-9_-]*|(hashFiles\('[A-Za-z0-9_./*-]+'(?:, *'[A-Za-z0-9_./*-]+')*\))) *\}\}")
 SETUP_NODE = re.compile(r"actions/setup-node@[A-Za-z0-9_.-]+")
-SETUP_CACHES = {"npm": ("package-lock.json", "npm-shrinkwrap.json"), "pnpm": ("pnpm-lock.yaml",)}
+SETUP_CACHES = {"pnpm": "pnpm-lock.yaml"}
 SHARD_COMMAND = re.compile(r"(?:npx (?:--no-install |--no )?|pnpm exec )(?:jest|vitest run|playwright test)(?: [A-Za-z0-9_@%+=:,./-]+)*")
 SHARD_JOB_KEYS = frozenset(("name", "runs-on", "steps", "needs", "if", "env", "permissions", "timeout-minutes", "container", "services", "defaults"))
 MAX_SHARDS = 64
@@ -256,9 +259,10 @@ def whole(value):
 
 
 class Comparison:
-    def __init__(self, old_uses, lockfiles):
+    def __init__(self, old_uses, lockfiles, public):
         self.old_uses = old_uses
         self.lockfiles = lockfiles
+        self.public = public
         self.origin = {}
         self.problems = []
         self.changes = set()
@@ -411,14 +415,12 @@ class Comparison:
             return False
         if "cache" not in added or not added <= {"cache", "cache-dependency-path"}:
             return False
-        names = SETUP_CACHES.get(plain(after["cache"]), ())
-        if "cache-dependency-path" in after:
-            return self.locked(plain(after["cache-dependency-path"])) in names
-        return any(self.locked(name) for name in names)
+        name = SETUP_CACHES.get(plain(after["cache"]))
+        return name is not None and self.locked(plain(after.get("cache-dependency-path", name))) == name
 
     def locked(self, pattern):
         folder, _, name = (pattern or "").rpartition("/")
-        if name not in CACHES or any(text is None or LOCAL_PACKAGE.search(text) for text in self.lockfiles.values()):
+        if name not in CACHES or not self.public:
             return None
         found = any(path.rpartition("/")[2] == name for path in self.lockfiles) if folder == "**" else pattern in self.lockfiles
         return name if found else None
@@ -489,10 +491,15 @@ def every_uses(node):
     return set().union(*(every_uses(child) for child in node)) if isinstance(node, list) else set()
 
 
-def compare(old_text, new_text, lockfiles):
+def public_sources(text):
+    found = [next(filter(None, match.groups()), "") for match in SOURCE.finditer(text)]
+    return re.search(r"(?<![\w-])file:", text) is None and all(":" not in source or PUBLIC_SOURCE.fullmatch(source) for source in found)
+
+
+def compare(old_text, new_text, lockfiles, public):
     old, old_comments = read(old_text)
     new, new_comments = read(new_text)
-    result = Comparison(every_uses(old), lockfiles)
+    result = Comparison(every_uses(old), lockfiles, public)
     result.workflow(old, new)
     result.comments(old_comments, new_comments)
     return result.problems, sorted(result.changes)

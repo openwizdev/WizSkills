@@ -614,10 +614,13 @@ def prove_change(repo, base_sha, head_ref, extra_protected):
     if len(bases) != 1:
         raise Refusal("--base and --head need exactly one common starting commit")
     problems, changes, count = [], set(), 0
-    lockfiles = {
-        name: None if is_secret_path(name) or mode not in ("100644", "100755") else git(repo, "cat-file", "blob", blob).decode("utf-8", errors="replace")
-        for name, mode, blob in tree(repo, head_sha) if name.rpartition("/")[2] in workflow_proof.CACHES
-    }
+    lockfiles, public = set(), True
+    for name, mode, blob in {*tree(repo, head_sha), *tree(repo, base_sha)}:
+        if name.rpartition("/")[2] in workflow_proof.CACHES:
+            lockfiles.add(name)
+            readable = mode in ("100644", "100755") and not is_secret_path(name)
+            public = public and readable and workflow_proof.public_sources(git(repo, "cat-file", "blob", blob).decode("utf-8", errors="replace"))
+    moved = {name for name, _, _ in changed_files(repo, bases[0], base_sha)}
     if SKIP_CI_RE.search(git(repo, "log", "--no-show-signature", "--encoding=UTF-8", "--format=%B", f"{bases[0]}..{head_sha}").decode("utf-8", errors="replace")):
         problems.append(("checks_skipped", "a commit message asks GitHub to skip the checks"))
     for name, modes, blobs in changed_files(repo, bases[0], head_sha):
@@ -628,12 +631,14 @@ def prove_change(repo, base_sha, head_ref, extra_protected):
             problems.append(("protected_path", f"protected path touched: {name}"))
         elif not workflow_proof.WORKFLOW_PATH.fullmatch(name):
             problems.append(("unproven_path", f"{name}: only edits to an existing workflow file can be proven safe"))
+        elif name in moved:
+            problems.append(("base_moved", f"{name}: the base branch changed this workflow too; start again from its newest commit"))
         elif modes != ("100644", "100644"):
             problems.append(("workflow_removed", f"{name}: a workflow was added, removed, moved or changed type"))
         else:
             try:
                 old_text, new_text = (git(repo, "cat-file", "blob", blob).decode("utf-8") for blob in blobs)
-                found, made = workflow_proof.compare(old_text, new_text, lockfiles)
+                found, made = workflow_proof.compare(old_text, new_text, lockfiles, public)
             except (UnicodeDecodeError, workflow_proof.Unproven) as err:
                 found, made = [("unproven_change", f"the gate cannot read this workflow: {err}")], []
             problems += [(label, f"{name}: {why}") for label, why in found]

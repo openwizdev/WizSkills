@@ -2,4 +2,4 @@
 "wiz-review": minor
 ---
 
-Implement /wiz-review cross-model read-only PR review skill with reviewer selection, same-family fallback labelling, finding deduplication, secret-file exclusions, and exact-yes PR comment gate.
+Add `/wiz-review`, a read-only pull request review by other model families, with reviewer selection, same-family fallback labelling, finding deduplication, secret-file exclusions, and exact-yes PR comment gate.

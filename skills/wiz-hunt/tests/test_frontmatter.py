@@ -11,7 +11,7 @@ class FrontmatterTest(unittest.TestCase):
         text = skill.read_text(encoding="utf-8")
         self.assertRegex(
             text,
-            r"\A---\nname: wiz-hunt\ndescription: [^\n]+\nmetadata:\n  version: 0\.1\.0\n---\n",
+            r"\A---\nname: wiz-hunt\ndescription: [^\n]+\nmetadata:\n  version: [0-9]+\.[0-9]+\.[0-9]+\n---\n",
             "catches: frontmatter with extra keys, wrong name, or wrong version",
         )
         front, body = text.split("\n---\n", 1)

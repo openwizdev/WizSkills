@@ -2,4 +2,4 @@
 "wiz-hunt": minor
 ---
 
-Replace the `/wiz-hunt` placeholder with read-only defensive code review, secret-file exclusions, deduplicated neutral reporting and exact per-post consent.
+Add `/wiz-hunt`, a read-only defensive code review with secret-file exclusions, deduplicated neutral reporting and exact per-post consent.

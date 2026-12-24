@@ -9,7 +9,7 @@ class StubTest(unittest.TestCase):
         text = skill.read_text(encoding="utf-8")
         self.assertRegex(text, (
             r"\A---\nname: wiz-ci\ndescription: [^\n]+\n"
-            r"metadata:\n  version: 0\.1\.0\n---\n"
+            r"metadata:\n  version: [0-9]+\.[0-9]+\.[0-9]+\n---\n"
         ))
         body = text.split("\n---\n", 1)[1]
         self.assertEqual(body.strip(), (

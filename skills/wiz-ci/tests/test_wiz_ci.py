@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 
-from test_workflow_gate import CACHE, Project, before_test, edit, shard
+from test_workflow_gate import CACHE, CI, Project, before_test, edit, shard
 
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -314,7 +314,20 @@ class WizCiTest(unittest.TestCase):
             self.assertFalse(bad_repo.exists(), "catches: R9 body-out written before repo validation")
 
             body_out = Path(tmp) / "fresh body.md"
-            opened = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--preview-id", pid, "--body-out", str(body_out), "--repo", "example/repo"])
+            approve = ["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--preview-id", pid, "--body-out", str(body_out),
+                       "--repo", "example/repo", "--checkout", str(project_dir)]
+            unpushed = run_cli(approve)
+            self.assertEqual(unpushed.returncode, 2, "catches: a draft PR for a branch that was never pushed")
+            project.publish("ci/a")
+            project.write(CI, "on: push\njobs: {}\n")
+            project.commit()
+            project.publish("ci/a")
+            moved = run_cli(approve)
+            self.assertEqual(moved.returncode, 2, "catches: yes to one commit opening a branch that moved to another")
+            self.assertFalse(body_out.exists())
+            project.git("reset", "-q", "--hard", head)
+            project.publish("ci/a")
+            opened = run_cli(approve)
             self.assertEqual(opened.returncode, 0, f"catches: exact yes + matching preview_id failed: {opened.stderr}")
             odata = json.loads(opened.stdout)
             self.assertTrue(odata["approved"] and "--draft" in odata["gh_argv"], "catches: approved draft argv missing")
@@ -368,7 +381,8 @@ class WizCiTest(unittest.TestCase):
             none = json.loads(run_cli(["draft-pr", "--ledger", str(ledger)]).stdout)
             self.assertEqual(none["mode"], "none", "catches: a draft PR for a change the gate never passed")
             project.git("branch", "other", "main")
-            wrong_base = run_cli(["check-diff", "--repo", str(project.root), "--base", "other", "--head", "ci/weaker", "--ledger", str(ledger)])
+            project.publish("other")
+            wrong_base = run_cli(["check-diff", "--repo", str(project.root), "--base", "origin/other", "--head", "ci/weaker", "--ledger", str(ledger)])
             self.assertEqual(wrong_base.returncode, 2, "catches: a check against a branch the pull request does not target")
             self.assertIn("base branch", wrong_base.stderr)
 
@@ -430,9 +444,46 @@ class WizCiTest(unittest.TestCase):
             ledger.write_text(json.dumps(data), encoding="utf-8")
             on_base = self.candidate(ledger, "develop", 10, "a" * 40)
             self.assertEqual(on_base.returncode, 2, "catches: F8 an experiment on the default branch")
+            project.git("checkout", "-q", "main")
             fleet = project.root / "docs/agents/fleet.md"
             fleet.rename(project.root / "elsewhere.md")
             fleet.symlink_to(project.root / "elsewhere.md")
+            project.commit()
+            project.publish()
+            project.branch("exp", {})
             linked = project.check()
             self.assertEqual(linked.returncode, 2, "catches: F7 linked protected paths ignored in silence")
             self.assertIn("link", linked.stderr)
+
+    def test_a_new_baseline_drops_old_approvals_and_malformed_records_fail_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, ledger = self.climb(tmp)
+            head = project.branch("ci/x", before_test(CACHE))
+            self.assertEqual(project.check("--ledger", str(ledger)).returncode, 0)
+            again = run_cli(["baseline", "--workflow", "CI", "--limit", "3", "--base-branch", "release", "--ledger", str(ledger)],
+                            stdin_text=json.dumps([make_run(i, 100, ["t1", "t2"], branch="release") for i in (1, 2, 3)]))
+            self.assertEqual(again.returncode, 0, again.stderr)
+            out = json.loads(self.candidate(ledger, "ci/x", 10, head).stdout)
+            self.assertEqual(out["reasons"], ["diff_gate"], "catches: a check against the old base approving a change to the new one")
+
+            good = json.loads(ledger.read_text(encoding="utf-8"))
+            for label, broken in (
+                ("experiment without runs", {"experiments": [{"id": "a", "branch": "b"}]}),
+                ("experiment without id", {"experiments": [{"branch": "b", "runs": []}]}),
+                ("changes null", {"diff_checks": {head: {"ok": True, "changes": None, "base_sha": "b" * 40}}}),
+                ("run_ids", {"baseline": {**good["baseline"], "run_ids": 7}}),
+                ("durations", {"baseline": {**good["baseline"], "durations_seconds": 7}}),
+            ):
+                ledger.write_text(json.dumps({**good, "experiments": [], **broken}), encoding="utf-8")
+                for res in (run_cli(["draft-pr", "--ledger", str(ledger)]), self.candidate(ledger, "ci/y", 20, head)):
+                    with self.subTest(ledger=label):
+                        self.assertNotEqual(res.returncode, 0, f"catches: malformed ledger accepted: {label}")
+                        self.assertNotIn("Traceback", res.stderr, f"catches: malformed ledger ending in a traceback: {label}")
+            ledger.write_text(json.dumps(good | {"experiments": []}), encoding="utf-8")
+            for label, res in (
+                ("strategy", self.candidate(ledger, "ci/z", 30, head, strategy=["caching"])),
+                ("headSha", self.candidate(ledger, "ci/w", 40, head, change={"headSha": ["x"]})),
+                ("depth", run_cli(["baseline", "--workflow", "CI"], stdin_text="[" * 200000)),
+            ):
+                with self.subTest(candidate=label):
+                    self.assertNotIn("Traceback", res.stderr, f"catches: a malformed {label} ending in a traceback")

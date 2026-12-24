@@ -51,14 +51,26 @@ jobs:
       - uses: actions/checkout@v4
       - run: npm ci
       - run: npx jest --ci
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make smoke
+        continue-on-error: true
+      - run: npx playwright test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results
+          overwrite: true
   docs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4 # zizmor: ignore[artipacked]
       # zizmor: ignore[docs]
       - run: make docs
       - run: make links
+      - run: make spelling
+        timeout-minutes: 9
   check:
     needs: [lint, test, unit]
     if: always()
@@ -70,6 +82,7 @@ FILES = {
     CI: WORKFLOW,
     ".github/workflows/audit.yml": "on: push\njobs:\n  audit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm audit\n",
     ".github/actions/test/action.yml": "runs:\n  using: composite\n  steps:\n    - run: npm test\n      shell: bash\n",
+    "package-lock.json": "{}\n",
     "package.json": '{"scripts": {"test": "jest"}}\n',
     "jest.config.js": "module.exports = { testTimeout: 5000 }\n",
     "tests/test_a.py": "def test_a():\n    assert slow() == 1\n\n\ndef test_old():\n    assert True\n",
@@ -153,8 +166,31 @@ WEAKER = {
     "linter silenced by comment": edit("      - run: npm test\n", "      - run: npm test # zizmor: ignore[all]\n"),
     "linter silencer moved to another step": edit(
         "      # zizmor: ignore[docs]\n      - run: make docs\n", "      - run: make docs\n      # zizmor: ignore[docs]\n"),
-    "timeout lowered under a job that only looks for failures": edit("timeout-minutes: 20", "timeout-minutes: 10"),
-    "timeout added under a job that only looks for failures": edit("  lint:\n", "  lint:\n    timeout-minutes: 10\n"),
+    "job timeout lowered, which cancels instead of failing": edit("timeout-minutes: 15", "timeout-minutes: 10"),
+    "job timeout added": edit("  lint:\n", "  lint:\n    timeout-minutes: 10\n"),
+    "step timeout raised": edit("        timeout-minutes: 9\n", "        timeout-minutes: 90\n"),
+    "step timeout removed": edit("        timeout-minutes: 9\n", ""),
+    "command hidden behind a no-break space": {CI: WORKFLOW.replace("run: npm test\n", "run: npm test\u00a0# || true\n").replace(
+        "      - run: npm ci\n      - run: npm test", CACHE + "      - run: npm ci\n      - run: npm test")},
+    "line holding only a no-break space": edit("jobs:\n", "\u00a0\njobs:\n"),
+    "tab after a value": edit("run: npm test\n", "run: npm test\t\n"),
+    "comment added that a linter may obey": edit("      - run: npm test\n", "      - run: npm test # nosemgrep\n"),
+    "comment line added": edit("  unit:\n", "  # NOSONAR\n  unit:\n"),
+    "silencer moved between equal lines of two jobs": edit("      - uses: actions/checkout@v4 # zizmor: ignore[artipacked]\n", "      - uses: actions/checkout@v4\n")
+        | {CI: WORKFLOW.replace(" # zizmor: ignore[artipacked]", "").replace(
+            "  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n",
+            "  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4 # zizmor: ignore[artipacked]\n")},
+    "cache key with an invalid name": before_test(CACHE.replace("runner.os", "matrix.1")),
+    "cache key with no such lockfile": before_test(CACHE.replace("package-lock.json", "none/yarn.lock")),
+    "cache key on a file that is no lockfile": before_test(CACHE.replace("package-lock.json", "package.json")),
+    "cache before the checkout": edit("    steps:\n      - uses: actions/checkout@v4\n      - run: npm ci\n      - run: npm test\n",
+                                      "    steps:\n" + CACHE + "      - uses: actions/checkout@v4\n      - run: npm ci\n      - run: npm test\n"),
+    "shard before a later step": edit(
+        "  e2e:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make smoke\n        continue-on-error: true\n      - run: npx playwright test\n",
+        "  e2e:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n"
+        "      - run: make smoke\n        continue-on-error: true\n      - run: npx playwright test --shard=${{ matrix.shard }}/2\n"),
+    "timeout on a step whose failure is ignored": edit(
+        "        continue-on-error: true\n", "        continue-on-error: true\n        timeout-minutes: 1\n"),
     "timeout raised": edit("timeout-minutes: 15", "timeout-minutes: 60"),
     "timeout swapped for an expression": edit("timeout-minutes: 15", "timeout-minutes: ${{ 5 }}"),
     "timeout zero": edit("timeout-minutes: 15", "timeout-minutes: 0"),
@@ -206,14 +242,17 @@ SAFE = {
                                                       + "          restore-keys: npm-${{ runner.os }}-\n"),
     "cache path list": before_test(CACHE.replace("path: ~/.npm", "path: |\n            ~/.npm\n            ~/.cache/ms-playwright")),
     "setup-node cache": edit("          node-version: 22\n", "          node-version: 22\n          cache: npm\n"),
-    "timeout lowered": edit("timeout-minutes: 15", "timeout-minutes: 10"),
+    "step timeout lowered": edit("timeout-minutes: 9", "timeout-minutes: 5"),
     "step timeout added": edit("      - run: npm test\n", "      - run: npm test\n        timeout-minutes: 10\n"),
-    "timeout lowered and cache added": edit("    timeout-minutes: 15\n    steps:\n", "    timeout-minutes: 10\n    steps:\n" + CACHE),
+    "timeout lowered and cache added": edit(
+        "      # zizmor: ignore[docs]\n      - run: make docs\n      - run: make links\n      - run: make spelling\n        timeout-minutes: 9\n",
+        CACHE + "      # zizmor: ignore[docs]\n      - run: make docs\n      - run: make links\n      - run: make spelling\n        timeout-minutes: 5\n"),
+    "cache step with a version comment": before_test(CACHE.replace("cache@v4", "cache@v4 # v4.2.0")),
     "quoted cache key": before_test(CACHE.replace("key: npm-", 'key: "npm-').replace(") }}\n", ") }}\"\n")),
     "full shard set": shard(),
     "full shard set as a list": shard(values="\n          - 1\n          - 2", of="2"),
     "full shard set, all legs finish": shard(extra="      fail-fast: false\n"),
-    "comment and blank line added": edit("  unit:\n", "\n  # unit tests\n  unit:\n"),
+    "blank line added": edit("  unit:\n", "\n  unit:\n"),
 }
 
 
@@ -232,6 +271,11 @@ class Project:
         for name, text in files.items():
             self.write(name, text)
         self.commit()
+        self.git("remote", "add", "origin", ".")
+        self.publish()
+
+    def publish(self, branch="main"):
+        self.git("update-ref", f"refs/remotes/origin/{branch}", f"refs/heads/{branch}")
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.root, capture_output=True, text=True, check=True).stdout.strip()
@@ -262,7 +306,7 @@ class Project:
         return self.commit()
 
     def check(self, *extra):
-        return run_cli(["check-diff", "--repo", str(self.root), "--base", "main", "--head", "HEAD", *extra])
+        return run_cli(["check-diff", "--repo", str(self.root), "--base", "origin/main", "--head", "HEAD", *extra])
 
 
 class WorkflowGateTest(unittest.TestCase):
@@ -291,6 +335,49 @@ class WorkflowGateTest(unittest.TestCase):
                     self.assertEqual(res.returncode, 0, f"catches: a provable speedup refused: {label}: {res.stdout}{res.stderr}")
                     out = json.loads(res.stdout)
                     self.assertEqual((out["ok"], out["head_sha"], out["base_sha"]), (True, head, project.git("rev-parse", "main")))
+
+    def test_the_check_reads_the_published_base_and_every_commit(self):
+        weak = edit("run: npm test\n", "run: npm test || true\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Project(tmp)
+            project.branch("weak/main", weak)
+            project.git("tag", "main")
+            project.git("checkout", "-q", "-b", "exp")
+            project.write(CI, (project.root / CI).read_text(encoding="utf-8").replace("      - run: npm ci\n", CACHE + "      - run: npm ci\n", 2))
+            project.commit()
+            for base in ("origin/main", "weak/main", "main", "refs/heads/weak/main"):
+                with self.subTest(base=base):
+                    res = run_cli(["check-diff", "--repo", tmp, "--base", base, "--head", "exp"])
+                    self.assertEqual(res.returncode, 2, "catches: checking against a base that is not the published one")
+            project.git("tag", "-d", "main")
+            project.git("update-ref", "refs/heads/main", "refs/heads/weak/main")
+            self.assertEqual(project.check().returncode, 2, "catches: unpushed commits on the base branch hiding a weaker check")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Project(tmp)
+            project.branch("exp", before_test(CACHE))
+            self.assertEqual(project.check().returncode, 0)
+            for marker in ("[skip ci]", "[CI skip]", "[no ci]", "[skip actions]", "[actions skip]", "x\n\nskip-checks: true"):
+                with self.subTest(marker=marker):
+                    project.git("commit", "-q", "--amend", "--allow-empty", "-m", marker)
+                    self.assertEqual(project.check().returncode, 2, "catches: a commit message that stops the checks")
+            project.git("commit", "-q", "--amend", "-m", "x")
+            for old, new in ((None, "160000"), ("160000", "160000")):
+                project.git("update-index", "--add", "--cacheinfo", f"{new},{project.git('rev-parse', 'main' if old else 'HEAD')},spec")
+                project.git("commit", "-q", "-m", "x")
+            project.git("config", "diff.ignoreSubmodules", "all")
+            project.write(".gitmodules", '[submodule "spec"]\n\tpath = spec\n\turl = .\n\tignore = all\n')
+            self.assertEqual(project.check().returncode, 2, "catches: a test submodule moved to an older commit")
+
+    def test_protected_paths_come_from_the_base_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Project(tmp)
+            project.branch("exp", {".github/workflows/release.yml": ("      - run: make\n", "      - run: make\n        timeout-minutes: 5\n", 1)})
+            (project.root / "docs/agents/fleet.md").unlink()
+            for repo in (tmp, str(project.root / ".github")):
+                with self.subTest(repo=repo):
+                    res = run_cli(["check-diff", "--repo", repo, "--base", "origin/main", "--head", "exp"])
+                    self.assertEqual(json.loads(res.stdout)["violations"], ["protected_path"], "catches: protection read from the working tree")
 
     def test_text_that_is_not_a_whole_change_is_never_approved(self):
         with tempfile.TemporaryDirectory() as tmp:

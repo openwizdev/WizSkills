@@ -487,7 +487,7 @@ class Comparison:
             changed = [key for key in sorted(old.keys() | new.keys()) if old.get(key) != new.get(key) or (key in old) != (key in new)]
             for key in changed:
                 why = "changed in a way that is not provably safe"
-                if key == "with" and uses_of(new).startswith("actions/setup-node@") and isinstance(new[key], dict) and "cache" in new[key]:
+                if key == "with" and uses_of(new).startswith("actions/setup-node@") and "cache" in new.get("with", ()):
                     why = f"`cache` here also keeps files that no lockfile hash covers; {ONLY_CACHE}"
                 self.refuse(f"{where}.{key}", LABELS.get(key, "unproven_change"), why)
         else:

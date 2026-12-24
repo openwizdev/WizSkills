@@ -473,6 +473,11 @@ class WorkflowGateTest(unittest.TestCase):
             "install by name": ({steps: steps + "      - run: npm i lib\n"}, {}, 2),
             "install on a second script line": ({steps: "      - run: |\n          npm ci\n          npm --silent add lib\n"}, {}, 2),
             "npm audit reads cached answers": ({steps: steps + "      - run: npm audit signatures\n"}, {}, 2),
+            "install in a one-line step": ({steps: steps + "      - {run: npm i lib}\n"}, {}, 2),
+            "install in an escaped string": ({steps: steps + '      - run: "npm\\x20i lib"\n'}, {}, 2),
+            "install by full path": ({steps: steps + "      - run: /usr/bin/npm i lib\n"}, {}, 2),
+            "install with a named npm": ({steps: steps + "      - run: corepack npm@11 i lib\n"}, {}, 2),
+            "submodules with their own lockfiles": ({"actions/checkout@v4\n": "actions/checkout@v4\n        with:\n          submodules: true\n"}, {}, 2),
             "npm exec": ({steps: steps + "      - run: npm exec lib@latest\n"}, {}, 2),
             "npx downloads a program": ({steps: steps + "      - run: npx lib@latest\n"}, {}, 2),
             "npx names a package": ({steps: steps + "      - run: npx -p lib jest\n"}, {}, 2),
@@ -499,12 +504,13 @@ class WorkflowGateTest(unittest.TestCase):
                 for find, replace in changes.items():
                     self.assertIn(find, old)
                     old = old.replace(find, replace, 1)
+                self.assertEqual(old.count("    steps:\n"), 1)
                 at = old.rindex("      - uses: ") + old[old.rindex("      - uses: "):].index("      - run: ")
                 got, said = self.verdict({CI: old, **files}, old[:at] + CACHE + old[at:])
                 self.assertEqual(got, code, f"catches: a cache that can hand the tests old code, or a safe one refused: {label}: {said}")
 
     def test_shards_are_refused_where_the_whole_run_would_fail(self):
-        lock = lambda version, **extra: {"package-lock.json": npm_lock(name="@playwright/test", version=version, **extra)}
+        lock = lambda version, **extra: {"package-lock.json": npm_lock(name="@playwright/test", version=version, bin={"playwright": "cli.js"}, **extra)}
         cases = {
             "npx jest --ci": ({}, 0),
             "npx vitest run": ({}, 0),
@@ -515,6 +521,9 @@ class WorkflowGateTest(unittest.TestCase):
             "npx playwright test a": ({}, 2),
             "npx playwright test b": ({**lock("1.65.0"), "e2e/package-lock.json": npm_lock(name="playwright", version="1.56.1")}, 2),
             "npx playwright test c": ({**lock("1.65.0"), "pnpm-lock.yaml": "x: 1\n"}, 2),
+            "npx playwright test d": ({"package-lock.json": npm_lock(name="pw", version="1.56.1").replace('"version": "1.56.1"', '"name": "@playwright/test", "version": "1.56.1"'),
+                                       "e2e/package-lock.json": npm_lock(name="playwright", version="1.65.0")}, 2),
+            "npx playwright test e": (lock("1.65.0", drop=("integrity",)), 0),
             "pnpm exec playwright test": (lock("1.65.0"), 2),
             "npx jest --coverage": ({}, 2),
             "npx jest --collectCoverage": ({}, 2),
@@ -536,6 +545,14 @@ class WorkflowGateTest(unittest.TestCase):
                 self.assertEqual(got, code, f"catches: shards that pass where the whole run fails, or safe ones refused: {command}: {said}")
                 if "playwright" in command and code:
                     self.assertIn("1.65.0", said, "catches: a refusal that hides the needed Playwright version")
+
+    def test_an_older_playwright_installed_in_the_job_gets_no_shards(self):
+        old = ("name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+               "      - run: npm i @playwright/test@1.56.1\n      - run: npx playwright test\n")
+        new = old.replace("    steps:\n", "    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n").replace(
+            "playwright test\n", "playwright test --shard=${{ matrix.shard }}/2\n")
+        got, said = self.verdict({CI: old, "pnpm-lock.yaml": None, "package-lock.json": npm_lock(name="@playwright/test", version="1.65.0", bin={"playwright": "cli.js"})}, new)
+        self.assertEqual(got, 2, f"catches: a pinned version the job replaces: {said}")
 
     def test_a_refused_npm_cache_says_what_would_pass(self):
         for label, change in (

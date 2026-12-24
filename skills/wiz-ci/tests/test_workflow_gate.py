@@ -102,6 +102,7 @@ FILES = {
     ".github/workflows/audit.yml": "on: push\njobs:\n  audit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm audit\n",
     ".github/actions/test/action.yml": "runs:\n  using: composite\n  steps:\n    - run: npm test\n      shell: bash\n",
     "package-lock.json": "{}\n",
+    "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
     "package.json": '{"scripts": {"test": "jest"}}\n',
     "jest.config.js": "module.exports = { testTimeout: 5000 }\n",
     "tests/test_a.py": "def test_a():\n    assert slow() == 1\n\n\ndef test_old():\n    assert True\n",
@@ -113,7 +114,7 @@ LINT_JOB = WORKFLOW[WORKFLOW.index("  lint:\n"):WORKFLOW.index("  test:\n")]
 CACHE = """\
       - uses: actions/cache@v4
         with:
-          path: ~/.npm
+          path: ~/.npm/_cacache
           key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
 """
 
@@ -210,12 +211,13 @@ WEAKER = {
         "      - run: make smoke\n        continue-on-error: true\n      - run: npx playwright test --shard=${{ matrix.shard }}/2\n"),
     "shard turns off an earlier step": {CI: WORKFLOW.replace("npx vitest run", "npx vitest run --shard=${{ matrix.part }}/2").replace(
         "  tools:\n    runs-on: ubuntu-latest\n", "  tools:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        part: [1, 2]\n")},
-    "setup cache a later condition reads": edit("          node-version: 20\n", "          node-version: 20\n          cache: npm\n"),
-    "setup cache key written twice": edit("          Cache: ''\n", "          Cache: ''\n          cache: npm\n"),
+    "setup cache a later condition reads": edit("          node-version: 20\n", "          node-version: 20\n          cache: pnpm\n"),
+    "setup cache key written twice": edit("          Cache: ''\n", "          Cache: ''\n          cache: pnpm\n"),
+    "setup cache that keeps programs npx installed": edit("          node-version: 22\n", "          node-version: 22\n          cache: npm\n"),
     "setup cache of packages with no lockfile hash": edit("          python-version: 3.12\n", "          python-version: 3.12\n          cache: pip\n"),
-    "cache keyed on another tool's lockfile": before_test(CACHE.replace("~/.npm", "~/.cargo/registry/cache")),
-    **{f"cache of {folder}": before_test(CACHE.replace("~/.npm", folder))
-       for folder in ("~/.nuget/packages", "~/.cache/pip", "~/.cache/uv", "~/.cache/yarn", "~/go/pkg/mod")},
+    "cache keyed on another tool's lockfile": before_test(CACHE.replace("~/.npm/_cacache", "~/.cargo/registry/cache")),
+    **{f"cache of {folder}": before_test(CACHE.replace("~/.npm/_cacache", folder))
+       for folder in ("~/.npm", "~/.npm/_npx", "~/.nuget/packages", "~/.cache/pip", "~/.cache/uv", "~/.cache/yarn", "~/go/pkg/mod")},
     "timeout on a step whose failure is ignored": edit(
         "        continue-on-error: true\n", "        continue-on-error: true\n        timeout-minutes: 1\n"),
     "timeout raised": edit("timeout-minutes: 15", "timeout-minutes: 60"),
@@ -225,12 +227,12 @@ WEAKER = {
     "step timeout added above the default": edit("      - run: make links\n", "      - run: make links\n        timeout-minutes: 900\n"),
     "early success step": before_test("      - run: exit 0\n"),
     "step that rewrites the tests": before_test("      - run: rm -rf tests\n"),
-    "cache of the checkout": before_test(CACHE.replace("~/.npm", ".")),
-    "cache of test results": before_test(CACHE.replace("~/.npm", ".jest-cache")),
-    "cache of go test results": before_test(CACHE.replace("~/.npm", "~/.cache/go-build")),
-    "cache of installed code": before_test(CACHE.replace("~/.npm", "node_modules")),
-    "cache path climbing out": before_test(CACHE.replace("~/.npm", "~/.npm/../work")),
-    "cache path list with the checkout": before_test(CACHE.replace("path: ~/.npm", "path: |\n            ~/.npm\n            tests")),
+    "cache of the checkout": before_test(CACHE.replace("~/.npm/_cacache", ".")),
+    "cache of test results": before_test(CACHE.replace("~/.npm/_cacache", ".jest-cache")),
+    "cache of go test results": before_test(CACHE.replace("~/.npm/_cacache", "~/.cache/go-build")),
+    "cache of installed code": before_test(CACHE.replace("~/.npm/_cacache", "node_modules")),
+    "cache path climbing out": before_test(CACHE.replace("~/.npm/_cacache", "~/.npm/_cacache/../../work")),
+    "cache path list with the checkout": before_test(CACHE.replace("path: ~/.npm/_cacache", "path: |\n            ~/.npm/_cacache\n            tests")),
     "cache from another publisher": before_test(CACHE.replace("actions/cache", "someone/cache")),
     "cache at an unknown commit": before_test(CACHE.replace("@v4", "@" + "a" * 40)),
     "cache step with an id": before_test(CACHE.replace("        with:", "        id: cache\n        with:", 1)),
@@ -267,15 +269,15 @@ SAFE = {
     "download cache step": before_test(CACHE),
     "named cache step with restore keys": before_test(CACHE.replace("      - uses:", "      - name: Cache npm\n        uses:")
                                                       + "          restore-keys: npm-${{ runner.os }}-\n"),
-    "cache path list": before_test(CACHE.replace("path: ~/.npm", "path: |\n            ~/.npm\n            ~/.cache/ms-playwright")),
-    "setup-node cache": edit("          node-version: 22\n", "          node-version: 22\n          cache: npm\n"),
+    "cache path list": before_test(CACHE.replace("path: ~/.npm/_cacache", "path: |\n            ~/.npm/_cacache\n            ~/.cache/ms-playwright")),
+    "setup-node cache": edit("          node-version: 22\n", "          node-version: 22\n          cache: pnpm\n"),
     "step timeout lowered": edit("timeout-minutes: 9", "timeout-minutes: 5"),
     "step timeout added": edit("      - run: npm test\n", "      - run: npm test\n        timeout-minutes: 10\n"),
     "timeout lowered and cache added": edit(
         "      # zizmor: ignore[docs]\n      - run: make docs\n      - run: make links\n      - run: make spelling\n        timeout-minutes: 9\n",
         CACHE + "      # zizmor: ignore[docs]\n      - run: make docs\n      - run: make links\n      - run: make spelling\n        timeout-minutes: 5\n"),
     "cache step with a version comment": before_test(CACHE.replace("cache@v4", "cache@v4 # v4.2.0")),
-    "cache path with a slash and quoted names": before_test(CACHE.replace("~/.npm", "~/.npm/").replace(
+    "cache path with a slash and quoted names": before_test(CACHE.replace("~/.npm/_cacache", "~/.npm/_cacache/").replace(
         "      - uses: actions/cache@v4\n", "      - name: 'Cache: npm & browsers'\n        uses: \"actions/cache@v4\"\n")),
     "quoted cache key": before_test(CACHE.replace("key: npm-", 'key: "npm-').replace(") }}\n", ") }}\"\n")),
     "full shard set": shard(),
@@ -399,13 +401,32 @@ class WorkflowGateTest(unittest.TestCase):
             self.assertEqual(project.check().returncode, 2, "catches: a test submodule moved to an older commit")
 
     def test_a_lockfile_that_names_local_packages_gets_no_cache(self):
-        for source in ("file:../feed/lib-1.0.0.tgz", "http://localhost:4873/lib/-/lib-1.0.0.tgz"):
+        for source in ("file:../feed/lib-1.0.0.tgz", "http://localhost:4873/lib/-/lib-1.0.0.tgz", "http://verdaccio:4873/lib/-/lib-1.0.0.tgz",
+                       "https://registry.npmjs.org.example.com/lib/-/lib-1.0.0.tgz"):
             for name in ("package-lock.json", "tools/package-lock.json"):
                 with self.subTest(source=source, lockfile=name), tempfile.TemporaryDirectory() as tmp:
                     project = Project(tmp, {**FILES, name: json.dumps({"packages": {"node_modules/lib": {"resolved": source}}})})
                     for change in (CACHE, None):
                         project.branch("exp", before_test(change) if change else SAFE["setup-node cache"])
                         self.assertEqual(project.check().returncode, 2, "catches: a cache handing tests an old local package")
+
+    def test_a_base_branch_that_moved_is_checked_as_it_is_now(self):
+        weaker = FILES["package-lock.json"].replace("{}", '{"packages": {"node_modules/lib": {"resolved": "file:lib.tgz"}}}')
+        public = json.dumps({"packages": {"node_modules/lib": {"resolved": "https://registry.npmjs.org/lib/-/lib-1.0.0.tgz"}}})
+        for label, name, text, code in (
+            ("local package", "package-lock.json", weaker, 2),
+            ("same workflow", CI, WORKFLOW.replace("      - run: npm ci\n", "      - run: npm ci --offline\n"), 2),
+            ("public package", "package-lock.json", public, 0),
+        ):
+            with self.subTest(moved=label), tempfile.TemporaryDirectory() as tmp:
+                project = Project(tmp)
+                project.branch("exp", before_test(CACHE))
+                project.git("checkout", "-q", "main")
+                project.write(name, text)
+                project.commit()
+                project.publish()
+                project.git("checkout", "-q", "exp")
+                self.assertEqual(project.check().returncode, code, "catches: a check against a base branch that has moved on")
 
     def test_protected_paths_come_from_the_base_commit(self):
         with tempfile.TemporaryDirectory() as tmp:

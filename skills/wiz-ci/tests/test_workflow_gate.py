@@ -61,6 +61,25 @@ jobs:
         with:
           name: results
           overwrite: true
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        id: node
+        with:
+          node-version: 20
+      - run: make tools
+        if: steps.node.outputs.cache-hit != 'true'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: 3.12
+      - uses: actions/setup-node@v4
+        with:
+          Cache: ''
+      - run: make once
+        if: strategy.job-total == 1
+      - run: npx vitest run
   docs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -189,6 +208,14 @@ WEAKER = {
         "  e2e:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make smoke\n        continue-on-error: true\n      - run: npx playwright test\n",
         "  e2e:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n"
         "      - run: make smoke\n        continue-on-error: true\n      - run: npx playwright test --shard=${{ matrix.shard }}/2\n"),
+    "shard turns off an earlier step": {CI: WORKFLOW.replace("npx vitest run", "npx vitest run --shard=${{ matrix.part }}/2").replace(
+        "  tools:\n    runs-on: ubuntu-latest\n", "  tools:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        part: [1, 2]\n")},
+    "setup cache a later condition reads": edit("          node-version: 20\n", "          node-version: 20\n          cache: npm\n"),
+    "setup cache key written twice": edit("          Cache: ''\n", "          Cache: ''\n          cache: npm\n"),
+    "setup cache of packages with no lockfile hash": edit("          python-version: 3.12\n", "          python-version: 3.12\n          cache: pip\n"),
+    "cache keyed on another tool's lockfile": before_test(CACHE.replace("~/.npm", "~/.cargo/registry/cache")),
+    **{f"cache of {folder}": before_test(CACHE.replace("~/.npm", folder))
+       for folder in ("~/.nuget/packages", "~/.cache/pip", "~/.cache/uv", "~/.cache/yarn", "~/go/pkg/mod")},
     "timeout on a step whose failure is ignored": edit(
         "        continue-on-error: true\n", "        continue-on-error: true\n        timeout-minutes: 1\n"),
     "timeout raised": edit("timeout-minutes: 15", "timeout-minutes: 60"),
@@ -248,6 +275,8 @@ SAFE = {
         "      # zizmor: ignore[docs]\n      - run: make docs\n      - run: make links\n      - run: make spelling\n        timeout-minutes: 9\n",
         CACHE + "      # zizmor: ignore[docs]\n      - run: make docs\n      - run: make links\n      - run: make spelling\n        timeout-minutes: 5\n"),
     "cache step with a version comment": before_test(CACHE.replace("cache@v4", "cache@v4 # v4.2.0")),
+    "cache path with a slash and quoted names": before_test(CACHE.replace("~/.npm", "~/.npm/").replace(
+        "      - uses: actions/cache@v4\n", "      - name: 'Cache: npm & browsers'\n        uses: \"actions/cache@v4\"\n")),
     "quoted cache key": before_test(CACHE.replace("key: npm-", 'key: "npm-').replace(") }}\n", ") }}\"\n")),
     "full shard set": shard(),
     "full shard set as a list": shard(values="\n          - 1\n          - 2", of="2"),
@@ -271,7 +300,7 @@ class Project:
         for name, text in files.items():
             self.write(name, text)
         self.commit()
-        self.git("remote", "add", "origin", ".")
+        self.git("remote", "add", "origin", "https://github.com/example/repo.git")
         self.publish()
 
     def publish(self, branch="main"):
@@ -368,6 +397,15 @@ class WorkflowGateTest(unittest.TestCase):
             project.git("config", "diff.ignoreSubmodules", "all")
             project.write(".gitmodules", '[submodule "spec"]\n\tpath = spec\n\turl = .\n\tignore = all\n')
             self.assertEqual(project.check().returncode, 2, "catches: a test submodule moved to an older commit")
+
+    def test_a_lockfile_that_names_local_packages_gets_no_cache(self):
+        for source in ("file:../feed/lib-1.0.0.tgz", "http://localhost:4873/lib/-/lib-1.0.0.tgz"):
+            for name in ("package-lock.json", "tools/package-lock.json"):
+                with self.subTest(source=source, lockfile=name), tempfile.TemporaryDirectory() as tmp:
+                    project = Project(tmp, {**FILES, name: json.dumps({"packages": {"node_modules/lib": {"resolved": source}}})})
+                    for change in (CACHE, None):
+                        project.branch("exp", before_test(change) if change else SAFE["setup-node cache"])
+                        self.assertEqual(project.check().returncode, 2, "catches: a cache handing tests an old local package")
 
     def test_protected_paths_come_from_the_base_commit(self):
         with tempfile.TemporaryDirectory() as tmp:

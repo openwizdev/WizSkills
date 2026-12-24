@@ -324,9 +324,12 @@ class WizCiTest(unittest.TestCase):
             project.publish("ci/a")
             moved = run_cli(approve)
             self.assertEqual(moved.returncode, 2, "catches: yes to one commit opening a branch that moved to another")
-            self.assertFalse(body_out.exists())
             project.git("reset", "-q", "--hard", head)
             project.publish("ci/a")
+            project.git("remote", "set-url", "origin", "https://github.com/someone/repo.git")
+            self.assertEqual(run_cli(approve).returncode, 2, "catches: opening the draft on a repository that was never checked")
+            project.git("remote", "set-url", "origin", "https://github.com/example/repo.git")
+            self.assertFalse(body_out.exists(), "catches: a refused draft writing its body")
             opened = run_cli(approve)
             self.assertEqual(opened.returncode, 0, f"catches: exact yes + matching preview_id failed: {opened.stderr}")
             odata = json.loads(opened.stdout)
@@ -409,6 +412,9 @@ class WizCiTest(unittest.TestCase):
             stale = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--preview-id", preview["preview_id"]])
             self.assertEqual(stale.returncode, 2, "catches: R8 yes to one strategy approving another title")
 
+            picked = json.loads(self.candidate(ledger, "ci/picked", 40, first, attempts=True, change={"attempt": 4}, seconds=(70,)).stdout)
+            self.assertIn("missing_attempts", picked["reasons"], "catches: slow attempts left out of the measurement")
+
             again = run_cli(["baseline", "--workflow", "CI", "--limit", "3", "--max-experiments", "9", "--ledger", str(ledger)],
                             stdin_text=json.dumps([make_run(i, 200, ["t1", "t2"]) for i in (91, 92, 93)]))
             self.assertEqual(again.returncode, 2, "catches: a baseline or limit changed after experiments")
@@ -472,6 +478,8 @@ class WizCiTest(unittest.TestCase):
                 ("experiment without id", {"experiments": [{"branch": "b", "runs": []}]}),
                 ("changes null", {"diff_checks": {head: {"ok": True, "changes": None, "base_sha": "b" * 40}}}),
                 ("run_ids", {"baseline": {**good["baseline"], "run_ids": 7}}),
+                ("median too small", {"baseline": {**good["baseline"], "median_seconds": 1e-30}}),
+                ("broken text", {"models": "\ud800"}),
                 ("durations", {"baseline": {**good["baseline"], "durations_seconds": 7}}),
             ):
                 ledger.write_text(json.dumps({**good, "experiments": [], **broken}), encoding="utf-8")
@@ -487,3 +495,22 @@ class WizCiTest(unittest.TestCase):
             ):
                 with self.subTest(candidate=label):
                     self.assertNotIn("Traceback", res.stderr, f"catches: a malformed {label} ending in a traceback")
+
+    def test_yes_covers_only_a_change_checked_against_the_repository_it_opens_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, ledger = self.climb(tmp)
+            project.git("remote", "add", "fork", "https://github.com/someone/repo.git")
+            project.branch("weak", edit("run: npm test\n", "run: npm test || true\n"))
+            project.git("update-ref", "refs/remotes/fork/main", "HEAD")
+            project.git("checkout", "-q", "-b", "ci/x")
+            text = (project.root / CI).read_text(encoding="utf-8")
+            project.write(CI, text.replace("      - run: npm ci\n", CACHE + "      - run: npm ci\n", 2).replace(CACHE, "", 1))
+            head = project.commit()
+            forked = run_cli(["check-diff", "--repo", str(project.root), "--base", "fork/main", "--head", "ci/x", "--ledger", str(ledger)])
+            self.assertEqual(forked.returncode, 0, forked.stdout + forked.stderr)
+            self.assertTrue(json.loads(self.candidate(ledger, "ci/x", 10, head).stdout)["kept"])
+            project.publish("ci/x")
+            draft = ["draft-pr", "--ledger", str(ledger), "--repo", "example/repo", "--checkout", str(project.root)]
+            pid = json.loads(run_cli(draft).stdout)["preview_id"]
+            opened = run_cli([*draft, "--confirm", "yes", "--preview-id", pid])
+            self.assertEqual(opened.returncode, 2, "catches: a weaker check hidden by checking against a fork")

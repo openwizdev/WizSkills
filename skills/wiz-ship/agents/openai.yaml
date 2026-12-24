@@ -1,3 +1,3 @@
 interface:
   display_name: "Wiz Ship"
-  short_description: "Building pull requests from a spec (not available yet)"
+  short_description: "Ship a spec to parallel pull requests behind one yes/no consent card"

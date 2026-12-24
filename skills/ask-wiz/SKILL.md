@@ -63,8 +63,8 @@ Done when the user has one named recommendation with its start words, and nothin
 | `close-the-loop` | Recap each pillar and close every ask, promise, decision and question, sending nothing |
 | `wiz` | Start a task from `/wiz`: do a quick fix directly, offer a fleet card on three or more files, or search the market if available |
 | `wiz-ci` | Unavailable. Do not recommend this placeholder. |
-| `wiz-hunt` | Unavailable. Do not recommend this placeholder. |
-| `wiz-review` | Unavailable. Do not recommend this placeholder. |
+| `wiz-hunt` | Find bugs in code you choose, read-only |
+| `wiz-review` | Review a pull request with other models |
 | `wiz-ship` | Unavailable. Do not recommend this placeholder. |
 | `ghost` | Set up ghost text and keep a phrase change only when the bench does not drop |
 | `ask-wiz` | Choose a skill or flow when unsure, started by the user |

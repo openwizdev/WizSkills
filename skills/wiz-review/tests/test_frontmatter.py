@@ -13,12 +13,12 @@ class WizReviewFrontmatterTest(unittest.TestCase):
         self.assertTrue(skill.is_file(), "catches: missing SKILL.md for wiz-review")
         text = skill.read_text(encoding="utf-8")
         match = re.match(
-            r"\A---\nname: wiz-review\ndescription: ([^\n]+)\nmetadata:\n  version: 0\.1\.0\n---\n",
+            r"\A---\nname: wiz-review\ndescription: ([^\n]+)\nmetadata:\n  version: [0-9]+\.[0-9]+\.[0-9]+\n---\n",
             text,
         )
         self.assertIsNotNone(
             match,
-            "catches: frontmatter drifts from name, description, metadata.version 0.1.0",
+            "catches: frontmatter drifts from name, description, metadata.version",
         )
         raw_desc = match.group(1).strip()
         desc = raw_desc[1:-1] if len(raw_desc) >= 2 and raw_desc[0] == raw_desc[-1] and raw_desc[0] in "\"'" else raw_desc

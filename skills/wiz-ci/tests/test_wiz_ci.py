@@ -514,3 +514,24 @@ class WizCiTest(unittest.TestCase):
             pid = json.loads(run_cli(draft).stdout)["preview_id"]
             opened = run_cli([*draft, "--confirm", "yes", "--preview-id", pid])
             self.assertEqual(opened.returncode, 2, "catches: a weaker check hidden by checking against a fork")
+
+    def test_a_path_the_user_protects_stays_protected_for_the_whole_climb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, ledger = self.climb(tmp)
+            head = project.branch("ci/x", before_test(CACHE))
+            self.assertEqual(project.check("--ledger", str(ledger), "--protected-path", CI).returncode, 2)
+            self.assertEqual(project.check("--ledger", str(ledger)).returncode, 2, "catches: a second check without the flag forgetting the path")
+            out = json.loads(self.candidate(ledger, "ci/x", 10, head).stdout)
+            self.assertEqual(out["reasons"], ["diff_gate"])
+
+    def test_the_approved_draft_names_the_commit_to_compare(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, ledger = self.climb(tmp)
+            head = project.branch("ci/x", before_test(CACHE))
+            self.assertEqual(project.check("--ledger", str(ledger)).returncode, 0)
+            self.assertTrue(json.loads(self.candidate(ledger, "ci/x", 10, head).stdout)["kept"])
+            project.publish("ci/x")
+            draft = ["draft-pr", "--ledger", str(ledger), "--repo", "example/repo", "--checkout", str(project.root)]
+            pid = json.loads(run_cli(draft).stdout)["preview_id"]
+            out = json.loads(run_cli([*draft, "--confirm", "yes", "--preview-id", pid]).stdout)
+            self.assertEqual(out.get("expected_head"), head, "catches: no way to see that the branch moved after the last fetch")

@@ -31,6 +31,8 @@ class WizCiFrontmatterTest(unittest.TestCase):
             "--base <remote>/<base branch> --head <experiment branch> --ledger",
             "git fetch <remote>",
             "--checkout",
+            "headRefOid",
+            "What it cannot see",
             "`Push <branch> to <remote>",
             "\"runs\": [the saved attempts]",
             "never pass the gate",

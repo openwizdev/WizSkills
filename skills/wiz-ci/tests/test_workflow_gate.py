@@ -97,17 +97,27 @@ jobs:
     steps:
       - run: test "${{ contains(needs.*.result, 'failure') }}" = false
 """
+
+
+def npm_lock(name="lib", version="1.0.0", drop=(), **extra):
+    entry = {"version": version, "resolved": f"https://registry.npmjs.org/{name}/-/x-{version}.tgz", "integrity": "sha512-x", **extra}
+    entry = {key: value for key, value in entry.items() if key not in drop}
+    tool = {"version": "30.0.0", "resolved": "https://registry.npmjs.org/jest/-/jest-30.0.0.tgz", "integrity": "sha512-x", "bin": {"jest": "bin/jest.js"}}
+    packages = {"": {"name": "app"}, "web": {"version": "1.0.0"}, "node_modules/web": {"resolved": "web", "link": True}, "node_modules/jest": tool}
+    return json.dumps({"lockfileVersion": 3, "packages": {**packages, f"node_modules/{name}": entry}})
+
+
 FILES = {
     CI: WORKFLOW,
     ".github/workflows/audit.yml": "on: push\njobs:\n  audit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm audit\n",
     ".github/actions/test/action.yml": "runs:\n  using: composite\n  steps:\n    - run: npm test\n      shell: bash\n",
-    "package-lock.json": "{}\n",
+    "package-lock.json": npm_lock(),
     "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
     "package.json": '{"scripts": {"test": "jest"}}\n',
     "jest.config.js": "module.exports = { testTimeout: 5000 }\n",
     "tests/test_a.py": "def test_a():\n    assert slow() == 1\n\n\ndef test_old():\n    assert True\n",
     "tests/a.test.js": "it('a', () => { expect(1).toBe(1) })\n",
-    "docs/agents/fleet.md": "## Protected paths\n\n* `one.json` and `two.json`\n1. `.github/workflows/release.yml`\n",
+    "docs/agents/fleet.md": "## Protected paths\n\n- `one.json` and `two.json`\n- `.github/workflows/release.yml`\n",
     ".github/workflows/release.yml": "on: push\njobs:\n  release:\n    runs-on: ubuntu-latest\n    timeout-minutes: 30\n    steps:\n      - run: make\n",
 }
 LINT_JOB = WORKFLOW[WORKFLOW.index("  lint:\n"):WORKFLOW.index("  test:\n")]
@@ -213,11 +223,13 @@ WEAKER = {
         "  tools:\n    runs-on: ubuntu-latest\n", "  tools:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        part: [1, 2]\n")},
     "setup cache a later condition reads": edit("          node-version: 20\n", "          node-version: 20\n          cache: pnpm\n"),
     "setup cache key written twice": edit("          Cache: ''\n", "          Cache: ''\n          cache: pnpm\n"),
+    "setup cache of the pnpm store": edit("          node-version: 22\n", "          node-version: 22\n          cache: pnpm\n"),
+    "cache path list with a browser folder": before_test(CACHE.replace("path: ~/.npm/_cacache", "path: |\n            ~/.npm/_cacache\n            ~/.cache/ms-playwright")),
     "setup cache that keeps programs npx installed": edit("          node-version: 22\n", "          node-version: 22\n          cache: npm\n"),
     "setup cache of packages with no lockfile hash": edit("          python-version: 3.12\n", "          python-version: 3.12\n          cache: pip\n"),
     "cache keyed on another tool's lockfile": before_test(CACHE.replace("~/.npm/_cacache", "~/.cargo/registry/cache")),
     **{f"cache of {folder}": before_test(CACHE.replace("~/.npm/_cacache", folder))
-       for folder in ("~/.npm", "~/.npm/_npx", "~/.nuget/packages", "~/.cache/pip", "~/.cache/uv", "~/.cache/yarn", "~/go/pkg/mod")},
+       for folder in ("~/.npm", "~/.npm/_npx", "~/.cache/ms-playwright", "~/.cache/Cypress", "~/.nuget/packages", "~/.cache/pip", "~/.cache/uv", "~/.cache/yarn", "~/go/pkg/mod")},
     "timeout on a step whose failure is ignored": edit(
         "        continue-on-error: true\n", "        continue-on-error: true\n        timeout-minutes: 1\n"),
     "timeout raised": edit("timeout-minutes: 15", "timeout-minutes: 60"),
@@ -269,8 +281,7 @@ SAFE = {
     "download cache step": before_test(CACHE),
     "named cache step with restore keys": before_test(CACHE.replace("      - uses:", "      - name: Cache npm\n        uses:")
                                                       + "          restore-keys: npm-${{ runner.os }}-\n"),
-    "cache path list": before_test(CACHE.replace("path: ~/.npm/_cacache", "path: |\n            ~/.npm/_cacache\n            ~/.cache/ms-playwright")),
-    "setup-node cache": edit("          node-version: 22\n", "          node-version: 22\n          cache: pnpm\n"),
+    "cache path list": before_test(CACHE.replace("path: ~/.npm/_cacache", "path: |\n            ~/.npm/_cacache")),
     "step timeout lowered": edit("timeout-minutes: 9", "timeout-minutes: 5"),
     "step timeout added": edit("      - run: npm test\n", "      - run: npm test\n        timeout-minutes: 10\n"),
     "timeout lowered and cache added": edit(
@@ -300,7 +311,8 @@ class Project:
         self.git("config", "user.email", "t@example.com")
         self.git("config", "diff.noprefix", "true")
         for name, text in files.items():
-            self.write(name, text)
+            if text is not None:
+                self.write(name, text)
         self.commit()
         self.git("remote", "add", "origin", "https://github.com/example/repo.git")
         self.publish()
@@ -408,14 +420,12 @@ class WorkflowGateTest(unittest.TestCase):
                        "https://registry.npmjs.org.example.com/lib/-/lib-1.0.0.tgz"):
             for name in ("package-lock.json", "tools/package-lock.json"):
                 with self.subTest(source=source, lockfile=name), tempfile.TemporaryDirectory() as tmp:
-                    project = Project(tmp, {**FILES, name: json.dumps({"packages": {"node_modules/lib": {"resolved": source}}})})
-                    for change in (CACHE, None):
-                        project.branch("exp", before_test(change) if change else SAFE["setup-node cache"])
-                        self.assertEqual(project.check().returncode, 2, "catches: a cache handing tests an old local package")
+                    project = Project(tmp, {**FILES, name: npm_lock(resolved=source)})
+                    project.branch("exp", before_test(CACHE))
+                    self.assertEqual(project.check().returncode, 2, "catches: a cache handing tests an old local package")
 
     def test_a_base_branch_that_moved_is_checked_as_it_is_now(self):
-        weaker = FILES["package-lock.json"].replace("{}", '{"packages": {"node_modules/lib": {"resolved": "file:lib.tgz"}}}')
-        public = json.dumps({"packages": {"node_modules/lib": {"resolved": "https://registry.npmjs.org/lib/-/lib-1.0.0.tgz"}}})
+        weaker, public = npm_lock(resolved="file:lib.tgz"), npm_lock(version="1.0.1")
         for label, name, text, code in (
             ("local package", "package-lock.json", weaker, 2),
             ("same workflow", CI, WORKFLOW.replace("      - run: npm ci\n", "      - run: npm ci --offline\n"), 2),
@@ -440,6 +450,128 @@ class WorkflowGateTest(unittest.TestCase):
                 with self.subTest(repo=repo):
                     res = run_cli(["check-diff", "--repo", repo, "--base", "origin/main", "--head", "exp"])
                     self.assertEqual(json.loads(res.stdout)["violations"], ["protected_path"], "catches: protection read from the working tree")
+
+    def verdict(self, files, new):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Project(tmp, {**FILES, **files})
+            project.branch("exp", {CI: new})
+            res = project.check()
+            return res.returncode, res.stdout + res.stderr
+
+    def test_a_cache_passes_only_where_a_hash_covers_everything_npm_reads(self):
+        steps = "      - run: npm ci\n      - run: npm test\n"
+        shared = ("name: V\non: push\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+                  + CACHE.replace("        with:", "        id: npm\n        with:", 1)
+                  + "      - run: npm audit signatures\n        if: steps.npm.outputs.cache-hit != 'true'\n")
+        cases = {
+            "plain": ({}, {}, 0),
+            "npx runs a program the lockfile installs": ({steps: steps + "      - run: npx jest --ci\n"}, {}, 0),
+            "the public registry named": ({"      - uses: actions/checkout@v4\n": "      - uses: actions/checkout@v4\n      - uses: actions/setup-node@v4\n        with:\n          registry-url: https://registry.npmjs.org\n"}, {}, 0),
+            "old latest": ({steps: "      - run: npm install --no-save --prefer-offline lib@latest\n"}, {}, 2),
+            "offline set in env": ({"jobs:\n": "env:\n  npm_config_prefer_offline: true\njobs:\n"}, {}, 2),
+            "offline in a package script": ({}, {"package.json": '{"scripts": {"test": "npm i --prefer-offline lib"}}'}, 2),
+            "install by name": ({steps: steps + "      - run: npm i lib\n"}, {}, 2),
+            "install on a second script line": ({steps: "      - run: |\n          npm ci\n          npm --silent add lib\n"}, {}, 2),
+            "npm exec": ({steps: steps + "      - run: npm exec lib@latest\n"}, {}, 2),
+            "npx downloads a program": ({steps: steps + "      - run: npx lib@latest\n"}, {}, 2),
+            "npx names a package": ({steps: steps + "      - run: npx -p lib jest\n"}, {}, 2),
+            "npx before the install": ({steps: "      - run: npx jest\n" + steps}, {}, 2),
+            "registry set in the job": ({"    steps:\n": "    env:\n      npm_config_registry: http://localhost:4873\n    steps:\n"}, {}, 2),
+            "registry in setup-node": ({"      - uses: actions/checkout@v4\n": "      - uses: actions/checkout@v4\n      - uses: actions/setup-node@v4\n        with:\n          registry-url: http://localhost:4873\n"}, {}, 2),
+            "project npm settings": ({}, {".npmrc": "x=1\n"}, 2),
+            "other settings file": ({steps: "      - run: cp ci/npmrc ~/x\n" + steps}, {}, 2),
+            "no hash": ({}, {"package-lock.json": npm_lock(drop=("integrity",))}, 2),
+            "no address": ({}, {"package-lock.json": npm_lock(drop=("resolved",))}, 2),
+            "neither, in a second lockfile": ({}, {"tools/package-lock.json": npm_lock(drop=("integrity", "resolved"))}, 2),
+            "lockfile without a package list": ({}, {"package-lock.json": "{}\n"}, 2),
+            "broken lockfile": ({}, {"package-lock.json": "{"}, 2),
+            "lockfile entry of the wrong shape": ({}, {"package-lock.json": '{"packages": {"node_modules/lib": 1}}'}, 2),
+            "another repository checked out": ({steps: "      - uses: actions/checkout@v4\n        with:\n          repository: a/b\n          path: b\n" + steps}, {}, 2),
+            "a cache hit switches off a check elsewhere": ({}, {".github/workflows/verify.yml": shared}, 2),
+            **{f"runs on {trigger}": ({"on: [push, pull_request]\n": f"on:\n  {trigger}:\n"}, {}, 2)
+               for trigger in ("workflow_call", "pull_request_target", "release", "workflow_run")},
+        }
+        base = "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n" + steps
+        for label, (changes, files, code) in cases.items():
+            with self.subTest(case=label):
+                old = base
+                for find, replace in changes.items():
+                    self.assertIn(find, old)
+                    old = old.replace(find, replace, 1)
+                at = old.rindex("      - uses: ") + old[old.rindex("      - uses: "):].index("      - run: ")
+                got, said = self.verdict({CI: old, **files}, old[:at] + CACHE + old[at:])
+                self.assertEqual(got, code, f"catches: a cache that can hand the tests old code, or a safe one refused: {label}: {said}")
+
+    def test_shards_are_refused_where_the_whole_run_would_fail(self):
+        lock = lambda version, **extra: {"package-lock.json": npm_lock(name="@playwright/test", version=version, **extra)}
+        cases = {
+            "npx jest --ci": ({}, 0),
+            "npx vitest run": ({}, 0),
+            "npx playwright test --grep @smoke": (lock("1.65.0"), 0),
+            "npx playwright test": (lock("2.0.1"), 0),
+            "npx playwright test --reporter=line": (lock("1.64.1"), 2),
+            "npx playwright test --workers=1": (lock("1.65.0-beta"), 2),
+            "npx playwright test a": ({}, 2),
+            "npx playwright test b": ({**lock("1.65.0"), "e2e/package-lock.json": npm_lock(name="playwright", version="1.56.1")}, 2),
+            "npx playwright test c": ({**lock("1.65.0"), "pnpm-lock.yaml": "x: 1\n"}, 2),
+            "pnpm exec playwright test": (lock("1.65.0"), 2),
+            "npx jest --coverage": ({}, 2),
+            "npx jest --collectCoverage": ({}, 2),
+            "npx jest --collect-coverage": ({}, 2),
+            "npx jest --no-cache --coverage-reporters=text": ({}, 2),
+            "npx vitest run --coverage.enabled --coverage.thresholds.lines=85": ({}, 2),
+            "npx jest --passWithNoTests=true": ({}, 2),
+            "npx jest -i": ({"jest.config.js": "module.exports = { coverageThreshold: { global: { lines: 85 } } }\n"}, 2),
+            "npx vitest run a": ({"web/vitest.config.ts": "export default { test: { coverage: { enabled: true, thresholds: { lines: 85 } } } }\n"}, 2),
+        }
+        for command, (files, code) in cases.items():
+            with self.subTest(command=command):
+                old = ("name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+                       f"      - run: npm ci\n      - run: {command}\n")
+                new = old.replace("    steps:\n", "    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n").replace(
+                    command + "\n", command + " --shard=${{ matrix.shard }}/2\n")
+                files = {"pnpm-lock.yaml": None, **files}
+                got, said = self.verdict({CI: old, **files}, new)
+                self.assertEqual(got, code, f"catches: shards that pass where the whole run fails, or safe ones refused: {command}: {said}")
+                if "playwright" in command and code:
+                    self.assertIn("1.65.0", said, "catches: a refusal that hides the needed Playwright version")
+
+    def test_a_refused_npm_cache_says_what_would_pass(self):
+        for label, change in (
+            ("setup-node", edit("          node-version: 22\n", "          node-version: 22\n          cache: npm\n")),
+            ("whole folder", before_test(CACHE.replace("~/.npm/_cacache", "~/.npm"))),
+        ):
+            with self.subTest(refused=label), tempfile.TemporaryDirectory() as tmp:
+                project = Project(tmp)
+                project.branch("exp", change)
+                said = " ".join(json.loads(project.check().stdout)["details"])
+                for part in ("actions/cache", "~/.npm/_cacache", "hashFiles('package-lock.json')"):
+                    self.assertIn(part, said, "catches: a refusal with no way forward")
+
+    def test_protected_paths_are_read_the_way_the_fleet_reads_them(self):
+        change = before_test(CACHE)
+        for label, fleet, violations in (
+            ("double star", "## Protected paths\n\n- `.github/workflows/**/ci.yml`\n", ["protected_path"]),
+            ("leading double star", "## Protected paths\n\n- `**/.github/workflows/`\n", ["protected_path"]),
+            ("two spaces", "##  Protected paths\n\n- `.github/workflows/ci.yml`\n", ["protected_path"]),
+            ("in a sentence", "## Protected paths\n\nNever `.github/workflows/ci.yml`.\n\n- `x`\n", ["protected_path"]),
+            ("none", "## Protected paths\n\nNone.\n", []),
+            ("no backticks", "## Protected paths\n\n- .github/workflows/ci.yml\n", None),
+            ("other bullet", "## Protected paths\n\n* `.github/workflows/ci.yml`\n", None),
+            ("smaller heading", "### Protected paths\n\n- `.github/workflows/ci.yml`\n", None),
+            ("two sections", "## Protected paths\n\n- `a`\n\n## Protected paths\n\n- `b`\n", None),
+            ("empty", "## Protected paths\n", None),
+            ("no section", "# Fleet\n", None),
+        ):
+            with self.subTest(fleet=label), tempfile.TemporaryDirectory() as tmp:
+                project = Project(tmp, {**FILES, "docs/agents/fleet.md": fleet})
+                project.branch("exp", change)
+                res = project.check()
+                if violations is None:
+                    self.assertEqual((res.returncode, res.stdout), (2, ""), "catches: an unreadable protected list treated as empty")
+                    self.assertIn("rotected path", res.stderr)
+                else:
+                    self.assertEqual(json.loads(res.stdout)["violations"], violations, "catches: a protected path the fleet honours left open")
 
     def test_text_that_is_not_a_whole_change_is_never_approved(self):
         with tempfile.TemporaryDirectory() as tmp:

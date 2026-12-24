@@ -26,15 +26,17 @@ GATES_INIT = Path(__file__).resolve().parents[2] / 'launch-fleet' / 'scripts' / 
 HOST_RE = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
 SPEC_RE = re.compile(r'^[1-9][0-9]{0,9}$')
 INT_RE = re.compile(r'^(?:0|[1-9][0-9]*)$')
+REPO_RE = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')
 SEP_CELL_RE = re.compile(r'^:?-{3,}:?$')
 START_LINE_RE = re.compile(r'^start #([1-9][0-9]{0,8}): ')
 HOLD_LINE_RE = re.compile(r'^look #([1-9][0-9]{0,8}): start held by (gate tempo: .*)$')
 ANY_HOLD_RE = re.compile(r'^look #([1-9][0-9]{0,8}): start held by (.*)$')
 
+TOKEN_GLOB = '*token*'
 SECRET_GLOBS = (
     '.env*',
     '*credentials*',
-    '*token*',
+    TOKEN_GLOB,
     '*.pem',
     '*.key',
     '*.p12',
@@ -59,6 +61,8 @@ PROVIDER_FAMILY = {
     'antigravity': 'gemini',
 }
 
+OLDER_TABLES = ('builder', *(f'reviewer for {family}-built' for family in PROVIDER_FAMILY.values()))
+
 PASSTHROUGH_ENV = (
     'PATH',
     'HOME',
@@ -73,6 +77,8 @@ PASSTHROUGH_ENV = (
     'LAUNCH_FLEET_TEMPO_MAX_AGE',
     'GH_REPO',
 )
+
+TEMPO_STATE_FILES = ('runs.json', 'costs.jsonl', 'tempo/costs.jsonl', 'tempo/events.jsonl')
 
 TEMPO_PATH_ENV_KEYS = (
     'XDG_STATE_HOME',
@@ -94,7 +100,10 @@ def strict_json_loads(text):
             out[key] = value
         return out
 
-    return json.loads(text, object_pairs_hook=no_dups)
+    try:
+        return json.loads(text, object_pairs_hook=no_dups)
+    except RecursionError as err:
+        raise ValueError('JSON is nested too deeply') from err
 
 
 def positive_float(raw):
@@ -121,27 +130,38 @@ def sanitize_one_line(text):
     return re.sub(r'[\x00-\x1f\x7f]+', ' ', str(text)).strip()
 
 
-def matches_secret_name(name):
+def matches_secret_name(name, globs=SECRET_GLOBS):
     lower = name.lower()
-    return any(fnmatch.fnmatchcase(lower, pattern) for pattern in SECRET_GLOBS)
+    return any(fnmatch.fnmatchcase(lower, pattern) for pattern in globs)
+
+
+def has_secret_part(path):
+    parts = path.parts
+    project = Path.cwd().parts
+    if '..' not in parts and parts[:len(project)] == project:
+        folder_globs = [pattern for pattern in SECRET_GLOBS if pattern != TOKEN_GLOB]
+        if any(matches_secret_name(part, folder_globs) for part in project):
+            return True
+        parts = parts[len(project):]
+    return any(matches_secret_name(part) for part in parts)
 
 
 def is_secret_path(path):
     candidate = Path(path)
-    if any(matches_secret_name(part) for part in candidate.parts):
+    if has_secret_part(candidate):
         return True
     if candidate.is_symlink():
         try:
             raw_target = os.readlink(candidate)
         except OSError:
             return True
-        if any(matches_secret_name(part) for part in Path(raw_target).parts):
+        if has_secret_part(Path(raw_target)):
             return True
     try:
         resolved = candidate.resolve(strict=False)
-    except OSError:
+    except (OSError, RuntimeError):
         return True
-    return any(matches_secret_name(part) for part in resolved.parts)
+    return has_secret_part(resolved)
 
 
 def read_regular_text(path, label):
@@ -188,6 +208,7 @@ def parse_fleet_md(text):
     in_fence = False
     current = None
     models_rows = {}
+    older_rows = {}
     has_tempo = False
     max_agents = None
 
@@ -220,6 +241,11 @@ def parse_fleet_md(text):
                 'provider': provider,
                 'model': model or cells[2],
             }
+        elif current in OLDER_TABLES and len(cells) == 3 and cells[0].lower() in ('harness', 'model'):
+            provider, model = parse_spawn_flags(cells[2])
+            row = older_rows.setdefault(current, {'provider': None, 'model': None})
+            row['provider'] = provider or row['provider']
+            row['model'] = model or row['model']
         elif current == 'tempo' and len(cells) == 2:
             key = strip_ticks(cells[0]).lower()
             val = strip_ticks(cells[1])
@@ -228,7 +254,11 @@ def parse_fleet_md(text):
 
     builder = models_rows.get('builder')
     reviewer = models_rows.get('reviewer')
+    if not models_rows:
+        builder = older_rows.get('builder')
     builder_family = PROVIDER_FAMILY.get(builder['provider']) if builder else None
+    if not models_rows:
+        reviewer = older_rows.get(f'reviewer for {builder_family}-built')
     reviewer_family = PROVIDER_FAMILY.get(reviewer['provider']) if reviewer else None
 
     if builder_family is None or reviewer_family is None:
@@ -289,6 +319,33 @@ def extract_spec_number(data):
     return source_spec if source_spec is not None else top_spec
 
 
+def tickets_in_or_behind_a_cycle(tickets):
+    numbers = {t['number'] for t in tickets}
+    waits = {t['number']: {b['number'] for b in t['blocked_by']} & numbers for t in tickets}
+    while True:
+        free = {number for number, on in waits.items() if not on}
+        if not free:
+            return sorted(waits)
+        waits = {number: on - free for number, on in waits.items() if number not in free}
+
+
+def why_nothing_can_start(tickets, ready, agent_limit):
+    if not ready:
+        planned = {t['number'] for t in tickets}
+        outside = sorted({
+            b['number'] for t in tickets if t['state'] != 'CLOSED'
+            for b in t['blocked_by'] if b['number'] not in planned and b['state'] != 'CLOSED'
+        })
+        if outside:
+            return 'waiting on ' + ', '.join(f'#{number}' for number in outside)
+        if all(t['state'] == 'CLOSED' for t in tickets):
+            return 'every ticket is closed'
+        return 'no ticket is ready'
+    if agent_limit == 0:
+        return 'the agent limit is 0'
+    return 'the tempo gate admitted no ticket'
+
+
 def load_tickets(path_arg):
     if path_arg == '-':
         raw = sys.stdin.read()
@@ -336,6 +393,11 @@ def load_tickets(path_arg):
             'raw': entry,
         })
 
+    stuck = tickets_in_or_behind_a_cycle(tickets)
+    if stuck:
+        names = ' '.join(f'#{number}' for number in stuck)
+        raise ValueError(f'tickets: a cycle: {names} can never start')
+
     by_number = {t['number']: t['state'] for t in tickets}
 
     def blocker_is_open(blocker):
@@ -372,22 +434,38 @@ def resolve_host(host_arg, state_file_arg):
     raise ValueError('host required: pass --host or --state-file')
 
 
-def load_fleet_info(fleet_arg):
+def find_fleet_settings(fleet_arg):
+    raw = os.environ.get('LAUNCH_FLEET_FLEET_MD', '')
+    explicit = Path(raw) if raw else None
+    if explicit is not None and is_secret_path(explicit):
+        raise PermissionError('fleet: secret path refused (LAUNCH_FLEET_FLEET_MD)')
     if fleet_arg is not None:
-        raw = read_regular_text(fleet_arg, 'fleet')
-        return parse_fleet_md(raw), Path(fleet_arg)
-    default_path = Path.cwd() / 'docs' / 'agents' / 'fleet.md'
-    if default_path.is_file() and not default_path.is_symlink():
-        raw = read_regular_text(default_path, 'fleet')
-        return parse_fleet_md(raw), default_path
-    return {
-        'builder': None,
-        'reviewer': None,
-        'review_family': 'waits (unknown family)',
-        'has_tempo': False,
-        'max_agents': None,
-        'models': [],
-    }, None
+        chosen = Path(fleet_arg)
+        if explicit is not None and not is_secret_path(chosen) and explicit.resolve() != chosen.resolve():
+            raise ValueError('fleet: --fleet and LAUNCH_FLEET_FLEET_MD name different settings files')
+        return chosen
+    if explicit is not None:
+        return explicit
+    folders = [Path.cwd()]
+    repo = os.environ.get('GH_REPO', '')
+    if REPO_RE.fullmatch(repo) and '..' not in repo.split('/'):
+        folders.append(Path(os.environ.get('LAUNCH_FLEET_HOME') or Path.home() / 'launch-fleet') / repo)
+    for folder in folders:
+        settings = folder / 'docs' / 'agents' / 'fleet.md'
+        if is_secret_path(settings):
+            raise PermissionError('fleet: secret path refused')
+        if settings.is_symlink():
+            raise ValueError('fleet: the settings file is a link; pass --fleet with the real file')
+        if settings.is_file():
+            return settings
+    return None
+
+
+def load_fleet_info(fleet_arg):
+    path = find_fleet_settings(fleet_arg)
+    if path is not None:
+        return parse_fleet_md(read_regular_text(path, 'fleet')), path
+    return parse_fleet_md(''), None
 
 
 def real_tempo_state_dir(env):
@@ -420,12 +498,7 @@ def validate_tempo_env_paths(base_env, gate_script):
     if is_secret_path(src_state) or src_state.is_symlink():
         raise PermissionError('tempo: secret path refused')
     if src_state.is_dir():
-        candidates = [
-            src_state / 'runs.json',
-            src_state / 'costs.jsonl',
-            src_state / 'tempo',
-            src_state / 'tempo' / 'events.jsonl',
-        ]
+        candidates = [src_state / 'tempo', *(src_state / name for name in TEMPO_STATE_FILES)]
         candidates.extend(sorted(src_state.glob('runs-*.json')))
         for candidate in candidates:
             if candidate.is_symlink() or is_secret_path(candidate):
@@ -438,17 +511,12 @@ def stage_isolated_tempo_env(base_env, tmp_dir):
     dst_state = Path(tmp_dir) / 'state'
     dst_state.mkdir(parents=True, exist_ok=True)
     if src_state.is_dir() and not src_state.is_symlink() and not is_secret_path(src_state):
-        for name in ('runs.json', 'costs.jsonl'):
-            src = src_state / name
+        found = [src_state / name for name in TEMPO_STATE_FILES] + sorted(src_state.glob('runs-*.json'))
+        for src in found:
             if src.is_file() and not src.is_symlink() and not is_secret_path(src):
-                shutil.copy2(src, dst_state / name)
-        for extra in sorted(src_state.glob('runs-*.json')):
-            if extra.is_file() and not extra.is_symlink() and not is_secret_path(extra):
-                shutil.copy2(extra, dst_state / extra.name)
-        src_events = src_state / 'tempo' / 'events.jsonl'
-        if src_events.is_file() and not src_events.is_symlink() and not is_secret_path(src_events):
-            (dst_state / 'tempo').mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_events, dst_state / 'tempo' / 'events.jsonl')
+                dst = dst_state / src.relative_to(src_state)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
     isolated['LAUNCH_FLEET_STATE_DIR'] = str(dst_state)
     if 'LAUNCH_FLEET_RUNS' in base_env:
         src_runs = Path(base_env['LAUNCH_FLEET_RUNS'])
@@ -467,7 +535,7 @@ def stage_isolated_tempo_env(base_env, tmp_dir):
 
 def run_tempo_gate(candidate_tickets, spec_num, fleet_path, gate_script, timeout, mutate_state=False):
     base_env = {k: os.environ[k] for k in PASSTHROUGH_ENV if k in os.environ}
-    if fleet_path is not None and 'LAUNCH_FLEET_FLEET_MD' not in base_env:
+    if fleet_path is not None:
         base_env['LAUNCH_FLEET_FLEET_MD'] = str(fleet_path.resolve())
     validate_tempo_env_paths(base_env, gate_script)
 
@@ -615,6 +683,7 @@ def build_plan(args, mutate_state=False):
         'admitted_tickets': admitted_tickets,
         'tempo_held': tempo_held,
         'tempo_holds': tempo_holds,
+        'nothing_to_start': None if admitted_tickets else why_nothing_can_start(tickets, ready, agent_limit),
         'loop': 'fleet-check',
         'creates_loop': False,
         'models': fleet_info['models'],
@@ -713,6 +782,8 @@ def cmd_card(args):
         print(f"Plan digest: {out['plan_digest']}")
         for hold in out['tempo_holds']:
             print(f'Tempo hold: {hold}')
+        if out['nothing_to_start']:
+            print(f"Nothing can start: {out['nothing_to_start']}.")
         print(out['receipt'])
     return 0
 
@@ -819,6 +890,21 @@ def cmd_consent(args):
             print(out['receipt'])
         return 3
 
+    if not plan['admitted_tickets']:
+        out = {
+            **plan,
+            'outcome': 'nothing-to-start',
+            'admitted': False,
+            'read_only': True,
+        }
+        if args.json:
+            print(json.dumps(out))
+        else:
+            print(out['card'])
+            print(f"Nothing can start: {out['nothing_to_start']}. Create no tickets.")
+            print(out['receipt'])
+        return 3
+
     if args.record is not None:
         try:
             write_record_safely(args.record, plan)
@@ -854,6 +940,9 @@ def cmd_scan(args):
     if not target.exists():
         print('wiz-ship: path does not exist', file=sys.stderr)
         return 1
+    if target.is_symlink() and not target.resolve().is_relative_to(Path.cwd()):
+        print('wiz-ship: link leaves the project; refused', file=sys.stderr)
+        return 2
     if target.is_file():
         out = {
             'schema': SCHEMA_DECISION,
@@ -986,7 +1075,8 @@ def cmd_receipt(args):
                 models.append(pair)
 
     cov_state = coverage['state']
-    counts = f'{len(tickets)} tickets, {len(agents)} agents ({cov_state})'
+    merged = sum(1 for row in tickets if isinstance(row, dict) and row.get('outcome') == 'merged')
+    counts = f'{merged} of {len(tickets)} tickets merged, {len(agents)} agents (records {cov_state})'
     receipt_line = format_one_line_receipt(f'spec #{spec_num}', counts, models)
 
     if args.json:
@@ -995,6 +1085,7 @@ def cmd_receipt(args):
             'outcome': 'receipt',
             'spec': spec_num,
             'ticket_count': len(tickets),
+            'merged_count': merged,
             'agent_count': len(agents),
             'coverage': cov_state,
             'models': models,

@@ -14,8 +14,8 @@ ORIGINAL_SOURCE = (
 
 class WizShipMetadataTests(unittest.TestCase):
     def test_frontmatter_uses_only_allowed_keys_and_a_plain_version(self):
-        """catches: wiz-ship frontmatter drifting from name, description, metadata.version X.Y.Z"""
         text = SKILL_MD.read_text(encoding='utf-8')
+        self.assertTrue(text.startswith('---\nname: wiz-ship\n'), 'catches: wiz-ship frontmatter missing or misnamed')
         self.assertRegex(text, (
             r"\A---\nname: wiz-ship\ndescription: [^\n]+\n"
             r"metadata:\n  version: [0-9]+\.[0-9]+\.[0-9]+\n---\n"

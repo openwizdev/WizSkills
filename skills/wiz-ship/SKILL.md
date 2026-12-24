@@ -30,14 +30,14 @@ Turn an issue or written spec into parallel pull requests behind one consent car
    ```sh
    python3 -I "<this skill's folder>/scripts/ship.py" card --tickets <graph.json> [--host <host> | --state-file <state.json>] [--fleet docs/agents/fleet.md] [--agents <M>]
    ```
-   Confirm `N` equals the tickets proposed, `M` equals the admitted agents, and surface any tempo hold. Ask the user for `yes/no` and verify the reply with the same inputs and preview digest:
+   Confirm `N` equals the tickets proposed, `M` equals the admitted agents, and surface any tempo hold. If it prints `Nothing can start`, report the reason and stop without asking; a cycle is refused, so fix the graph. Otherwise ask the user for `yes/no` and verify the reply with the same inputs and preview digest:
    ```sh
    python3 -I "<this skill's folder>/scripts/ship.py" consent --tickets <graph.json> [--host <host> | --state-file <state.json>] [--fleet docs/agents/fleet.md] [--agents <M>] --plan-digest <digest> --answer "<reply>"
    ```
-   Exit `0` requires verbatim `yes`, an unchanged plan digest and an unheld tempo gate; exit `3` stops with zero issue calls and nothing started.
+   Exit `0` requires verbatim `yes`, an unchanged plan digest, an unheld tempo gate and at least one ticket that can start; exit `3` stops with zero issue calls and nothing started.
 4. **Create, reconcile and launch via `fleet-check`.** Only after `consent` exits `0`, compose [`to-spec`](../to-spec/SKILL.md) (if needed) and [`to-tickets`](../to-tickets/SKILL.md) to create and approve the tickets, reconcile the created graph against the approved card (reconfirming if spec, counts, host, review family or limits changed), then hand off to [`launch-fleet`](../launch-fleet/SKILL.md) to start only the admitted tickets. Rely on the existing `fleet-check` catalog loop for later wakes; create no new loop.
 5. **End with the receipt.** Run `openwiz receipt <spec>` via:
    ```sh
    python3 -I "<this skill's folder>/scripts/ship.py" receipt --spec <spec>
    ```
-   and end your reply with its one-line receipt: `wiz-ship: <what> · <counts> · <models>`.
+   and end your reply with its one-line receipt: `wiz-ship: <what> · <counts> · <models>`. `records complete` means every record was read; only the merged count says what is done.

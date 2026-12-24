@@ -12,18 +12,14 @@ class WizCiFrontmatterTest(unittest.TestCase):
         skill = SKILL_DIR / "SKILL.md"
         self.assertTrue(skill.is_file(), "catches: missing SKILL.md for wiz-ci")
         text = skill.read_text(encoding="utf-8")
-        front_match = re.match(
-            r"\A---\nname: wiz-ci\ndescription: (\"[^\n]+\"|'[^\n]+'|[^\n]+)\n"
-            r"metadata:\n  version: 0\.1\.0\n---\n",
-            text,
-        )
-        self.assertIsNotNone(
-            front_match,
-            "catches: frontmatter drifts from name, description, metadata.version 0.1.0",
-        )
-        desc = front_match.group(1).strip().strip('"').strip("'")
-        self.assertLessEqual(len(desc), 180, "catches: description exceeds 180 chars")
+        self.assertTrue(text.startswith("---\nname: wiz-ci\n"), "catches: frontmatter missing or misnamed")
+        self.assertRegex(text, (
+            r"\A---\nname: wiz-ci\ndescription: [^\n]+\n"
+            r"metadata:\n  version: [0-9]+\.[0-9]+\.[0-9]+\n---\n"
+        ))
         body = text.split("\n---\n", 1)[1]
+        desc = re.search(r"^description: (.+)$", text, re.M).group(1).strip().strip('"').strip("'")
+        self.assertLessEqual(len(desc), 180, "catches: description exceeds 180 chars")
         self.assertNotIn("Not built yet", body, "catches: stub placeholder left in SKILL.md")
         self.assertIn(SOURCE_LINE, body.splitlines(), "catches: missing required OpenWiz source line")
         for needle in (
@@ -31,6 +27,11 @@ class WizCiFrontmatterTest(unittest.TestCase):
             "gh run list --json",
             "--test-results",
             "evaluate --ledger",
+            "--max-experiments",
+            "--base <base branch> --head <experiment branch> --ledger",
+            "`Push <branch> to <remote>",
+            "\"runs\": [the saved attempts]",
+            "never pass the gate",
             "--preview-id",
             "10%",
             "at least 3 runs",

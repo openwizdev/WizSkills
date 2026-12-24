@@ -5,6 +5,8 @@ import sys
 import tempfile
 import unittest
 
+from test_workflow_gate import CACHE, Project, before_test, edit, shard
+
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 SCRIPT = SKILL_DIR / "scripts/ci_climb.py"
@@ -171,6 +173,7 @@ class WizCiTest(unittest.TestCase):
             ledger.write_text(json.dumps({
                 "workflow": "CI", "base_branch": "main", "max_experiments": 1, "models": "neon",
                 "baseline": {"workflow": "CI", "median_seconds": 100, "passed_tests": tests, "test_count": 2},
+                "diff_checks": {"a" * 40: {"ok": True, "violations": [], "changes": ["caching", "sharding"], "base_sha": "b" * 40}},
                 "experiments": [
                     {"id": "exp-1", "branch": "ci/first", "strategy": "caching",
                      "runs": [make_run(i, 85.0, tests, branch="ci/first") for i in (10, 11, 12)]},
@@ -240,14 +243,15 @@ class WizCiTest(unittest.TestCase):
             self.assertIn("protected_path", json.loads(r5_res.stdout)["violations"], "catches: R5 missing protected_path on octal-escaped rename")
 
             good = "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1,2 @@\n-    timeout-minutes: 20\n+    timeout-minutes: 10\n+    uses: actions/cache@v4\n"
-            self.assertEqual(run_cli(["check-diff", "--repo", str(repo), "--diff", "-"], stdin_text=good).returncode, 0, "catches: safe timeout reduction rejected")
+            screened = run_cli(["check-diff", "--repo", str(repo), "--diff", "-"], stdin_text=good)
+            self.assertEqual(json.loads(screened.stdout)["violations"], ["unproven"], "catches: safe timeout reduction reported as a broken rule")
 
     def test_draft_pr_preview_id_binding_exclusive_body_and_full_pipeline(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = Path(tmp) / "dir with space" / "ledger.json"
             tests_file = Path(tmp) / "base_tests.json"
             tests_file.write_text(json.dumps({
-                str(i): {"passed_tests": ["t1", "t2"]} for i in (1, 2, 3)
+                str(i): {"passed_tests": ["t1", "t2"], "skipped_tests": 0, "failed_tests": 0} for i in (1, 2, 3)
             }), encoding="utf-8")
             gh_json = json.dumps([make_gh_run(1, 100, workflow="CI 'q'"), make_gh_run(2, 110, workflow="CI 'q'"), make_gh_run(3, 90, workflow="CI 'q'")])
             b_res = run_cli(["baseline", "--workflow", "CI 'q'", "--limit", "3", "--input", "-", "--test-results", str(tests_file), "--ledger", str(ledger)], stdin_text=gh_json)
@@ -258,14 +262,31 @@ class WizCiTest(unittest.TestCase):
             self.assertEqual(ledger.read_bytes(), before_bytes, "catches: corrupt read overwrote ledger")
             self.assertEqual(run_cli(["baseline", "--workflow", "CI", "--limit", "1", "--input", "-"], stdin_text='[{"databaseId":1,"databaseId":2}]').returncode, 1, "catches: duplicate JSON key accepted")
 
+            project_dir = Path(tmp) / "project"
+            project_dir.mkdir()
+            project = Project(project_dir)
+            head = project.branch("ci/a", before_test(CACHE))
+            checked = project.check("--ledger", str(ledger))
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
             cand = Path(tmp) / "cand.json"
             cand.write_text(json.dumps({
                 "id": "exp-1", "branch": "ci/a", "strategy": "caching",
-                "runs": [make_run(i, 70, ["t1", "t2"], workflow="CI 'q'", branch="ci/a") for i in (10, 11, 12)],
+                "runs": [make_run(i, 70, ["t1", "t2"], workflow="CI 'q'", branch="ci/a", sha=head) for i in (10, 11, 12)],
             }), encoding="utf-8")
             e_res = run_cli(["evaluate", "--ledger", str(ledger), "--candidate", str(cand)])
             self.assertEqual(e_res.returncode, 0, f"catches: R2 evaluate --ledger failed: {e_res.stderr}")
             self.assertTrue(json.loads(e_res.stdout)["kept"], "catches: R2 winning candidate not kept")
+
+            recorded = ledger.read_bytes()
+            for retry_id, retry_branch in (("exp-1", "ci/z"), ("exp-9", "ci/a")):
+                retry = json.loads(cand.read_text(encoding="utf-8"))
+                retry.update(id=retry_id, branch=retry_branch)
+                for index, run in enumerate(retry["runs"]):
+                    run.update(databaseId=50 + index, headBranch=retry_branch)
+                again = Path(tmp) / "again.json"
+                again.write_text(json.dumps(retry), encoding="utf-8")
+                self.assertEqual(run_cli(["evaluate", "--ledger", str(ledger), "--candidate", str(again)]).returncode, 2, "catches: R12 the same experiment recorded twice")
+                self.assertEqual(ledger.read_bytes(), recorded, "catches: R12 a refused retry changing the ledger")
 
             preview = run_cli(["draft-pr", "--ledger", str(ledger), "--repo", "example/repo"])
             self.assertEqual(preview.returncode, 0, f"catches: R2 preview failed: {preview.stderr}")
@@ -306,3 +327,112 @@ class WizCiTest(unittest.TestCase):
             ledger.write_text(json.dumps(mutated), encoding="utf-8")
             stale = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--preview-id", pid, "--repo", "example/repo"])
             self.assertEqual(stale.returncode, 2, "catches: R8 stale preview_id accepted after ledger branch changed to ci/b")
+
+    def climb(self, tmp, k=3, durations=(100, 110, 90), **results):
+        root = Path(tmp)
+        (root / "project").mkdir()
+        project, ledger = Project(root / "project"), root / "ledger.json"
+        tests = {"passed_tests": ["t1", "t2"], "skipped_tests": 0, "failed_tests": 0, **results}
+        (root / "base.json").write_text(json.dumps({str(i): tests for i in range(1, len(durations) + 1)}), encoding="utf-8")
+        res = run_cli(["baseline", "--workflow", "CI", "--limit", str(len(durations)), "--max-experiments", str(k), "--models", "m",
+                       "--test-results", str(root / "base.json"), "--ledger", str(ledger)],
+                      stdin_text=json.dumps([make_gh_run(i, d) for i, d in enumerate(durations, 1)]))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return project, ledger
+
+    def candidate(self, ledger, name, first_id, sha, strategy="caching", seconds=(70, 70, 70), results=None, attempts=False, change=None):
+        runs = [make_gh_run(first_id if attempts else first_id + i, s, branch=name, sha=sha) for i, s in enumerate(seconds)]
+        if attempts:
+            for number, run in enumerate(runs, 1):
+                run["attempt"] = number
+        for run in runs:
+            run.update(change or {})
+        tests = {"passed_tests": ["t1", "t2"], "skipped_tests": 0, "failed_tests": 0} if results is None else results
+        cand, joined = ledger.parent / "cand.json", ledger.parent / "cand-tests.json"
+        cand.write_text(json.dumps({"id": name, "branch": name, "strategy": strategy, "runs": runs}), encoding="utf-8")
+        joined.write_text(json.dumps([{**tests, "databaseId": r["databaseId"], "attempt": r.get("attempt", 1)} for r in runs]), encoding="utf-8")
+        return run_cli(["evaluate", "--ledger", str(ledger), "--candidate", str(cand), "--test-results", str(joined)])
+
+    def test_a_speedup_is_kept_only_with_a_passing_workflow_check_of_the_measured_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, ledger = self.climb(tmp, k=9)
+            unchecked = project.branch("ci/unchecked", before_test(CACHE))
+            weaker = project.branch("ci/weaker", edit("npm test\n", "npm test || true\n"))
+            self.assertEqual(project.check("--ledger", str(ledger)).returncode, 2)
+            mislabelled = project.branch("ci/mislabelled", shard())
+            self.assertEqual(project.check("--ledger", str(ledger)).returncode, 0)
+            for number, (name, sha) in enumerate((("ci/unchecked", unchecked), ("ci/weaker", weaker), ("ci/mislabelled", mislabelled)), 1):
+                with self.subTest(candidate=name):
+                    out = json.loads(self.candidate(ledger, name, number * 10, sha).stdout)
+                    self.assertEqual((out["kept"], out["reasons"]), (False, ["diff_gate"]), f"catches: {name} kept without its own passing check")
+            none = json.loads(run_cli(["draft-pr", "--ledger", str(ledger)]).stdout)
+            self.assertEqual(none["mode"], "none", "catches: a draft PR for a change the gate never passed")
+            project.git("branch", "other", "main")
+            wrong_base = run_cli(["check-diff", "--repo", str(project.root), "--base", "other", "--head", "ci/weaker", "--ledger", str(ledger)])
+            self.assertEqual(wrong_base.returncode, 2, "catches: a check against a branch the pull request does not target")
+            self.assertIn("base branch", wrong_base.stderr)
+
+    def test_joined_results_reruns_limits_and_consent_survive_in_the_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, ledger = self.climb(tmp, k=2)
+            first = project.branch("ci/first", before_test(CACHE))
+            self.assertEqual(project.check("--ledger", str(ledger)).returncode, 0)
+            no_sha = json.loads(self.candidate(ledger, "ci/no-sha", 10, first, change={"headSha": None}).stdout)
+            self.assertIn("provenance", no_sha["reasons"], "catches: R3 runs with no commit kept")
+            kept = self.candidate(ledger, "ci/first", 20, first, seconds=(70, 60, 80), attempts=True)
+            self.assertEqual(json.loads(kept.stdout)["reasons"], [], f"catches: three reruns of one commit refused: {kept.stderr}")
+            over = json.loads(self.candidate(ledger, "ci/third", 30, first).stdout)
+            self.assertIn("exceeds_max_experiments", over["reasons"], "catches: F3 K not enforced from the baseline command")
+
+            preview = json.loads(run_cli(["draft-pr", "--ledger", str(ledger)]).stdout)
+            self.assertEqual(preview["mode"], "preview", "catches: R2 joined test results lost before the preview")
+            self.assertTrue(preview["receipt"].endswith("1/3 kept, 2 tests · m"), "catches: models missing from the receipt")
+            self.assertIn("(60.0s to 80.0s)", preview["body"], "catches: F6 the spread of the runs hidden")
+            changed = json.loads(ledger.read_text(encoding="utf-8"))
+            changed["experiments"][1]["strategy"] = "sharding"
+            changed["diff_checks"][first]["changes"] = ["sharding"]
+            ledger.write_text(json.dumps(changed), encoding="utf-8")
+            stale = run_cli(["draft-pr", "--ledger", str(ledger), "--confirm", "yes", "--preview-id", preview["preview_id"]])
+            self.assertEqual(stale.returncode, 2, "catches: R8 yes to one strategy approving another title")
+
+            again = run_cli(["baseline", "--workflow", "CI", "--limit", "3", "--max-experiments", "9", "--ledger", str(ledger)],
+                            stdin_text=json.dumps([make_run(i, 200, ["t1", "t2"]) for i in (91, 92, 93)]))
+            self.assertEqual(again.returncode, 2, "catches: a baseline or limit changed after experiments")
+
+    def test_skipped_tests_and_timing_evidence_are_measured_not_assumed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, ledger = self.climb(tmp, k=9, skipped_tests=["t9"])
+            sha = project.branch("ci/x", before_test(CACHE))
+            self.assertEqual(project.check("--ledger", str(ledger)).returncode, 0)
+            for number, (skipped, kept) in enumerate(((["t9"], True), (["t8"], False), ([], False), (0, False)), 1):
+                with self.subTest(skipped=skipped):
+                    results = {"passed_tests": ["t1", "t2"], "skipped_tests": skipped, "failed_tests": 0}
+                    out = json.loads(self.candidate(ledger, f"ci/s{number}", number * 10, sha, results=results).stdout)
+                    self.assertEqual(out["kept"], kept, "catches: F5 skipped tests not compared with the baseline")
+            unstated = self.candidate(ledger, "ci/unstated", 90, sha, results={"passed_tests": ["t1", "t2"]})
+            self.assertEqual(unstated.returncode, 2, "catches: F5 unmeasured skips reported as zero")
+            typed = self.candidate(ledger, "ci/typed", 100, sha, change={"duration_seconds": 1})
+            self.assertEqual(typed.returncode, 2, "catches: F6 a typed duration beating the run's own timestamps")
+            zones = self.candidate(ledger, "ci/zones", 110, sha, change={"updatedAt": "2026-12-01T00:01:00"})
+            self.assertEqual(zones.returncode, 2)
+            self.assertNotIn("Traceback", zones.stderr, "catches: mixed time zones ending in a traceback")
+            one = run_cli(["baseline", "--workflow", "CI", "--limit", "1"], stdin_text=json.dumps([make_run(1, 100, ["t1"])]))
+            self.assertEqual(one.returncode, 2, "catches: F6 a baseline of one run")
+            branches = run_cli(["baseline", "--workflow", "CI", "--limit", "3"],
+                               stdin_text=json.dumps([make_run(i, 100, ["t1"], branch="feature") for i in (1, 2, 3)]))
+            self.assertEqual(branches.returncode, 2, "catches: F6 a baseline from unrelated branches")
+
+    def test_default_branch_and_linked_protected_paths_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, ledger = self.climb(tmp)
+            data = json.loads(ledger.read_text(encoding="utf-8"))
+            data["base_branch"] = "develop"
+            ledger.write_text(json.dumps(data), encoding="utf-8")
+            on_base = self.candidate(ledger, "develop", 10, "a" * 40)
+            self.assertEqual(on_base.returncode, 2, "catches: F8 an experiment on the default branch")
+            fleet = project.root / "docs/agents/fleet.md"
+            fleet.rename(project.root / "elsewhere.md")
+            fleet.symlink_to(project.root / "elsewhere.md")
+            linked = project.check()
+            self.assertEqual(linked.returncode, 2, "catches: F7 linked protected paths ignored in silence")
+            self.assertIn("link", linked.stderr)

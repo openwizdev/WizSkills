@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.8.0 - 2026-12-24
+
+- Skills added: `wiz-ci`, `wiz-hunt`, `wiz-review`, `wiz-ship`.
+- `launch-fleet` 2.2.0: launch-fleet reads `Host: local, boat` as hosts in preference order: a start goes to the first host with room, and waits for the next wake when every host is full.
+- `launch-fleet` 2.2.0: With a Roster, launch-fleet passes a full-host refusal to the next candidate in table order and waits when every entry for the role is full.
+- `launch-fleet` 2.2.0: Let the builder's starting thread record first-turn quota failures, including failures reported after the starting wake ends. Confirm the failed builder is archived before recording `start not tried: quota`, then retry at the reset or use the 10-minute wait when the reset is unknown or has already passed.
+- `launch-fleet` 2.2.0: Let `fleet.sh`'s start-claim collision check read a ticket's owned paths from a private ownership record through the new `scripts/ownership.py`, which refuses missing, stale, edited, expired, revoked, untrusted, conflicting or incomplete evidence and names only a fixed reason in public output (openwizdev/OpenWiz#5823).
+- `launch-fleet` 2.2.0: Add opt-in builder lease tracking and a bot-only reaper that returns expired work to the queue without deleting branches (openwizdev/OpenWiz#6003). The code shipped in 0.7.0; this is its first note.
+- `build-ticket` 0.5.1: Support GitHub App installation tokens in `ticket.py author` via GraphQL viewer fallback and fall back to remote `docs/agents/fleet.md` in `ticket.py read`, `records`, and `post-receipt` when `--fleet-ref` is omitted outside a git checkout with `origin/main`. The code shipped in 0.7.0; this is its first note.
+- `launch-fleet` 2.2.0: Rebalance `check/launch-fleet-shards.map` across all 1,095 `test.sh` groups, mark five slow groups heavy for early worker scheduling, skip the identical empty-cache run-1 reference duplicate in `gi1_pair`, and rebalance `COMMAND_GROUPS['launch-fleet']` (openwizdev/OpenWiz#6129).
+- `launch-fleet` 2.2.0: Handle a null or non-string pull request body in `reap.py` by refusing with `wrong ticket link` before any write instead of reporting an incomplete operation (openwizdev/OpenWiz#6151).
+- `wiz-review` 0.2.0: Add `/wiz-review`, a read-only pull request review by other model families, with reviewer selection, same-family fallback labelling, finding deduplication, secret-file exclusions, and exact-yes PR comment gate.
+- `wiz-hunt` 0.2.0: Add `/wiz-hunt`, a read-only defensive code review with secret-file exclusions, deduplicated neutral reporting and exact per-post consent.
+- `ask-wiz` 0.2.5, `wiz-ci` 0.2.0, `wiz-ship` 0.2.0: Reserve /wiz-ci and /wiz-ship. Both are placeholders that say they are not built yet and stop.
+- `launch-fleet` 2.2.0: Run the fleet records tests in parallel and run each standalone suite once in CI.
+- `launch-fleet` 2.2.0: The presence test now accepts WizSkills version bumps while checking the exact release tag and every other byte of the reviewer brief.
+- `launch-fleet` 2.2.0: Query CheckRun.databaseId in queue.py and break same-second startedAt ties by highest positive integer databaseId.
+- `ask-wiz` 0.2.5, `wiz-hunt` 0.2.0: `ask-wiz` recommends `/wiz-hunt` and `/wiz-review` now that they work, and `/wiz-hunt` names the fields each finding needs so none is dropped by mistake.
+- `wiz-ci` 0.2.0, `wiz-hunt` 0.2.0, `wiz-review` 0.2.0, `wiz-ship` 0.2.0: The skill tests accept a released version instead of only 0.1.0.
+
 ## 0.7.0 - 2026-12-16
 
 - Skills added: `close-the-loop`, `keys`, `settings`, `wiz`.

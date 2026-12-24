@@ -2,7 +2,7 @@
 name: wiz-hunt
 description: "Run a read-only defensive code review on authorized local source paths with parallel reviewers, secret exclusions, neutral reporting, and exact per-post consent."
 metadata:
-  version: 0.1.0
+  version: 0.2.0
 ---
 
 # Wiz Hunt (`/wiz-hunt`)

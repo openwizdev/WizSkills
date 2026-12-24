@@ -22,11 +22,11 @@ Run a disciplined CI speedup climb on one workflow by composing [`hill-climb`](.
 
 It compares the whole workflow at both commits. It passes only edits to existing `.github/workflows` files that:
 
-- add an `actions/cache` step for a package manager's download folder, after the checkout step, keyed on `hashFiles` of a lockfile in the repo, or `cache:` on `setup-node` (npm, yarn, pnpm) or `setup-python` (pip);
-- split one `npx` or `pnpm exec` `jest`, `vitest run` or `playwright test` command into a full shard set: `matrix: {<name>: [1..N]}` and ` --shard=${{ matrix.<name> }}/N`, as the last step of the job;
+- add an `actions/cache` step after the checkout step, keyed on `hashFiles` of a lockfile in the repo, for a folder that lockfile's hashes protect: npm, pnpm and Cargo downloads, or Playwright and Cypress browsers. Pin it by tag, or by a commit the file already uses. `cache:` npm or pnpm on a `setup-node` step without an `id` also passes;
+- split one `npx` or `pnpm exec` `jest`, `vitest run` or `playwright test` command into a full shard set: `matrix:`, then on its own line `<name>: [1, 2, ... N]`, and ` --shard=${{ matrix.<name> }}/N`, as the last step of the job;
 - lower the timeout of a step. A job timeout is refused: it cancels the job instead of failing it.
 
-Comments must stay as they are; only a version comment (`# v4.2.0`) on a new cache step may be added.
+Caches of pip, uv, yarn, Go and NuGet packages are refused: the gate cannot prove they never hand tests an old build. So is any cache when a lockfile names a local package. Comments must stay as they are; only a version comment (`# v4.2.0`) on a new cache step may be added.
 
 `path-filters` and hand-made `test-splitting` run fewer checks on some changes, so they never pass the gate. Describe them to the user as ideas instead of running them.
 
@@ -34,18 +34,18 @@ Comments must stay as they are; only a version comment (`# v4.2.0`) on a new cac
 
 `<climb>` below is `python3 -I <this skill's folder>/scripts/ci_climb.py`.
 
-1. **Measure baseline.** Use the last `N` (at least 3) successful runs of one workflow on the base branch, from `gh run list --json` on the user's own login. `<workflow>` is its display name, not its file name. Write each run's results from its logs or reports to `<baseline-tests.json>`: `{"<databaseId>": {"passed_tests": [names], "skipped_tests": [names], "failed_tests": 0}}`. Never guess a count.
+1. **Measure baseline.** Use the last `N` (at least 3) successful runs of one workflow on the base branch, from `gh run list --json` on the user's own login. `<workflow>` is its display name, not its file name. Write each run's results from its logs or reports to `<baseline-tests.json>`: `{"<databaseId>/<attempt>": {"passed_tests": [names], "skipped_tests": [names], "failed_tests": 0}}`. Never guess a count.
    `gh run list --workflow <workflow> --branch <base branch> --status success --limit <N> --json databaseId,attempt,workflowName,status,conclusion,startedAt,updatedAt,headSha,headBranch | <climb> baseline --workflow <workflow> --base-branch <base branch> --max-experiments <K> --models <models> --limit <N> --test-results <baseline-tests.json> --ledger <ledger.json>`
    Stop if it refuses.
 2. **Scan safely.** `<climb> scan --repo .` lists files without secrets, and the protected paths.
 3. **Try up to `K` experiments.** Run `git fetch <remote>`, commit each one locally on its own branch, then check it before any push:
    `<climb> check-diff --repo . --base <remote>/<base branch> --head <experiment branch> --ledger <ledger.json>`
-4. **Push and measure on `yes`.** Show the diff and ask: `Push <branch> to <remote> and run <workflow> 3 times: yes/no`. Only on exact `yes`, push that commit, then use `gh run rerun <id>` after each run finishes. If the workflow does not run on that branch, stop. Save each attempt with `gh run view <id> --attempt <n> --json <the fields above>`, and write `<candidate.json>`: `{"id": "<name>", "branch": "<branch>", "strategy": "caching" or "sharding", "runs": [the saved attempts]}`. Key its test results `<databaseId>/<attempt>`.
+4. **Push and measure on `yes`.** Show the diff and ask: `Push <branch> to <remote> and run <workflow> 3 times: yes/no`. Only on exact `yes`, push that commit, then use `gh run rerun <id>` after each run finishes. If the workflow does not run on that branch, stop. Save every attempt from 1, slow ones too, with `gh run view <id> --attempt <n> --json <the fields above>`, and write `<candidate.json>`: `{"id": "<name>", "branch": "<branch>", "strategy": "caching" or "sharding", "runs": [the saved attempts]}`. Key its test results `<databaseId>/<attempt>`.
 5. **Apply the keep rule.**
    `<climb> evaluate --ledger <ledger.json> --candidate <candidate.json> --test-results <candidate-tests.json>`
    It keeps a candidate only within `K`, with a passing check of the measured commit, and 10% or more under the baseline median over at least 3 runs with an identical set of tests passed and skipped, and none failed.
-6. **Preview, then open one draft PR only on `yes`.** `<climb> draft-pr --ledger <ledger.json> --repo <owner/name>` prints the title, body, timing spread and `preview_id`. Show them. A shard set renames the job's check, so say so if branch protection may require it. Only after exact `yes`, run `git fetch <remote>`, then this, and then the `gh pr create --draft` command it prints:
+6. **Preview, then open one draft PR only on `yes`.** `<climb> draft-pr --ledger <ledger.json> --repo <owner/name> --remote <remote>` prints the title, body, timing spread and `preview_id`. Show them. A shard set renames the job's check, so say so if branch protection may require it. Only after exact `yes`, run `git fetch <remote>`, then this, and then the `gh pr create --draft` command it prints:
    `<climb> draft-pr --ledger <ledger.json> --repo <owner/name> --checkout . --remote <remote> --confirm yes --preview-id <id> --body-out <new-body.md>`
-   It refuses if the pushed branch is not at the measured commit.
+   It refuses if the pushed branch is not at the measured commit, or `<remote>` is not `<owner/name>` on github.com.
 7. **Receipt.** End every result with one line:
    `wiz-ci: <what> · <counts> · <models>`

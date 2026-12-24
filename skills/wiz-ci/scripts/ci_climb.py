@@ -44,6 +44,7 @@ TEST_FILE_RE = re.compile(r"(?:^|/)(?:tests?|__tests__)/|(?:^|/)test_[^/]+$|_tes
 SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 SKIP_CI_RE = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]|^\s*skip-checks\s*:", re.I | re.M)
+REMOTE_URL_RE = re.compile(r"(?:https://(?:[^@/]+@)?|ssh://git@|git@)github\.com[:/](.+?)(?:\.git)?/?", re.I)
 SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 GIT_ESCAPES = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34}
 
@@ -70,6 +71,8 @@ def to_decimal(value, label):
         raise Refusal(f"invalid {label}") from err
     if not dec.is_finite() or dec <= 0:
         raise Refusal(f"{label} must be positive")
+    if not Decimal("0.001") <= dec <= Decimal("1000000000"):
+        raise Refusal(f"{label} is out of range")
     return dec
 
 
@@ -170,7 +173,9 @@ def unique_object(pairs):
 def load_json_source(path):
     try:
         text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
-        return json.loads(text, object_pairs_hook=unique_object)
+        value = json.loads(text, object_pairs_hook=unique_object)
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+        return value
     except (OSError, ValueError, RecursionError) as err:
         raise Refusal("unreadable or invalid JSON input", code=1) from err
 
@@ -271,6 +276,7 @@ def check_baseline(baseline):
     if not isinstance(baseline, dict):
         raise Refusal("baseline must be a JSON object")
     skipped, times = baseline.get("skipped_tests", 0), baseline.get("durations_seconds", [])
+    to_decimal(baseline.get("median_seconds"), "baseline median_seconds")
     run_ids = baseline.get("run_ids", [])
     if (not isinstance(run_ids, list) or not all(isinstance(x, (str, int)) for x in run_ids) or not (is_count(skipped) or unique_names(skipped)) or not isinstance(times, list)
             or any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in times)):
@@ -412,6 +418,12 @@ def evaluate_candidate(baseline, candidate, *, ledger=None, ordinal=None, tr_map
         tests = extract_tests((tr_map or {}).get(label, run))
         parity_ok = parity_ok and tests == base_tests
         recorded.append({**run, **(tests or {})})
+    tries = {}
+    for label in seen:
+        rid, _, attempt = label.partition("/")
+        tries.setdefault(rid, set()).add(int(attempt or 1))
+    if any(max(numbers) != len(numbers) for numbers in tries.values()):
+        reasons.append("missing_attempts")
     head_sha = next(iter(shas)) if len(shas) == 1 else None
     if head_sha is None or not SHA_RE.fullmatch(head_sha) or candidate.get("head_sha") not in (None, head_sha):
         head_sha, prov_ok = None, False
@@ -602,7 +614,10 @@ def prove_change(repo, base_sha, head_ref, extra_protected):
     if len(bases) != 1:
         raise Refusal("--base and --head need exactly one common starting commit")
     problems, changes, count = [], set(), 0
-    tracked = {name for name, mode, _ in tree(repo, head_sha) if mode in ("100644", "100755")}
+    lockfiles = {
+        name: None if is_secret_path(name) or mode not in ("100644", "100755") else git(repo, "cat-file", "blob", blob).decode("utf-8", errors="replace")
+        for name, mode, blob in tree(repo, head_sha) if name.rpartition("/")[2] in workflow_proof.CACHES
+    }
     if SKIP_CI_RE.search(git(repo, "log", "--no-show-signature", "--encoding=UTF-8", "--format=%B", f"{bases[0]}..{head_sha}").decode("utf-8", errors="replace")):
         problems.append(("checks_skipped", "a commit message asks GitHub to skip the checks"))
     for name, modes, blobs in changed_files(repo, bases[0], head_sha):
@@ -618,7 +633,7 @@ def prove_change(repo, base_sha, head_ref, extra_protected):
         else:
             try:
                 old_text, new_text = (git(repo, "cat-file", "blob", blob).decode("utf-8") for blob in blobs)
-                found, made = workflow_proof.compare(old_text, new_text, tracked)
+                found, made = workflow_proof.compare(old_text, new_text, lockfiles)
             except (UnicodeDecodeError, workflow_proof.Unproven) as err:
                 found, made = [("unproven_change", f"the gate cannot read this workflow: {err}")], []
             problems += [(label, f"{name}: {why}") for label, why in found]
@@ -802,10 +817,10 @@ def cmd_draft_pr(args):
         f"Test parity: {best['test_count']} identical tests passed, {skipped} skipped as in the baseline, 0 failed.\n"
         f"Workflow check: the only changes are {', '.join(best['proven_changes'])}; every other job, step, command, trigger and condition is unchanged.\n"
     )
-    bound = {"title": title, "body": body, "base": base_branch, "repo": args.repo or "", "selected": best, "passed_tests": sorted(base_passed)}
+    bound = {"title": title, "body": body, "base": base_branch, "repo": args.repo or "", "remote": args.remote, "selected": best, "passed_tests": sorted(base_passed)}
     pid = hashlib.sha256(json.dumps(bound, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
     if args.confirm is None:
-        print(json.dumps({"mode": "preview", "approved": False, "preview_id": pid, "gh_argv": None, "selected": best, "title": title, "body": body, "base": base_branch, "head": best["branch"], "repo": args.repo, "receipt": receipt}, sort_keys=True))
+        print(json.dumps({"mode": "preview", "approved": False, "preview_id": pid, "gh_argv": None, "selected": best, "title": title, "body": body, "base": base_branch, "head": best["branch"], "repo": args.repo, "remote": args.remote, "receipt": receipt}, sort_keys=True))
         return 0
     if args.confirm != "yes":
         raise Refusal("exact 'yes' confirmation is required to open a draft PR", code=2)
@@ -814,8 +829,14 @@ def cmd_draft_pr(args):
     if not args.repo:
         raise Refusal("--repo <owner/name> is required to open a draft PR", code=2)
     pushed, _ = published(args.checkout, f"{args.remote}/{best['branch']}")
+    url = REMOTE_URL_RE.fullmatch(git(args.checkout, "remote", "get-url", args.remote).decode("utf-8", errors="replace").strip())
+    if url is None or url.group(1).lower() != args.repo.lower():
+        raise Refusal(f"remote {args.remote} is not github.com/{args.repo}", code=2)
     if pushed != best["head_sha"]:
         raise Refusal("the pushed branch is not at the measured commit; fetch, then check and measure it again", code=2)
+    again = prove_change(args.checkout, published(args.checkout, f"{args.remote}/{base_branch}")[0], pushed, [])
+    if not again["ok"] or again["changes"] != best["proven_changes"]:
+        raise Refusal("the change no longer passes against the base branch it opens on: " + "; ".join(again["details"]), code=2)
     if args.body_out and Path(args.body_out).resolve() == Path(args.ledger).resolve():
         raise Refusal("body_out cannot target the ledger file", code=2)
     gh_argv = ["gh", "pr", "create", "--draft", "--base", base_branch, "--head", best["branch"], "--title", title, "--repo", args.repo]

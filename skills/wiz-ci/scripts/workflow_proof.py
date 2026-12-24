@@ -15,21 +15,22 @@ VERSION_COMMENT = re.compile(r"# v?[0-9]+(?:\.[0-9]+){0,2}")
 MAX_DEFAULT_TIMEOUT = 360
 CACHE_TAG = re.compile(r"actions/cache@v[0-9]+(?:\.[0-9]+){0,2}")
 CACHE_COMMIT = re.compile(r"actions/cache@[0-9a-f]{40}")
-LOCKFILES = frozenset((
-    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "requirements.txt", "poetry.lock",
-    "Pipfile.lock", "uv.lock", "Cargo.lock", "go.sum", "packages.lock.json",
-))
+BROWSERS = frozenset(("~/.cache/ms-playwright", "~/.cache/Cypress"))
+CACHES = {
+    "package-lock.json": BROWSERS | {"~/.npm"},
+    "npm-shrinkwrap.json": BROWSERS | {"~/.npm"},
+    "pnpm-lock.yaml": BROWSERS | {"~/.pnpm-store", "~/.local/share/pnpm/store"},
+    "yarn.lock": BROWSERS,
+    "Cargo.lock": frozenset(("~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db")),
+}
+LOCAL_PACKAGE = re.compile(r"(?<![\w-])file:|//(?:[^/@\s]*@)?(?:localhost|127\.|0\.0\.0\.0|\[::1?\]|host\.docker\.internal)", re.I)
 CHECKOUT = re.compile(r"actions/checkout@[A-Za-z0-9_.-]+")
 CHECKOUT_KEYS = frozenset(("clean", "fetch-depth", "fetch-tags", "lfs", "persist-credentials", "show-progress", "submodules"))
-DOWNLOAD_CACHES = frozenset((
-    "~/.npm", "~/.cache/yarn", "~/.pnpm-store", "~/.local/share/pnpm/store", "~/.cache/pip", "~/.cache/uv",
-    "~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db", "~/go/pkg/mod",
-    "~/.nuget/packages", "~/.cache/ms-playwright", "~/.cache/Cypress",
-))
-STEP_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .,()/-]*")
+STEP_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .,:&+()/-]*")
 KEY_TEXT = re.compile(r"[A-Za-z0-9_.-]+")
 KEY_VALUE = re.compile(r"\$\{\{ *(?:runner\.os|runner\.arch|matrix\.[A-Za-z_][A-Za-z0-9_-]*|(hashFiles\('[A-Za-z0-9_./*-]+'(?:, *'[A-Za-z0-9_./*-]+')*\))) *\}\}")
-SETUP_CACHES = {"actions/setup-node": ("npm", "yarn", "pnpm"), "actions/setup-python": ("pip",)}
+SETUP_NODE = re.compile(r"actions/setup-node@[A-Za-z0-9_.-]+")
+SETUP_CACHES = {"npm": ("package-lock.json", "npm-shrinkwrap.json"), "pnpm": ("pnpm-lock.yaml",)}
 SHARD_COMMAND = re.compile(r"(?:npx (?:--no-install |--no )?|pnpm exec )(?:jest|vitest run|playwright test)(?: [A-Za-z0-9_@%+=:,./-]+)*")
 SHARD_JOB_KEYS = frozenset(("name", "runs-on", "steps", "needs", "if", "env", "permissions", "timeout-minutes", "container", "services", "defaults"))
 MAX_SHARDS = 64
@@ -255,9 +256,9 @@ def whole(value):
 
 
 class Comparison:
-    def __init__(self, old_uses, tracked):
+    def __init__(self, old_uses, lockfiles):
         self.old_uses = old_uses
-        self.tracked = tracked
+        self.lockfiles = lockfiles
         self.origin = {}
         self.problems = []
         self.changes = set()
@@ -314,7 +315,7 @@ class Comparison:
 
     def shard_strategy(self, name, old, new):
         strategy = new["strategy"]
-        if not old.keys() <= SHARD_JOB_KEYS or not isinstance(strategy, dict):
+        if not old.keys() <= SHARD_JOB_KEYS or not isinstance(strategy, dict) or re.search(r"matrix|strategy", repr(old), re.I):
             return None
         matrix = strategy.get("matrix")
         if not strategy.keys() <= {"matrix", "fail-fast"} or strategy.get("fail-fast", "true") not in ("true", "false"):
@@ -377,13 +378,13 @@ class Comparison:
             return False
         if any(old[key] != new[key] for key in old if key != "run") or "continue-on-error" in old:
             return False
-        command = old.get("run")
-        if not isinstance(command, str) or not SHARD_COMMAND.fullmatch(command):
+        command = plain(old.get("run"))
+        if command is None or not SHARD_COMMAND.fullmatch(command):
             return False
         words = command.split(" ")
         if "--" in words or any(word.lower().startswith(("--shard", "--passwithnotests", "--pass-with-no-tests")) for word in words):
             return False
-        return new["run"] == command + suffix
+        return plain(new["run"]) == command + suffix
 
     def same_step_made_safer(self, old, new, ignored):
         if not isinstance(old, dict) or not isinstance(new, dict):
@@ -402,39 +403,39 @@ class Comparison:
         return True
 
     def setup_cache(self, old, new):
-        managers = SETUP_CACHES.get(str(old.get("uses", "")).split("@", 1)[0])
         before, after = old.get("with", {}), new.get("with")
-        if managers is None or not isinstance(before, dict) or not isinstance(after, dict):
+        if "id" in old or not SETUP_NODE.fullmatch(plain(old.get("uses")) or "") or not isinstance(before, dict) or not isinstance(after, dict):
             return False
         added = after.keys() - before.keys()
-        if any(before[key] != after.get(key) for key in before) or "cache" not in added:
+        if any(before[key] != after.get(key) for key in before) or added & {key.lower() for key in before}:
             return False
-        named = "cache-dependency-path" not in after or self.lockfile(plain(after["cache-dependency-path"]))
-        return added <= {"cache", "cache-dependency-path"} and plain(after["cache"]) in managers and named
+        if "cache" not in added or not added <= {"cache", "cache-dependency-path"}:
+            return False
+        names = SETUP_CACHES.get(plain(after["cache"]), ())
+        if "cache-dependency-path" in after:
+            return self.locked(plain(after["cache-dependency-path"])) in names
+        return any(self.locked(name) for name in names)
 
-    def lockfile(self, pattern):
+    def locked(self, pattern):
         folder, _, name = (pattern or "").rpartition("/")
-        if name not in LOCKFILES:
-            return False
-        if folder == "**":
-            return any(path.rpartition("/")[2] == name for path in self.tracked)
-        return "*" not in folder and pattern in self.tracked
+        if name not in CACHES or any(text is None or LOCAL_PACKAGE.search(text) for text in self.lockfiles.values()):
+            return None
+        found = any(path.rpartition("/")[2] == name for path in self.lockfiles) if folder == "**" else pattern in self.lockfiles
+        return name if found else None
 
-    def cache_key(self, text, needs_lockfile=False):
+    def cache_key(self, text):
         if not text:
-            return False
-        at, found = 0, False
+            return None
+        at, names = 0, set()
         while at < len(text):
             value = KEY_VALUE.match(text, at)
             match = value or KEY_TEXT.match(text, at)
             if not match:
-                return False
+                return None
             if value and value.group(1):
-                if not all(self.lockfile(pattern) for pattern in re.findall(r"'([^']*)'", value.group(1))):
-                    return False
-                found = True
+                names |= {self.locked(pattern) for pattern in re.findall(r"'([^']*)'", value.group(1))}
             at = match.end()
-        return found or not needs_lockfile
+        return None if None in names else names
 
     def comments(self, old, new):
         moved = []
@@ -451,17 +452,17 @@ class Comparison:
     def download_cache(self, step):
         if not isinstance(step, dict) or not {"uses", "with"} <= step.keys() <= {"name", "uses", "with"}:
             return False
-        uses, given = step["uses"], step["with"]
+        uses, given = plain(step["uses"]) or "", step["with"]
         if not STEP_NAME.fullmatch(plain(step.get("name", "x")) or ""):
             return False
-        if not isinstance(uses, str) or not isinstance(given, dict) or not {"path", "key"} <= given.keys() <= {"path", "key", "restore-keys"}:
+        if not isinstance(given, dict) or not {"path", "key"} <= given.keys() <= {"path", "key", "restore-keys"}:
             return False
         if not (CACHE_TAG.fullmatch(uses) or (CACHE_COMMIT.fullmatch(uses) and uses in self.old_uses)):
             return False
         paths, restore = lines_of(given["path"]), lines_of(given.get("restore-keys", "x"))
-        return (bool(paths) and all(path in DOWNLOAD_CACHES for path in paths)
-                and self.cache_key(plain(given["key"]), needs_lockfile=True)
-                and bool(restore) and all(self.cache_key(key) for key in restore))
+        locks = self.cache_key(plain(given["key"]))
+        return (bool(paths) and bool(locks) and all(any(path.rstrip("/") in CACHES[name] for name in locks) for path in paths)
+                and bool(restore) and all(self.cache_key(key) is not None for key in restore))
 
 
 def lines_of(value):
@@ -477,21 +478,21 @@ def checks_out(step):
     if not isinstance(step, dict) or not {"uses"} <= step.keys() <= {"name", "uses", "with"}:
         return False
     given = step.get("with", {})
-    return (isinstance(step["uses"], str) and CHECKOUT.fullmatch(step["uses"]) is not None
+    return (CHECKOUT.fullmatch(plain(step["uses"]) or "") is not None
             and isinstance(given, dict) and given.keys() <= CHECKOUT_KEYS)
 
 
 def every_uses(node):
     if isinstance(node, dict):
-        found = {node["uses"]} if isinstance(node.get("uses"), str) else set()
+        found = {plain(node["uses"])} if isinstance(node.get("uses"), str) else set()
         return found.union(*(every_uses(child) for child in node.values()))
     return set().union(*(every_uses(child) for child in node)) if isinstance(node, list) else set()
 
 
-def compare(old_text, new_text, tracked):
+def compare(old_text, new_text, lockfiles):
     old, old_comments = read(old_text)
     new, new_comments = read(new_text)
-    result = Comparison(every_uses(old), tracked)
+    result = Comparison(every_uses(old), lockfiles)
     result.workflow(old, new)
     result.comments(old_comments, new_comments)
     return result.problems, sorted(result.changes)

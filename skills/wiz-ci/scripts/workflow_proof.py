@@ -26,18 +26,18 @@ PUBLIC_SOURCE = re.compile(r"https://registry\.(?:npmjs\.org|yarnpkg\.com)/.+|np
 INTEGRITY = re.compile(r"sha[0-9]+-\S+")
 NPM_SETTING = re.compile(r"offline|registry|npmrc|userconfig|globalconfig|cache[-_]min", re.I)
 PUBLIC_REGISTRY_URL = re.compile(r"""^registry-url\n["']?https://registry\.npmjs\.org/?["']?$""", re.M)
-NPM_COMMAND = re.compile(r"(?<![\w./-])npm(?:[ \t]+-\S+)*[ \t]+([^\s;&|]+)")
-NPX_COMMAND = re.compile(r"(?<![\w./-])npx((?:[ \t]+-\S+)*)[ \t]+([^\s;&|]+)")
+NPM_COMMAND = re.compile(r"(?<![\w-])npm(?:\.cmd|@[^\s;&|]+)?(?:[ \t]+-\S+)*[ \t]+([^\s;&|]+)")
+NPX_COMMAND = re.compile(r"(?<![\w-])npx(?:\.cmd)?((?:[ \t]+-\S+)*)[ \t]+([^\s;&|]+)")
 NPM_SAFE = frozenset(("ci", "clean-install", "test", "t", "run", "run-script", "start", "stop", "ls", "version", "pack"))
 NPX_SAFE = frozenset(("--no-install", "--no", "--yes", "-y"))
 CACHE_TRIGGERS = frozenset(("push", "pull_request", "merge_group", "schedule", "workflow_dispatch"))
 TEST_CONFIG = re.compile(r"(?:jest|vitest|vite)\.[A-Za-z0-9_.-]+")
-PLAYWRIGHT = re.compile(r"(?:.*/)?node_modules/(?:@playwright/test|playwright|playwright-core)")
+PLAYWRIGHT = ("@playwright/test", "playwright", "playwright-core")
 PLAYWRIGHT_MIN = (1, 65, 0)
 OLD_PLAYWRIGHT = ("shards of older Playwright pass when no test matches; it must be 1.65.0 or newer in package-lock.json, "
                   "with no other kind of lockfile, and run through npx")
 CHECKOUT = re.compile(r"actions/checkout@[A-Za-z0-9_.-]+")
-CHECKOUT_KEYS = frozenset(("clean", "fetch-depth", "fetch-tags", "lfs", "persist-credentials", "show-progress", "submodules"))
+CHECKOUT_KEYS = frozenset(("clean", "fetch-depth", "fetch-tags", "lfs", "persist-credentials", "show-progress"))
 STEP_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .,:&+()/-]*")
 KEY_TEXT = re.compile(r"[A-Za-z0-9_.-]+")
 KEY_VALUE = re.compile(r"\$\{\{ *(?:runner\.os|runner\.arch|matrix\.[A-Za-z_][A-Za-z0-9_-]*|(hashFiles\('[A-Za-z0-9_./*-]+'(?:, *'[A-Za-z0-9_./*-]+')*\))) *\}\}")
@@ -304,7 +304,8 @@ class Project:
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             packages, programs, hashed = {}, set(), False
         self.programs = programs if self.programs is None else self.programs & programs
-        self.playwright += [entry.get("version") for path, entry in packages.items() if hashed and PLAYWRIGHT.fullmatch(path)]
+        self.playwright += [entry.get("version") for path, entry in packages.items()
+                            if (entry.get("name") or path.rpartition("node_modules/")[2]) in PLAYWRIGHT]
         sources = SOURCE.findall(text)
         if not hashed or re.search(r"(?<![\w-])file:", text) or not all(":" not in source or PUBLIC_SOURCE.fullmatch(source) for source in sources):
             self.no_cache = f"{name} has a package with no hash, no address, or an address outside the public npm registry"
@@ -317,7 +318,7 @@ class Project:
 def proven_package(path, entry):
     if "node_modules/" not in path or entry.get("link") is True or entry.get("inBundle") is True:
         return True
-    return PUBLIC_SOURCE.fullmatch(entry["resolved"]) is not None and INTEGRITY.fullmatch(entry["integrity"]) is not None
+    return PUBLIC_SOURCE.fullmatch(entry.get("resolved", "")) is not None and INTEGRITY.fullmatch(entry.get("integrity", "")) is not None
 
 
 def release(version):
@@ -331,7 +332,14 @@ def texts(node):
     return [text for value in node for text in texts(value)] if isinstance(node, list) else [node]
 
 
+def hides_text(old_job, shared):
+    escaped = any(text.lstrip("[{ ").startswith('"') and "\\" in text for text in [*shared, *texts(old_job)])
+    return escaped or not all(isinstance(step, dict) for step in old_job["steps"])
+
+
 def unsafe_install(old_job, shared, programs):
+    if hides_text(old_job, shared):
+        return "the job has a one-line step or an escaped string, so its commands cannot be read"
     settings = PUBLIC_REGISTRY_URL.sub("", "\n".join([*shared, *texts(old_job)]))
     found = NPM_SETTING.search(settings)
     if found:
@@ -499,12 +507,17 @@ class Comparison:
         return plain(new["run"]) == command + suffix
 
     def shard_refusal(self, old_job, command):
+        if hides_text(old_job, self.shared):
+            return "the job has a one-line step or an escaped string, so its commands cannot be read"
         if re.search(r"coverage", "\n".join([*self.shared, *texts(old_job)]), re.I):
             return "each shard would check coverage alone, so a threshold the whole run fails can pass"
         if self.project.no_shards:
             return self.project.no_shards
         if " playwright " in command:
-            return OLD_PLAYWRIGHT if command.startswith("pnpm") or self.project.old_playwright() else None
+            if command.startswith("pnpm") or self.project.old_playwright():
+                return OLD_PLAYWRIGHT
+            why = unsafe_install(old_job, self.shared, self.project.programs or ())
+            return f"the pinned Playwright may not be the one that runs: {why}" if why else None
         return None
 
     def same_step_made_safer(self, old, new, ignored):

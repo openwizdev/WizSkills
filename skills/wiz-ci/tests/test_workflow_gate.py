@@ -341,6 +341,9 @@ class Project:
 
 
 class WorkflowGateTest(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue(SCRIPT.is_file(), "catches: missing scripts/ci_climb.py implementation")
+
     def test_every_way_to_weaken_the_checks_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = Project(tmp)

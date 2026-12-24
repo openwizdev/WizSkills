@@ -225,6 +225,7 @@ WEAKER = {
     "setup cache key written twice": edit("          Cache: ''\n", "          Cache: ''\n          cache: pnpm\n"),
     "setup cache of the pnpm store": edit("          node-version: 22\n", "          node-version: 22\n          cache: pnpm\n"),
     "cache path list with a browser folder": before_test(CACHE.replace("path: ~/.npm/_cacache", "path: |\n            ~/.npm/_cacache\n            ~/.cache/ms-playwright")),
+    "setup step inputs removed": edit("        with:\n          node-version: 22\n", ""),
     "setup cache that keeps programs npx installed": edit("          node-version: 22\n", "          node-version: 22\n          cache: npm\n"),
     "setup cache of packages with no lockfile hash": edit("          python-version: 3.12\n", "          python-version: 3.12\n          cache: pip\n"),
     "cache keyed on another tool's lockfile": before_test(CACHE.replace("~/.npm/_cacache", "~/.cargo/registry/cache")),
